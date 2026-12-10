@@ -58,15 +58,33 @@ wait_job() {
 flash() {
   local dev="$1" src="$2" extra="$3"
   python3 - "$dev" "$src" "$extra" "$KEY" "$PORT" <<'EOF'
-import json, sys, urllib.request
-dev, src, extra, key = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
-body = {"source": src, "device": dev, "confirm": "ERASE " + dev.split("/")[-1],
-        "verify": True}
+import json, sys, urllib.error, urllib.request
+dev, src, extra, key, port = sys.argv[1:6]
+body = {"source": src, "device": dev, "verify": True}
 if extra:
     body.update(json.loads(extra))
-req = urllib.request.Request("http://127.0.0.1:%s/api/flash" % sys.argv[5],
-    data=json.dumps(body).encode(),
-    headers={"Content-Type": "application/json", "X-UsbIsoKey": key})
+# New contract: preview carries every flash option except confirm and
+# returns a one-use token bound to source/device/options/geometry;
+# the final call takes only {token, confirm}. A "confirm" override in
+# extra is therefore used only at the final stage, never in preview.
+confirm = body.pop("confirm", "ERASE " + dev.split("/")[-1])
+headers = {"Content-Type": "application/json", "X-UsbIsoKey": key}
+try:
+    req = urllib.request.Request("http://127.0.0.1:%s/api/flash/preview" % port,
+        data=json.dumps(body).encode(), headers=headers)
+    with urllib.request.urlopen(req) as r:
+        preview = json.loads(r.read().decode())
+except urllib.error.HTTPError as e:
+    # Bad target/size/options may now reject at preview instead of start.
+    print(e.code, e.read().decode())
+    raise SystemExit(0)
+token = preview.get("token") if isinstance(preview, dict) else None
+if not token:
+    print("200 preview without token:", preview)
+    raise SystemExit(0)
+final = {"token": token, "confirm": confirm}
+req = urllib.request.Request("http://127.0.0.1:%s/api/flash" % port,
+    data=json.dumps(final).encode(), headers=headers)
 try:
     r = urllib.request.urlopen(req)
     print(r.status)
@@ -162,6 +180,10 @@ code=$(curl -s -o /dev/null -w '%{http_code}' -H "X-UsbIsoKey: $KEY" "http://127
 [ "$code" = 200 ] && ok "status with X-UsbIsoKey header -> 200" || bad "header-key status: $code"
 code=$(curl -s -o /dev/null -w '%{http_code}' -H "X-UsbIsoKey: wrong" -X POST -d '{}' "http://127.0.0.1:$PORT/api/flash")
 [ "$code" = 401 ] && ok "flash with wrong header key -> 401" || bad "wrong header key flash: $code"
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' "http://127.0.0.1:$PORT/api/flash/preview")
+[ "$code" = 401 ] && ok "flash preview without key -> 401" || bad "no-key flash preview: $code"
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' "http://127.0.0.1:$PORT/api/reset/preview")
+[ "$code" = 401 ] && ok "reset preview without key -> 401" || bad "no-key reset preview: $code"
 # Retired credential channels: the correct key in the URL or in the JSON
 # body (and no header) must no longer authenticate anything.
 code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/api/status?key=$KEY")
@@ -192,15 +214,31 @@ print("discovered", len(imgs), "images and", len(drives), "drives")
 EOF
 [ $? -eq 0 ] && ok "images + drives discovered" || bad "discovery"
 
-say "=== 3. safety: wrong confirm token ==="
+say "=== 3. safety: wrong confirm token (at final, after preview) ==="
 python3 - "$PORT" "$KEY" "$SB" <<'EOF'
 import json, sys, urllib.request, urllib.error
 port, key, sb = sys.argv[1], sys.argv[2], sys.argv[3]
-body = {"source": sb + "/images/mbr.iso", "device": sb + "/dev/da0",
-        "confirm": "ERASE wrong"}
+headers = {"Content-Type": "application/json", "X-UsbIsoKey": key}
+# Preview carries the flash options except confirm, and must return a
+# bound token plus the target geometry before any confirmation is typed.
+preview_body = {"source": sb + "/images/mbr.iso", "device": sb + "/dev/da0",
+                "verify": True}
+req = urllib.request.Request("http://127.0.0.1:%s/api/flash/preview" % port,
+    data=json.dumps(preview_body).encode(), headers=headers)
+with urllib.request.urlopen(req) as r:
+    assert r.status == 200, r.status
+    preview = json.loads(r.read().decode())
+token = preview.get("token")
+assert isinstance(token, str) and token, preview
+assert "da0" in str(preview.get("device")), preview
+assert preview.get("size") and preview.get("sector"), preview
+print("preview ok: token issued for", preview.get("device"),
+      "size=%s sector=%s" % (preview.get("size"), preview.get("sector")))
+# The final call takes only {token, confirm}; a wrong confirm is
+# rejected here (not at preview, which never sees a confirm string).
+body = {"token": token, "confirm": "ERASE wrong"}
 req = urllib.request.Request("http://127.0.0.1:%s/api/flash" % port,
-    data=json.dumps(body).encode(),
-    headers={"Content-Type": "application/json", "X-UsbIsoKey": key})
+    data=json.dumps(body).encode(), headers=headers)
 try:
     urllib.request.urlopen(req)
     sys.exit("UNEXPECTED 200")
@@ -261,9 +299,11 @@ cases = [
     ("bool value", True),
 ]
 for label, val in cases:
+    # Malformed options belong to the preview request (which takes
+    # every flash option except confirm), not to the final call.
     body = {"source": sb + "/images/mbr.iso", "device": sb + "/dev/da5",
-            "confirm": "ERASE da5", "sha256": val}
-    req = urllib.request.Request("http://127.0.0.1:%s/api/flash" % port,
+            "sha256": val}
+    req = urllib.request.Request("http://127.0.0.1:%s/api/flash/preview" % port,
         data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json", "X-UsbIsoKey": key})
     try:
@@ -272,7 +312,11 @@ for label, val in cases:
     except urllib.error.HTTPError as e:
         assert e.code == 400, (label, e.code)
         txt = e.read().decode()
-        assert "sha256" in txt, (label, txt)
+        # Well-formed-but-wrong hexes name sha256; type/over-capacity
+        # values fail the strict object parser with its generic
+        # "Invalid flash options" refusal. Either is a 400 before any
+        # job starts, which is the property under test here.
+        assert "sha256" in txt or "Invalid flash options" in txt, (label, txt)
         print("malformed sha256 (%s) -> 400: %s" % (label, txt.strip()))
 
 after = get_job()
@@ -299,17 +343,25 @@ echo "$out" | grep -q 202 && ok "empty sha256 (omitted) accepted, dry run ($out)
 st=$(wait_job)
 [ "$st" = done ] && ok "empty-sha256 dry run finished: $st" || bad "empty sha256 state: $st"
 
-say "=== 3b. checksum mismatch refuses to write ==="
+say "=== 3b. checksum mismatch refuses to write (preview or job) ==="
 out=$(flash "$SB/dev/da5" "$SB/images/mbr.iso" \
   '{"fill":false,"uuid":"keep","sha256":"0000000000000000000000000000000000000000000000000000000000000000"}')
-echo "$out" | grep -q 202 && ok "accepted, checked at runtime" || bad "sha flash: $out"
-st=$(wait_job)
-[ "$st" = error ] && ok "sha mismatch -> error: $st" || bad "sha mismatch state: $st"
-curl -sf -H "X-UsbIsoKey: $KEY" "http://127.0.0.1:$PORT/api/status" |
-  python3 -c 'import json,sys; j=json.load(sys.stdin)["job"];
+if echo "$out" | grep -q 202; then
+  ok "accepted, checked at runtime ($out)"
+  st=$(wait_job)
+  [ "$st" = error ] && ok "sha mismatch -> error: $st" || bad "sha mismatch state: $st"
+  curl -sf -H "X-UsbIsoKey: $KEY" "http://127.0.0.1:$PORT/api/status" |
+    python3 -c 'import json,sys; j=json.load(sys.stdin)["job"];
 assert "SHA-256 mismatch" in j["error"], j["error"];
 assert j["sha_checked"] is False, j["sha_checked"]' \
-  && ok "job reports mismatch and sha_checked=false" || bad "sha mismatch report"
+    && ok "job reports mismatch and sha_checked=false" || bad "sha mismatch report"
+else
+  # Preview may stage/hash the source and refuse it there instead.
+  echo "$out" | grep -Eq '^(400|403|409|410|413|422)( |$)' \
+    && ok "sha mismatch rejected at preview ($out)" || bad "sha mismatch preview: $out"
+  echo "$out" | grep -qi 'sha' && ok "preview rejection names the checksum" \
+    || bad "preview sha rejection does not name sha256: $out"
+fi
 python3 - "$SB" <<'EOF'
 import sys, os
 disk = open(os.path.join(sys.argv[1], "dev/da5"), "rb").read()
@@ -655,17 +707,35 @@ print("custom GUID applied to MBR disk signature")
 EOF
 [ $? -eq 0 ] && ok "custom GUID verified" || bad "custom GUID"
 
-say "=== 7. oversize image is rejected ==="
+say "=== 7. oversize image is rejected (preview or job) ==="
+# Bad size may reject at preview (no token/final) or, if preview lets
+# it through, as a job error -- either way nothing may be written.
+before=$(sha256sum "$SB/dev/da0" | cut -d' ' -f1)
 out=$(flash "$SB/dev/da0" "$SB/images/big.iso" '{}')
-echo "$out" | grep -q 202 && ok "accepted (checked at runtime)" || true
-st=$(wait_job)
-[ "$st" = error ] && ok "oversize rejected: $st" || bad "oversize: $st"
+if echo "$out" | grep -q 202; then
+  ok "oversize accepted by preview, checked at runtime ($out)"
+  st=$(wait_job)
+  [ "$st" = error ] && ok "oversize rejected: $st" || bad "oversize job state: $st"
+else
+  echo "$out" | grep -Eq '^(400|403|409|410|413|422)( |$)' \
+    && ok "oversize rejected at preview ($out)" || bad "oversize preview: $out"
+fi
+after=$(sha256sum "$SB/dev/da0" | cut -d' ' -f1)
+[ "$before" = "$after" ] && ok "oversize wrote nothing" || bad "oversize modified device"
 
-say "=== 8. drive too small for PUP ==="
+say "=== 8. drive too small for PUP (preview or job) ==="
+before=$(sha256sum "$SB/dev/da2" | cut -d' ' -f1)
 out=$(flash "$SB/dev/da2" "$SB/images/PS5UPDATE.PUP" '{"mode":"pup"}')
-echo "$out" | grep -q 202 && ok "accepted" || bad "unexpected: $out"
-st=$(wait_job)
-[ "$st" = error ] && ok "too-small drive rejected: $st" || bad "too small: $st"
+if echo "$out" | grep -q 202; then
+  ok "too-small PUP accepted by preview, checked at runtime ($out)"
+  st=$(wait_job)
+  [ "$st" = error ] && ok "too-small drive rejected: $st" || bad "too small job state: $st"
+else
+  echo "$out" | grep -Eq '^(400|403|409|410|413|422)( |$)' \
+    && ok "too-small drive rejected at preview ($out)" || bad "too small preview: $out"
+fi
+after=$(sha256sum "$SB/dev/da2" | cut -d' ' -f1)
+[ "$before" = "$after" ] && ok "too-small PUP wrote nothing" || bad "too-small PUP modified device"
 
 say "=== 9. cancel mid-erase ==="
 python3 - "$SB" <<'EOF'
@@ -677,11 +747,15 @@ python3 - "$SB" "$PORT" "$KEY" <<'EOF'
 import json, sys, time, urllib.request
 sb, port, key = sys.argv[1], sys.argv[2], sys.argv[3]
 auth = {"X-UsbIsoKey": key}
-body = {"source": sb + "/images/mbr.iso", "device": sb + "/dev/da4",
-        "confirm": "ERASE da4", "overwrite": True}
+headers = dict(auth, **{"Content-Type": "application/json"})
+preview_body = {"source": sb + "/images/mbr.iso", "device": sb + "/dev/da4",
+                "overwrite": True}
+req = urllib.request.Request("http://127.0.0.1:%s/api/flash/preview" % port,
+    data=json.dumps(preview_body).encode(), headers=headers)
+token = json.load(urllib.request.urlopen(req))["token"]
+body = {"token": token, "confirm": "ERASE da4"}
 req = urllib.request.Request("http://127.0.0.1:%s/api/flash" % port,
-    data=json.dumps(body).encode(),
-    headers=dict(auth, **{"Content-Type": "application/json"}))
+    data=json.dumps(body).encode(), headers=headers)
 urllib.request.urlopen(req)
 time.sleep(0.15)
 urllib.request.urlopen(urllib.request.Request(

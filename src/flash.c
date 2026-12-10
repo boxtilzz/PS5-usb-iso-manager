@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 #if defined(__linux__)
 #include <sys/random.h> /* getrandom() for reset identifiers */
@@ -123,6 +124,16 @@ check_cancel(flash_job_t *j) {
   int c = j->cancel;
   pthread_mutex_unlock(&j->lock);
   return c;
+}
+
+/* Record that a write to the target is about to be attempted, so a
+ * later failure is reported as partial (target_may_be_modified=1)
+ * rather than a clean preflight refusal (still 0). */
+static void
+note_target_write_attempt(flash_job_t *j) {
+  pthread_mutex_lock(&j->lock);
+  j->target_may_be_modified = 1;
+  pthread_mutex_unlock(&j->lock);
 }
 
 static void
@@ -236,6 +247,7 @@ random_fill(flash_job_t *j, int devfd, uint64_t start, uint64_t end,
 
     fill_generate(&state, buf, chunk);
 
+    note_target_write_attempt(j);
     if(write_at_fd(devfd, off, buf, chunk) != 0) {
       set_error(j, "erase write failed at +%llu (errno %d)",
                 (unsigned long long)off, errno);
@@ -421,8 +433,7 @@ unmount_target(const char *disk, char *warn, size_t warnlen) {
   for(int iter = 0; iter < FLASH_MOUNT_MAX; iter++) {
     mount_info_t *mounts;
     mount_info_t *again;
-    char          cand_mp[512];
-    char          cand_src[256];
+    mount_info_t  selected;
     char          mdisk[16];
     int           n, n2, cand = -1;
     size_t        cand_len = 0;
@@ -459,8 +470,7 @@ unmount_target(const char *disk, char *warn, size_t warnlen) {
       goto out;
     }
 
-    snprintf(cand_mp, sizeof(cand_mp), "%s", mounts[cand].mountpoint);
-    snprintf(cand_src, sizeof(cand_src), "%s", mounts[cand].source);
+    selected = mounts[cand];
     free(mounts);
 
     /* Revalidate all mounts immediately before unmounting this one:
@@ -481,11 +491,11 @@ unmount_target(const char *disk, char *warn, size_t warnlen) {
       int present = 0, changed = 0;
 
       for(int i = 0; i < n2; i++) {
-        if(strcmp(again[i].mountpoint, cand_mp)) {
+        if(strcmp(again[i].mountpoint, selected.mountpoint)) {
           continue;
         }
         present = 1;
-        if(strcmp(again[i].source, cand_src) ||
+        if(strcmp(again[i].source, selected.source) ||
            mount_disk(&again[i], mdisk, sizeof(mdisk)) != 0 ||
            strcmp(mdisk, disk)) {
           changed = 1;
@@ -498,7 +508,7 @@ unmount_target(const char *disk, char *warn, size_t warnlen) {
         /* Someone else's filesystem now sits at this mountpoint (or
          * the target's mount changed source): do not unmount it. */
         snprintf(warn, warnlen,
-                 "mount at %.180s changed while unmounting %s", cand_mp,
+                 "mount at %.180s changed while unmounting %s", selected.mountpoint,
                  disk);
         goto out;
       }
@@ -507,9 +517,9 @@ unmount_target(const char *disk, char *warn, size_t warnlen) {
       }
     }
 
-    r = platform_unmount(cand_mp);
+    r = platform_unmount(selected.mountpoint);
     if(r != 0) {
-      snprintf(warn, warnlen, "%.220s(errno %d)", cand_mp, r);
+      snprintf(warn, warnlen, "%.220s(errno %d)", selected.mountpoint, r);
       goto out;
     }
   }
@@ -553,18 +563,226 @@ still_mounted(const char *disk) {
  * replacement that happened after the descriptor was pinned. */
 static int
 target_path_matches(const char *path, const platform_media_info_t *info) {
-  platform_media_info_t now;
-  struct stat           st;
+  struct stat st;
+  return stat(path, &st) == 0 &&
+         st.st_rdev == info->device && st.st_dev == info->fsdev &&
+         st.st_ino == info->inode &&
+         (st.st_mode & S_IFMT) == (info->mode & S_IFMT);
+}
 
-  if(stat(path, &st) != 0) {
+/* ------------------------------------------------------------------ */
+/* source snapshot + preview helpers                                   */
+/* ------------------------------------------------------------------ */
+
+static void
+snapshot_from_stat(const struct stat *st, flash_source_snapshot_t *out) {
+  memset(out, 0, sizeof(*out));
+  out->dev  = st->st_dev;
+  out->ino  = st->st_ino;
+  out->mode = st->st_mode;
+  out->size = st->st_size > 0 ? (uint64_t)st->st_size : 0;
+#if defined(__linux__)
+  out->mtime_sec  = (int64_t)st->st_mtim.tv_sec;
+  out->mtime_nsec = st->st_mtim.tv_nsec;
+  out->ctime_sec  = (int64_t)st->st_ctim.tv_sec;
+  out->ctime_nsec = st->st_ctim.tv_nsec;
+#elif defined(__FreeBSD__) || defined(__PROSPERO__) || defined(__APPLE__) || \
+    defined(__NetBSD__) || defined(__OpenBSD__)
+  out->mtime_sec  = (int64_t)st->st_mtimespec.tv_sec;
+  out->mtime_nsec = st->st_mtimespec.tv_nsec;
+  out->ctime_sec  = (int64_t)st->st_ctimespec.tv_sec;
+  out->ctime_nsec = st->st_ctimespec.tv_nsec;
+#else
+  out->mtime_sec = (int64_t)st->st_mtime;
+  out->ctime_sec = (int64_t)st->st_ctime;
+#endif
+}
+
+static int
+source_snapshot_equal(const flash_source_snapshot_t *a,
+                      const flash_source_snapshot_t *b) {
+  if(!a || !b) {
     return 0;
   }
-  memset(&now, 0, sizeof(now));
-  now.device = st.st_rdev;
-  now.fsdev  = st.st_dev;
-  now.inode  = st.st_ino;
-  now.mode   = st.st_mode;
-  return platform_media_identity_equal(&now, info);
+  return a->dev == b->dev && a->ino == b->ino && a->size == b->size &&
+         (a->mode & S_IFMT) == (b->mode & S_IFMT) &&
+         a->mtime_sec == b->mtime_sec && a->mtime_nsec == b->mtime_nsec &&
+         a->ctime_sec == b->ctime_sec && a->ctime_nsec == b->ctime_nsec;
+}
+
+int
+flash_binding_equal(const flash_binding_t *a, const flash_binding_t *b) {
+  if(!a || !b || !a->valid || !b->valid) {
+    return 0;
+  }
+  return a->mode == b->mode && !strcmp(a->device, b->device) &&
+         !strcmp(a->disk, b->disk) && !strcmp(a->source, b->source) &&
+         platform_media_identity_equal(&a->target, &b->target) &&
+         a->target.size == b->target.size &&
+         a->target.sector == b->target.sector &&
+         source_snapshot_equal(&a->source_id, &b->source_id) &&
+         a->verify == b->verify && a->dry_run == b->dry_run &&
+         a->fill_random == b->fill_random &&
+         a->reserve_hidden == b->reserve_hidden &&
+         a->overwrite_all == b->overwrite_all &&
+         a->uuid_mode == b->uuid_mode &&
+         (!!a->pc_recovery) == (!!b->pc_recovery) &&
+         !memcmp(a->custom_guid, b->custom_guid, 16) &&
+         !strcmp(a->expected_sha, b->expected_sha);
+}
+
+/* Normalize a supplied expected digest: "" stays "", otherwise exactly
+ * 64 hex characters (lowercased into out).  Returns 0 on success. */
+static int
+normalize_expected_sha(const char *sha, char out[65]) {
+  out[0] = '\0';
+  if(!sha || !sha[0]) {
+    return 0;
+  }
+  if(strlen(sha) != 64) {
+    return -1;
+  }
+  for(size_t i = 0; i < 64; i++) {
+    char c = sha[i];
+
+    if(c >= '0' && c <= '9') {
+      out[i] = c;
+    } else if(c >= 'a' && c <= 'f') {
+      out[i] = c;
+    } else if(c >= 'A' && c <= 'F') {
+      out[i] = (char)(c - 'A' + 'a');
+    } else {
+      out[0] = '\0';
+      return -1;
+    }
+  }
+  out[64] = '\0';
+  return 0;
+}
+
+static void
+set_err(char *err, size_t errlen, const char *fmt, ...) {
+  va_list ap;
+
+  if(!err || !errlen) {
+    return;
+  }
+  va_start(ap, fmt);
+  vsnprintf(err, errlen, fmt, ap);
+  va_end(ap);
+}
+
+/* Open `source` (canonicalized) O_RDONLY exactly once and snapshot it
+ * from that descriptor.  On success caller owns *fd_out.  Read-only. */
+static int
+open_source_pinned(const char *source, char rp_out[PATH_MAX], int *fd_out,
+                   flash_source_snapshot_t *snap_out, char *err,
+                   size_t errlen) {
+  struct stat st;
+  int         fd;
+
+  *fd_out = -1;
+  if(!realpath(source, rp_out)) {
+    set_err(err, errlen, "source is not a readable file");
+    return -1;
+  }
+  fd = open(rp_out, O_RDONLY);
+  if(fd < 0) {
+    set_err(err, errlen, "source is not a readable file");
+    return -1;
+  }
+  if(fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    close(fd);
+    set_err(err, errlen, "source is not a regular file");
+    return -1;
+  }
+  if(st.st_size == 0) {
+    close(fd);
+    set_err(err, errlen, "source file is empty");
+    return -1;
+  }
+  snapshot_from_stat(&st, snap_out);
+  *fd_out = fd;
+  return 0;
+}
+
+/* Open `device` O_RDONLY exactly once; identity/geometry come from
+ * that descriptor.  On success caller owns *fd_out. */
+static int
+open_target_inspect(const char *device, int *fd_out,
+                    platform_media_info_t *info_out, char *err,
+                    size_t errlen) {
+  int rc;
+
+  *fd_out = -1;
+  rc = platform_open_media(device, 0, fd_out, info_out);
+  if(rc != 0) {
+    set_err(err, errlen, "cannot probe target device (errno %d)", -rc);
+    return -1;
+  }
+  return 0;
+}
+
+/* FD-based source-on-target refusal (fail closed), shared by preview,
+ * bound submission and the worker stages.  Returns 0 when the pinned
+ * source descriptor is positively not on `disk`, -1 (err filled, or
+ * the job error set via set_error when err is NULL) when refused. */
+static int
+check_source_not_on_disk(int srcfd, const char *disk, flash_job_t *j,
+                         char *err, size_t errlen) {
+  char src_disk[16];
+  int  rc = platform_disk_for_fd(srcfd, src_disk, sizeof(src_disk));
+
+  if(rc == -2 || (rc == 0 && !strcmp(src_disk, disk))) {
+    if(j) {
+      set_error(j, "refusing: pinned source file lives on the target "
+                   "drive (or its location cannot be verified) - "
+                   "target untouched");
+    } else {
+      set_err(err, errlen,
+              "refusing: source file lives on the target drive (or its "
+              "location cannot be verified)");
+    }
+    return -1;
+  }
+  return 0;
+}
+
+int
+flash_inspect_target(const char *device, platform_media_info_t *info_out,
+                     char *err, size_t errlen) {
+  int fd = -1;
+
+  if(!device || !device[0] || !info_out) {
+    set_err(err, errlen, "target must be a whole USB disk (/dev/daN)");
+    return -1;
+  }
+  if(open_target_inspect(device, &fd, info_out, err, errlen) != 0) {
+    return -1;
+  }
+  close(fd);
+  return 0;
+}
+
+int
+flash_inspect_source(const char *source, flash_source_snapshot_t *out,
+                     char *canon_out, size_t canon_outsz, char *err,
+                     size_t errlen) {
+  char rp[PATH_MAX];
+  int  fd = -1;
+
+  if(!source || !source[0] || !out) {
+    set_err(err, errlen, "source is not a readable file");
+    return -1;
+  }
+  if(open_source_pinned(source, rp, &fd, out, err, errlen) != 0) {
+    return -1;
+  }
+  close(fd);
+  if(canon_out && canon_outsz) {
+    snprintf(canon_out, canon_outsz, "%s", rp);
+  }
+  return 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -644,6 +862,348 @@ fill_gaps(const image_patchset_t *ps, uint64_t start, uint64_t end,
     *bytes = sum;
   }
   return ng;
+}
+
+/* P1 staging: private copy of the pinned source, made and verified
+ * BEFORE the target is opened for writing or unmounted.  Placement is
+ * checked on the directory fd (before mkstemp) and again on the file
+ * fd (before copying); space is preflighted with fstatvfs; the copy is
+ * fsynced, the source snapshot re-checked, and the staged bytes
+ * re-hashed.  Returns 0 (caller owns *fd_out), 1 cancelled, -1 error;
+ * failures discard the copy and leave *fd_out at -1.  Directory:
+ * "/data" on PS5 (ETCHER_STAGING_DIR ignored there); on the host
+ * $ETCHER_STAGING_DIR, else $TMPDIR or "/tmp". */
+
+static int
+stage_source_copy(flash_job_t *j, int srcfd,
+                  const flash_source_snapshot_t *expected,
+                  const char *target_disk, int *fd_out, char sha_hex[65],
+                  char *errbuf, size_t errlen) {
+  const char               *dir;
+  char                      tmpl[PATH_MAX];
+  struct stat               st0, st1;
+  flash_source_snapshot_t   snap0, snap1;
+  uint64_t                  size;
+  unsigned char            *buf = NULL;
+  sha256_ctx_t              sc;
+  unsigned char             digest[32];
+  int                       fd = -1;
+  int                       dirfd = -1;
+  int                       rc = -1;
+
+  *fd_out = -1;
+  sha_hex[0] = '\0';
+  errbuf[0] = '\0';
+
+  if(fstat(srcfd, &st0) != 0 || !S_ISREG(st0.st_mode) || st0.st_size <= 0) {
+    snprintf(errbuf, errlen, "staged source is not a readable regular file "
+                             "- target untouched");
+    return -1;
+  }
+  snapshot_from_stat(&st0, &snap0);
+  size = snap0.size;
+  if(expected && !source_snapshot_equal(&snap0, expected)) {
+    snprintf(errbuf, errlen,
+             "source changed since preview - refusing to stage or write");
+    return -1;
+  }
+
+  if(platform_is_ps5()) {
+    dir = "/data"; /* fixed on PS5: env override is host-only */
+  } else {
+    dir = getenv("ETCHER_STAGING_DIR");
+    if(!dir || !*dir) {
+      const char *td = getenv("TMPDIR");
+
+      dir = (td && *td) ? td : "/tmp";
+    }
+  }
+
+  /* Source placement first, so a source that itself became on-target
+   * during the copy window is diagnosed as such, not masked by the
+   * staging-placement refusals below. */
+  {
+    char sdisk[16];
+    int  src_rc = platform_disk_for_fd(srcfd, sdisk, sizeof(sdisk));
+
+    if(src_rc == -2 || (src_rc == 0 && !strcmp(sdisk, target_disk))) {
+      snprintf(errbuf, errlen,
+               "refusing: pinned source file lives on the target drive "
+               "(or its location cannot be verified) - target untouched");
+      return -1;
+    }
+  }
+
+  /* Placement check on the directory descriptor, before any file is
+   * created there: refuse when it positively identifies the target.
+   * A -2 here (host mock tables cannot classify directory fds) defers
+   * to the fail-closed regular-file check after mkstemp below, which
+   * can classify; on PS5 both checks are fstatfs-based. */
+  dirfd = open(dir, O_RDONLY | O_DIRECTORY);
+  if(dirfd < 0 || fstat(dirfd, &st1) != 0 || !S_ISDIR(st1.st_mode)) {
+    snprintf(errbuf, errlen,
+             "cannot open staging directory %s (errno %d) - target "
+             "untouched",
+             dir, errno);
+    if(dirfd >= 0) {
+      close(dirfd);
+    }
+    return -1;
+  }
+  {
+    char ddisk[16];
+    int  drc = platform_disk_for_fd(dirfd, ddisk, sizeof(ddisk));
+
+    if(drc == 0 && !strcmp(ddisk, target_disk)) {
+      snprintf(errbuf, errlen,
+               "refusing: staging area is on the target drive - "
+               "target untouched");
+      close(dirfd);
+      return -1;
+    }
+  }
+
+  /* Insufficient-space preflight before copying a byte. */
+  {
+    struct statvfs sv;
+
+    if(fstatvfs(dirfd, &sv) == 0 && sv.f_frsize) {
+      uint64_t avail;
+
+      if(sv.f_bavail > UINT64_MAX / sv.f_frsize) {
+        avail = UINT64_MAX;
+      } else {
+        avail = (uint64_t)sv.f_bavail * (uint64_t)sv.f_frsize;
+      }
+      if(avail < size) {
+        snprintf(errbuf, errlen,
+                 "insufficient space to stage a private copy of the "
+                 "source in %s (%llu bytes available, %llu needed) - "
+                 "target untouched",
+                 dir, (unsigned long long)avail,
+                 (unsigned long long)size);
+        close(dirfd);
+        return -1;
+      }
+    }
+  }
+
+  if(snprintf(tmpl, sizeof(tmpl), "%s/.etcher-stage-XXXXXX", dir) >=
+     (int)sizeof(tmpl)) {
+    snprintf(errbuf, errlen, "staging directory path too long: %s", dir);
+    close(dirfd);
+    return -1;
+  }
+  fd = mkstemp(tmpl); /* O_EXCL, mode 0600 */
+  if(fd < 0) {
+    snprintf(errbuf, errlen,
+             "cannot create private staging file in %s (errno %d) - "
+             "target untouched",
+             dir, errno);
+    close(dirfd);
+    return -1;
+  }
+  /* Require pathname-less privacy: only this descriptor names the
+   * copy from here on.  If unlink fails, remove the named file and
+   * fail - never proceed with (or leak) a named staging file. */
+  if(unlink(tmpl) != 0) {
+    snprintf(errbuf, errlen,
+             "cannot make staging file private (errno %d) - target "
+             "untouched",
+             errno);
+    close(fd);
+    unlink(tmpl);
+    close(dirfd);
+    return -1;
+  }
+  if(fchmod(fd, 0600) != 0 || fstat(fd, &st1) != 0 ||
+     !S_ISREG(st1.st_mode)) {
+    snprintf(errbuf, errlen,
+             "private staging file is unusable (errno %d) - target "
+             "untouched",
+             errno);
+    goto fail;
+  }
+  /* Recheck the created file's placement before bulk copying (the
+   * directory check above does not cover a racing mount change);
+   * the worker re-checks the staged fd again after staging. */
+  {
+    char sdisk[16];
+    int  src_rc = platform_disk_for_fd(fd, sdisk, sizeof(sdisk));
+
+    if(src_rc == -2 || (src_rc == 0 && !strcmp(sdisk, target_disk))) {
+      snprintf(errbuf, errlen,
+               "refusing: staging area is on the target drive (or its "
+               "location cannot be verified) - target untouched");
+      goto fail;
+    }
+  }
+  close(dirfd);
+  dirfd = -1;
+
+  buf = malloc(IO_CHUNK);
+  if(!buf) {
+    snprintf(errbuf, errlen, "out of memory while staging source");
+    goto fail;
+  }
+
+  set_state(j, FJ_PREPARING, "Staging verified source copy",
+            "Copying source to a private staging area");
+  set_total(j, size);
+  sha256_init(&sc);
+
+  for(uint64_t off = 0; off < size;) {
+    size_t want = size - off > IO_CHUNK ? IO_CHUNK : (size_t)(size - off);
+    size_t got = 0;
+    size_t put = 0;
+
+    if(check_cancel(j)) {
+      rc = 1;
+      goto fail;
+    }
+    while(got < want) {
+      ssize_t n = pread(srcfd, buf + got, want - got, (off_t)(off + got));
+
+      if(n < 0 && errno == EINTR) {
+        continue;
+      }
+      if(n <= 0) {
+        snprintf(errbuf, errlen,
+                 "short read while staging source at +%llu (errno %d) - "
+                 "target untouched",
+                 (unsigned long long)(off + got), errno);
+        goto fail;
+      }
+      got += (size_t)n;
+    }
+    sha256_update(&sc, buf, want);
+    while(put < want) {
+      ssize_t n = pwrite(fd, buf + put, want - put, (off_t)(off + put));
+
+      if(n < 0 && errno == EINTR) {
+        continue;
+      }
+      if(n <= 0) {
+        snprintf(errbuf, errlen,
+                 "write to staging area failed at +%llu (errno %d) - "
+                 "target untouched",
+                 (unsigned long long)(off + put), errno);
+        goto fail;
+      }
+      put += (size_t)n;
+    }
+    off += want;
+    tick(j, want);
+  }
+  sha256_final(&sc, digest);
+
+  if(fsync(fd) != 0) {
+    snprintf(errbuf, errlen,
+             "cannot flush staged source copy (errno %d) - target "
+             "untouched",
+             errno);
+    goto fail;
+  }
+  if(fstat(fd, &st1) != 0 || (uint64_t)st1.st_size != size) {
+    snprintf(errbuf, errlen,
+             "staged source copy has the wrong size - discarding it, "
+             "target untouched");
+    goto fail;
+  }
+
+  /* The source must not have changed under the copy. */
+  if(fstat(srcfd, &st1) != 0) {
+    snprintf(errbuf, errlen, "cannot re-check source after staging "
+                             "(errno %d) - target untouched",
+             errno);
+    goto fail;
+  }
+  snapshot_from_stat(&st1, &snap1);
+  if(!source_snapshot_equal(&snap1, &snap0)) {
+    snprintf(errbuf, errlen,
+             "source changed while it was being staged - discarding "
+             "the staging copy, target untouched");
+    goto fail;
+  }
+
+  /* Verify the exact bytes to be used: re-hash the staged file. */
+  {
+    sha256_ctx_t  vc;
+    unsigned char vdigest[32];
+
+    sha256_init(&vc);
+    for(uint64_t off = 0; off < size;) {
+      size_t want = size - off > IO_CHUNK ? IO_CHUNK : (size_t)(size - off);
+      size_t got = 0;
+
+      if(check_cancel(j)) {
+        rc = 1;
+        goto fail;
+      }
+      while(got < want) {
+        ssize_t n = pread(fd, buf + got, want - got, (off_t)(off + got));
+
+        if(n < 0 && errno == EINTR) {
+          continue;
+        }
+        if(n <= 0) {
+          snprintf(errbuf, errlen,
+                   "short read verifying staged source at +%llu "
+                   "(errno %d) - target untouched",
+                   (unsigned long long)(off + got), errno);
+          goto fail;
+        }
+        got += (size_t)n;
+      }
+      sha256_update(&vc, buf, want);
+      off += want;
+    }
+    sha256_final(&vc, vdigest);
+    if(memcmp(vdigest, digest, sizeof(digest))) {
+      snprintf(errbuf, errlen,
+               "staged source copy does not match the bytes read from "
+               "the source - discarding it, target untouched");
+      goto fail;
+    }
+  }
+
+  sha256_hex(digest, sha_hex);
+  free(buf);
+  *fd_out = fd;
+  return 0;
+
+fail:
+  free(buf);
+  if(fd >= 0) {
+    close(fd); /* pathname was unlinked at creation: copy is gone */
+  }
+  if(dirfd >= 0) {
+    close(dirfd);
+  }
+  return rc;
+}
+
+/* Worker gate for binding.pc_recovery: image_require_recovery_fd()
+ * (image.h) on `fd` (staged copy, or pinned source for a dry run),
+ * BEFORE writable open/unmount.  Generic flash (pc_recovery==0) is
+ * unrestricted and never reaches the gate. */
+static int
+validate_pc_recovery_or_refuse(flash_job_t *j, int fd, uint64_t size,
+                               int pc_recovery) {
+  char verr[256];
+
+  if(!pc_recovery) {
+    return 0;
+  }
+  verr[0] = '\0';
+  if(image_require_recovery_fd(fd, size, NULL, verr, sizeof(verr)) !=
+     IMAGE_RECOVERY_OK) {
+    set_error(j, "PC recovery source rejected: %s - target untouched",
+              verr[0] ? verr : "unrecognized or compressed image format");
+    return -1;
+  }
+  note_add(j, "PC recovery format validated: recognized raw boot image");
+  return 0;
 }
 
 static void
@@ -812,6 +1372,7 @@ image_worker(flash_job_t *j, int imgfd, int devfd) {
       memset(buf + chunk, 0, wlen - chunk);
     }
 
+    note_target_write_attempt(j);
     if(write_at_fd(devfd, off, buf, wlen) != 0) {
       set_error(j, "write failed at +%llu (errno %d)",
                 (unsigned long long)off, errno);
@@ -1135,6 +1696,7 @@ pup_worker(flash_job_t *j, int pupfd, int devfd) {
     memcpy(j->layout.volume_serial, sig, 4);
   }
 
+  note_target_write_attempt(j);
   if(fat32_write_mbr(devfd, &j->layout, sig, j->reserve_hidden,
                      j->device_size / 512, err, sizeof(err)) != 0) {
     set_error(j, "%s", err);
@@ -1457,22 +2019,133 @@ reset_new_disk_guid(uint64_t seed, const unsigned char old_primary[16],
   }
 }
 
-/* Zero every byte of the reported device range - every addressable
- * sector, old MBR, old GPT headers/entries (primary and backup),
- * partition gaps and unallocated space alike - then rebuild a fresh,
- * valid, EMPTY GPT: protective MBR with its legacy disk signature
- * cleared to zero, matched primary/backup headers carrying a new
- * version-4 disk GUID (the disk UUID) and valid
- * CRCs, and all-zero partition entry arrays.  No partitions remain,
- * so no partition/file GUIDs survive anywhere.  Devices too small
- * for that layout are rejected before anything is written.
- * There is no source to hash or compare: fsync and a byte-for-byte
- * read-back of the whole device (protective MBR, both headers and
- * both entry arrays included) are mandatory here regardless of the
- * caller's verify flag.  A dry run never reaches the write paths: the
- * caller hands over the O_RDONLY pinned descriptor and this only reads
- * it to prove the range is readable (the caller skipped unmounting),
- * and its notes never claim a new GUID was written. */
+/* Both source-less erase jobs wipe the complete pinned target. */
+static int
+zero_target(flash_job_t *j, int devfd, unsigned char *zero) {
+  set_state(j, FJ_FILLING, "Erasing drive", "Zeroing every addressable sector");
+  memset(zero, 0, IO_CHUNK);
+  for(uint64_t off = 0; off < j->device_size;) {
+    if(check_cancel(j)) {
+      set_state(j, FJ_CANCELLED, "Cancelled", "USB erase cancelled");
+      return -1;
+    }
+    size_t count = j->device_size - off > IO_CHUNK
+                     ? IO_CHUNK : (size_t)(j->device_size - off);
+    note_target_write_attempt(j);
+    if(write_at_fd(devfd, off, zero, count) != 0) {
+      set_error(j, "USB erase write failed at +%llu: %s",
+                (unsigned long long)off, strerror(errno));
+      return -1;
+    }
+    off += count;
+    tick(j, count);
+  }
+  return 0;
+}
+
+static int
+restore_cancelled(void *ctx) {
+  return check_cancel(ctx);
+}
+
+static void
+restore_worker(flash_job_t *j, int devfd) {
+  fat32_t layout;
+  unsigned char sig[4];
+  unsigned char *zero = malloc(IO_CHUNK);
+  unsigned char *readback = malloc(IO_CHUNK);
+  uint64_t size = j->device_size;
+  uint64_t sectors = size / 512;
+  char err[256];
+  fat32_io_t io = { .cancelled = restore_cancelled, .cancel_ctx = j };
+
+  if(!zero || !readback) {
+    set_error(j, "out of memory before restoring FAT32");
+    goto out;
+  }
+  if(fat32_compute_empty_layout(sectors, "USB", &layout, err, sizeof(err)) != 0) {
+    set_error(j, "%s", err);
+    goto out;
+  }
+  if(reset_csprng(sig, sizeof(sig)) != 0 ||
+     reset_csprng(layout.volume_serial, sizeof(layout.volume_serial)) != 0) {
+    set_error(j, "could not generate fresh FAT32 volume and MBR identifiers");
+    goto out;
+  }
+
+  uint64_t metadata = 512 + layout.fs_end_off - layout.part_start_lba * 512;
+  pthread_mutex_lock(&j->lock);
+  j->fill_start = 0;
+  j->fill_end = size;
+  pthread_mutex_unlock(&j->lock);
+  set_total(j, 2 * size + 2 * metadata);
+  if(zero_target(j, devfd, zero) != 0) {
+    goto out;
+  }
+  if(fsync(devfd) != 0) {
+    set_error(j, "could not flush the USB erase: %s", strerror(errno));
+    goto out;
+  }
+
+  set_state(j, FJ_VERIFYING, "Checking erase", "Reading every erased sector");
+  for(uint64_t off = 0; off < size;) {
+    if(check_cancel(j)) {
+      set_state(j, FJ_CANCELLED, "Cancelled", "USB erase check cancelled");
+      goto out;
+    }
+    size_t count = size - off > IO_CHUNK ? IO_CHUNK : (size_t)(size - off);
+    if(read_at_fd(devfd, off, readback, count) != 0) {
+      set_error(j, "USB erase read-back failed at +%llu: %s",
+                (unsigned long long)off, strerror(errno));
+      goto out;
+    }
+    if(memcmp(zero, readback, count) != 0) {
+      set_error(j, "USB erase read-back mismatch in range starting at +%llu",
+                (unsigned long long)off);
+      goto out;
+    }
+    off += count;
+    tick(j, count);
+  }
+
+  set_state(j, FJ_WRITING, "Creating FAT32", "Writing a single empty FAT32 volume");
+  int rc = fat32_build_empty(devfd, &layout, &io, err, sizeof(err));
+  if(rc == 1 || check_cancel(j)) {
+    set_state(j, FJ_CANCELLED, "Cancelled", "FAT32 formatting cancelled");
+    goto out;
+  }
+  if(rc != 0 || fat32_write_mbr(devfd, &layout, sig, 0, sectors,
+                               err, sizeof(err)) != 0) {
+    set_error(j, "%s", err);
+    goto out;
+  }
+  if(fsync(devfd) != 0) {
+    set_error(j, "could not flush the FAT32 volume: %s", strerror(errno));
+    goto out;
+  }
+  tick(j, metadata);
+
+  set_state(j, FJ_VERIFYING, "Checking FAT32", "Verifying the new partition and filesystem");
+  rc = fat32_verify_empty(devfd, &layout, &io, err, sizeof(err));
+  if(rc == 1 || check_cancel(j)) {
+    set_state(j, FJ_CANCELLED, "Cancelled", "FAT32 verification cancelled");
+    goto out;
+  }
+  if(rc != 0 || fat32_verify_mbr(devfd, &layout, sig, 0, sectors,
+                                err, sizeof(err)) != 0) {
+    set_error(j, "%s", err);
+    goto out;
+  }
+  tick(j, metadata);
+  note_add(j, "Verified every sector erased before formatting.");
+  note_add(j, "Verified one empty FAT32 partition and both FAT copies.");
+  set_state(j, FJ_DONE, "Done", "USB erased and FAT32 volume verified.");
+
+out:
+  free(zero);
+  free(readback);
+}
+
 static void
 reset_worker(flash_job_t *j, int devfd) {
   uint64_t       sect = j->device_sector ? j->device_sector : 512;
@@ -1591,28 +2264,29 @@ reset_worker(flash_job_t *j, int devfd) {
    * so the fresh GUID can be guaranteed different from them: any
    * present at the primary header (LBA 1) and at the backup header
    * (current last LBA).  (The legacy MBR signature needs no capture:
-   * it is cleared to zero in the protective MBR.)  A read failure
-   * here refuses the reset before any write. */
+   * it is cleared to zero in the protective MBR.)  An unreadable old
+   * header is metadata damage, not a write failure: record that its
+   * GUID could not be compared and proceed - every sector write and
+   * the mandatory full read-back below must still succeed, and any
+   * real I/O failure there fails the reset as partial. */
   if(read_at_fd(devfd, 512, buf, 512) != 0) {
     int e = errno;
-    set_error(j, "reset read of old GPT header failed at +512 "
-                 "(errno %d) - refusing to reset",
-              e);
-    goto out;
-  }
-  if(!memcmp(buf, "EFI PART", 8)) {
+
+    note_add(j, "old primary GPT header unreadable (errno %d): its disk "
+                "GUID could not be compared - proceeding with reset",
+             e);
+  } else if(!memcmp(buf, "EFI PART", 8)) {
     memcpy(old_primary_guid, buf + 56, 16);
     have_old_primary_guid = 1;
   }
 
   if(read_at_fd(devfd, last_lba * 512, buf, 512) != 0) {
     int e = errno;
-    set_error(j, "reset read of old backup GPT header failed at "
-                 "+%llu (errno %d) - refusing to reset",
-              (unsigned long long)(last_lba * 512), e);
-    goto out;
-  }
-  if(!memcmp(buf, "EFI PART", 8)) {
+
+    note_add(j, "old backup GPT header unreadable (errno %d): its disk "
+                "GUID could not be compared - proceeding with reset",
+             e);
+  } else if(!memcmp(buf, "EFI PART", 8)) {
     memcpy(old_backup_guid, buf + 56, 16);
     have_old_backup_guid = 1;
   }
@@ -1659,26 +2333,8 @@ reset_worker(flash_job_t *j, int devfd) {
    * not narrow this: a reset always covers the whole device. */
   set_total(j, size + RESET_GPT_REBUILD_BYTES + size);
 
-  set_state(j, FJ_FILLING, "Resetting drive",
-            "Zeroing every sector of the drive");
-  memset(buf, 0, IO_CHUNK);
-  for(uint64_t off = 0; off < size;) {
-    if(check_cancel(j)) {
-      set_state(j, FJ_CANCELLED, "Cancelled",
-                "Cancelled during reset - drive state is undefined");
-      goto out;
-    }
-    /* Chunks are IO_CHUNK/sector aligned; on a real block device the
-     * reported size is a sector multiple, so every write is too. */
-    size_t chunk = size - off > IO_CHUNK ? IO_CHUNK : (size_t)(size - off);
-    if(write_at_fd(devfd, off, buf, chunk) != 0) {
-      int e = errno;
-      set_error(j, "reset zero write failed at +%llu (errno %d)",
-                (unsigned long long)off, e);
-      goto out;
-    }
-    off += chunk;
-    tick(j, chunk);
+  if(zero_target(j, devfd, buf) != 0) {
+    goto out;
   }
 
   if(check_cancel(j)) {
@@ -1822,6 +2478,19 @@ out:
   free(entries);
 }
 
+static int
+source_less_mode(int mode) {
+  return mode == FJ_MODE_RESET || mode == FJ_MODE_RESTORE;
+}
+
+const char *
+flash_confirm_verb(int mode) {
+  if(mode == FJ_MODE_RESET) {
+    return "RESET";
+  }
+  return mode == FJ_MODE_RESTORE ? "FORMAT" : "ERASE";
+}
+
 /* ------------------------------------------------------------------ */
 /* thread + control                                                    */
 /* ------------------------------------------------------------------ */
@@ -1830,6 +2499,7 @@ static void *
 worker(void *arg) {
   flash_job_t  *j = arg;
   int           srcfd = -1, devfd = -1, ownedfd = -1, ownedsrcfd = -1;
+  int           stagefd = -1;
   char          warn[256];
   struct stat   st;
   sha256_ctx_t  sc;
@@ -1841,13 +2511,19 @@ worker(void *arg) {
   uint64_t      exp_src_size = 0;
   int           exp_src_valid = 0;
   int           is_reset = 0;
+  flash_binding_t binding;
+  int             binding_valid = 0;
+  int             source_on_target_checked = 0;
 
-  /* Take ownership of the authoritative descriptors opened at
-   * acceptance in flash_start (target and source).  Until the pin
-   * stages below hand them to devfd/srcfd, they stay in
+  memset(&binding, 0, sizeof(binding));
+
+  /* Take ownership of the descriptors opened read-only at acceptance
+   * in flash_start_bound (target inspect fd and pinned source fd).
+   * Until the stages below hand them on, they stay in
    * ownedfd/ownedsrcfd and the out: cleanup closes them plainly on
-   * any early failure (hash error/cancel) - nothing was ever written
-   * through the target one, or read from a re-opened source path. */
+   * any early failure (staging error/cancel) - the target inspect fd
+   * is O_RDONLY and the target is never opened for writing, unmounted
+   * or written through here. */
   pthread_mutex_lock(&j->lock);
   j->started = now_ms();
   ownedfd    = j->device_fd;
@@ -1859,7 +2535,10 @@ worker(void *arg) {
   exp_src_mode = j->source_mode;
   exp_src_size = j->source_size;
   exp_src_valid = j->source_id_valid;
-  is_reset = (j->mode == FJ_MODE_RESET);
+  binding         = j->binding;
+  binding_valid   = j->binding_valid;
+  j->source_staged = 0;
+  is_reset = source_less_mode(j->mode);
   pthread_mutex_unlock(&j->lock);
 
   log_msg("job started: %s -> %s", j->source, j->device);
@@ -1903,6 +2582,17 @@ worker(void *arg) {
                  "- refusing to write");
     goto out;
   }
+  if(binding_valid) {
+    flash_source_snapshot_t now_snap;
+
+    snapshot_from_stat(&st, &now_snap);
+    if(!source_snapshot_equal(&now_snap, &binding.source_id)) {
+      set_error(j, "source changed since preview (request was accepted) "
+                   "- refusing to write");
+      goto out;
+    }
+  }
+
   pthread_mutex_lock(&j->lock);
   j->source_size = (uint64_t)st.st_size;
   pthread_mutex_unlock(&j->lock);
@@ -1912,7 +2602,111 @@ worker(void *arg) {
     goto out;
   }
 
-  /* ---- integrity: hash the source before touching the target ---- */
+  if(!j->dry_run) {
+    /* ---- P1: stage a private verified copy before any writable
+     * open/unmount of the target.  Dry runs keep the original
+     * descriptor + hash loop below (nothing is written anyway). ---- */
+    char stage_err[256];
+    char stage_sha[65];
+
+    if(check_source_not_on_disk(srcfd, j->disk, j, NULL, 0) != 0) {
+      goto out;
+    }
+    source_on_target_checked = 1;
+
+    /* Note: the image-fit check stays in the target-revalidation
+     * block below (after pathname + source-on-target checks, exactly
+     * as before staging existed): a fit refusal here would mask the
+     * more specific race diagnoses, and staging an oversize source is
+     * merely wasted work, never a write. */
+    {
+      const flash_source_snapshot_t *exp_snap =
+          binding_valid ? &binding.source_id : NULL;
+      int src_rc = stage_source_copy(j, srcfd, exp_snap, j->disk, &stagefd,
+                                     stage_sha, stage_err,
+                                     sizeof(stage_err));
+
+      if(src_rc == 1) {
+        set_state(j, FJ_CANCELLED, "Cancelled",
+                  "Cancelled while staging the source - target untouched");
+        goto out;
+      }
+      if(src_rc != 0) {
+        set_error(j, "%s", stage_err[0] ? stage_err : "staging failed");
+        goto out;
+      }
+    }
+
+    pthread_mutex_lock(&j->lock);
+    snprintf(j->sha_src, sizeof(j->sha_src), "%s", stage_sha);
+    j->sha_checked = 0;
+    j->source_staged = 1;
+    /* Staging progress was ticked against its own total; the write
+     * workers set their own totals, so restart progress from zero. */
+    j->done = 0;
+    j->total = 0;
+    j->speed = 0;
+    j->eta = 0;
+    pthread_mutex_unlock(&j->lock);
+
+    note_add(j, "source SHA-256: %s", stage_sha);
+    note_add(j, "private staging copy verified (fsynced, staged bytes "
+                "re-hashed): writing from the staged copy");
+
+    if(j->sha_expected[0]) {
+      if(strlen(j->sha_expected) != 64 ||
+         strncasecmp(j->sha_expected, stage_sha, 64)) {
+        set_error(j,
+                  "SHA-256 mismatch: expected %.64s, source is %.64s - "
+                  "refusing to write",
+                  j->sha_expected, stage_sha);
+        goto out;
+      }
+      pthread_mutex_lock(&j->lock);
+      j->sha_checked = 1;
+      pthread_mutex_unlock(&j->lock);
+      note_add(j, "reference checksum matched");
+    } else {
+      note_add(j, "no reference checksum provided: image authenticity "
+                  "not verified, contents written as-is");
+    }
+
+    /* Re-check the ORIGINAL pinned descriptor's disk identity after
+     * staging: a mount flip during the copy must still refuse before
+     * any unmount/wipe, even though the write now streams from the
+     * staged copy. */
+    if(check_source_not_on_disk(srcfd, j->disk, j, NULL, 0) != 0) {
+      goto out;
+    }
+
+    /* The staged copy itself must positively not live on the target
+     * disk (it would be destroyed by the unmount/wipe it is about to
+     * feed): fd-based, fail closed.  Still before any writable open. */
+    {
+      char sdisk[16];
+      int  src_rc = platform_disk_for_fd(stagefd, sdisk, sizeof(sdisk));
+
+      if(src_rc == -2 || (src_rc == 0 && !strcmp(sdisk, j->disk))) {
+        set_error(j, "refusing: staging area is on the target drive "
+                     "(or its location cannot be verified) - target "
+                     "untouched");
+        goto out;
+      }
+    }
+
+    /* PC recovery only: format-validate the STAGED bytes before the
+     * target is opened for writing or unmounted.  Generic custom
+     * flash (pc_recovery==0) is unrestricted. */
+    if(validate_pc_recovery_or_refuse(j, stagefd, j->source_size,
+                                      binding.pc_recovery) != 0) {
+      goto out;
+    }
+
+    close(srcfd);
+    srcfd = -1;
+  } else {
+  /* ---- integrity (dry run): hash the source before touching the
+   * target.  Nothing is staged and nothing is written. ---- */
   set_state(j, FJ_PREPARING, "Verifying image hash",
             "Computing SHA-256 of the source");
   {
@@ -1967,23 +2761,32 @@ worker(void *arg) {
     note_add(j, "no reference checksum provided: image authenticity "
                 "not verified, contents written as-is");
   }
-  } /* if(!is_reset): source pin validation, hashing, reference SHA-256 */
+
+  /* PC recovery only (dry run): format-validate the PINNED source
+   * before dispatch - a dry run must fail here rather than report OK
+   * for a compressed/unrecognized input.  Generic flash unrestricted. */
+  if(validate_pc_recovery_or_refuse(j, srcfd, j->source_size,
+                                    binding.pc_recovery) != 0) {
+    goto out;
+  }
+  } /* else (dry run): hashing, reference SHA-256, format validation */
+  } /* if(!is_reset): source pin validation, staging/dry hashing */
 
   if(check_cancel(j)) {
     set_state(j, FJ_CANCELLED, "Cancelled", "Cancelled before start");
     goto out;
   }
 
-  /* ---- revalidate the confirmed target descriptor ----
-   * The descriptor was opened once, at confirmation in flash_start
-   * (O_RDWR, or O_RDONLY for a dry run), and held in the job while
-   * the source was hashed.  It now becomes devfd - the descriptor
-   * written through unmount and the write; the target is never
-   * re-opened by pathname.  Before any unmount or write, its
-   * descriptor geometry/identity must still match the snapshot taken
-   * at confirmation, and the pathname must still name that same node
-   * (a same-size replacement during hashing fails here, which a size
-   * check alone cannot catch). */
+  /* ---- revalidate the held read-only target inspect descriptor ----
+   * ownedfd was opened O_RDONLY at bound submission and compared with
+   * the preview binding there; it was held while the source was staged
+   * (or dry-hashed).  Its geometry/identity must still match the
+   * binding, and the pathname must still name that same node (a
+   * same-size replacement during staging fails here, which a size
+   * check alone cannot catch).  The target is promoted to a single
+   * O_RDWR open below - after staging and the protected-mount
+   * precheck - and that writable descriptor is compared again before
+   * any unmount or write. */
   {
     platform_media_info_t expected;
     platform_media_info_t pinned;
@@ -1991,8 +2794,8 @@ worker(void *arg) {
     int                   rc;
 
     pthread_mutex_lock(&j->lock);
-    expected       = j->device_info;
-    expected_valid = j->device_info_valid;
+    expected       = binding_valid ? binding.target : j->device_info;
+    expected_valid = binding_valid ? 1 : j->device_info_valid;
     pthread_mutex_unlock(&j->lock);
 
     if(ownedfd < 0) {
@@ -2000,10 +2803,8 @@ worker(void *arg) {
                    "missing - refusing to write");
       goto out;
     }
-    devfd   = ownedfd;
-    ownedfd = -1;
 
-    rc = platform_media_info_fd(devfd, &pinned);
+    rc = platform_media_info_fd(ownedfd, &pinned);
     if(rc != 0) {
       set_error(j, "cannot confirm geometry of the held target "
                    "descriptor for %s (errno %d)", j->device, -rc);
@@ -2080,20 +2881,14 @@ worker(void *arg) {
      * live on the target disk (fd-based mount identity, fail closed
      * if uncertain).  Replacing the source pathname since acceptance
      * cannot affect this check - it describes the held descriptor -
-     * and a mount-identity change during hashing is still caught
-     * here, before the erase that would destroy the source. */
-    {
-      char src_disk[16];
-      /* Reset has no source descriptor to check (srcfd stays -1). */
-      int src_rc =
-          is_reset ? -1 : platform_disk_for_fd(srcfd, src_disk, sizeof(src_disk));
-
-      if(src_rc == -2 || (src_rc == 0 && !strcmp(src_disk, j->disk))) {
-        set_error(j, "refusing: pinned source file lives on the target "
-                     "drive (or its location cannot be verified) - "
-                     "target untouched");
-        goto out;
-      }
+     * and a mount-identity change during staging is still caught
+     * here, before the erase that would destroy the source.  The
+     * staged (non-dry) path already re-checked the original fd after
+     * staging; dry runs check here, after their hash pass.  Reset has
+     * no source descriptor to check. */
+    if(!is_reset && !source_on_target_checked &&
+       check_source_not_on_disk(srcfd, j->disk, j, NULL, 0) != 0) {
+      goto out;
     }
 
     if(j->mode == FJ_MODE_IMAGE && j->source_size > j->device_size) {
@@ -2113,17 +2908,97 @@ worker(void *arg) {
     if(j->dry_run) {
       set_state(j, FJ_PREPARING, "Preparing",
                 "Dry run: target is not opened for writing");
-      /* Reset keeps its O_RDONLY pinned descriptor for the read-only
+      /* Reset keeps its O_RDONLY inspect descriptor for the read-only
        * dry scan in reset_worker; the other modes close theirs here
        * because their dry-run paths do not read the target.  Either
-       * way a dry run performs no unmount (this branch) and no write. */
-      if(!is_reset) {
-        close(devfd);
-        devfd = -1;
+       * way a dry run performs no unmount (this branch), no writable
+       * open and no write. */
+      if(is_reset) {
+        devfd   = ownedfd;
+        ownedfd = -1;
+      } else {
+        close(ownedfd);
+        ownedfd = -1;
       }
     } else {
       platform_media_info_t now;
+      platform_media_info_t winfo;
       int                   sm;
+
+      /* Protected-mount precheck from a read-only enumeration, before
+       * the target is opened for writing: any mount of this disk
+       * outside the allowed USB mountpoints rejects the whole job
+       * here (unmount_target re-checks again under its own fresh
+       * snapshots, so a mount appearing in between is still caught
+       * before anything is unmounted). */
+      {
+        mount_info_t *mounts;
+        int           n;
+
+        mounts = list_mounts_checked(&n);
+        if(!mounts) {
+          set_error(j, "could not unmount %s: cannot enumerate mounts",
+                    j->disk);
+          goto out;
+        }
+        if(snapshot_has_protected_mount(mounts, n, j->disk, warn,
+                                         sizeof(warn))) {
+          free(mounts);
+          set_error(j, "could not unmount %s: %s", j->disk, warn);
+          goto out;
+        }
+        free(mounts);
+      }
+
+      if(check_cancel(j)) {
+        set_state(j, FJ_CANCELLED, "Cancelled",
+                  "Cancelled before writing - target untouched");
+        goto out;
+      }
+
+      /* Promote with BOTH descriptors open: open O_RDWR once while the
+       * read-only inspect fd (ownedfd, held since bound submission)
+       * stays open, re-check that held descriptor (fstat/ioctl
+       * geometry) while both are open, then compare writable vs held
+       * vs binding and the pathname.  Only after every match is the
+       * old inspect fd closed - no close/open reuse window.  (The API
+       * likewise holds its own preview O_RDONLY fd through approval.) */
+      rc = platform_open_media(j->device, 1, &devfd, &winfo);
+      if(rc != 0) {
+        devfd = -1;
+        set_error(j, "cannot open target %s for writing (%s, errno %d) - "
+                     "target untouched",
+                  j->device, drive_diag_label(drive_diag_from_errno(-rc)),
+                  -rc);
+        goto out;
+      }
+      {
+        platform_media_info_t held_now;
+
+        if(platform_media_info_fd(ownedfd, &held_now) != 0 ||
+           !platform_media_identity_equal(&held_now, &pinned) ||
+           held_now.size != pinned.size || held_now.sector != pinned.sector) {
+          set_error(j, "held target descriptor changed since preview "
+                       "(replaced or a different device) - refusing to "
+                       "write");
+          goto out;
+        }
+      }
+      if(!platform_media_identity_equal(&winfo, &pinned) ||
+         winfo.size != pinned.size || winfo.sector != pinned.sector) {
+        set_error(j, "target device node changed since preview "
+                     "(replaced or a different device) - refusing to "
+                     "write");
+        goto out;
+      }
+      if(!target_path_matches(j->device, &winfo)) {
+        set_error(j, "target pathname no longer points to the confirmed "
+                     "device node (replaced since confirmation) - "
+                     "refusing to write");
+        goto out;
+      }
+      close(ownedfd);
+      ownedfd = -1;
 
       if(unmount_target(j->disk, warn, sizeof(warn)) != 0) {
         set_error(j, "could not unmount %s: %s", j->disk, warn);
@@ -2175,7 +3050,9 @@ worker(void *arg) {
   }
 
   /* ---- decide what gets erased ---- */
-  if(is_reset) {
+  if(j->mode == FJ_MODE_RESTORE) {
+    restore_worker(j, devfd);
+  } else if(is_reset) {
     /* fill_start/fill_end and the progress total are set by
      * reset_worker itself; the erase options above do not apply to a
      * reset, which always zeroes the whole device. */
@@ -2193,7 +3070,9 @@ worker(void *arg) {
       j->fill_start = j->fill_end = 0;
       note_add(j, "random fill disabled: unused space is left untouched");
     }
-    image_worker(j, srcfd, devfd);
+    /* Non-dry writes stream from the staged private copy; dry runs
+     * read the pinned original (they write nothing). */
+    image_worker(j, j->dry_run ? srcfd : stagefd, devfd);
   } else {
     if(j->overwrite_all || j->fill_random) {
       /* overwrite_all forces a full wipe even when fill_random is
@@ -2210,7 +3089,7 @@ worker(void *arg) {
       note_add(j, "random fill disabled: unused clusters may retain "
                   "old data");
     }
-    pup_worker(j, srcfd, devfd);
+    pup_worker(j, j->dry_run ? srcfd : stagefd, devfd);
   }
 
 out:
@@ -2234,6 +3113,10 @@ out:
   }
   if(srcfd >= 0) {
     close(srcfd);
+  }
+  if(stagefd >= 0) {
+    /* Private staged copy (pathname unlinked at creation). */
+    close(stagefd);
   }
   free(hbuf);
 
@@ -2259,226 +3142,337 @@ flash_job_free(flash_job_t *j) {
   pthread_mutex_destroy(&j->lock);
 }
 
-int
-flash_start(flash_job_t *j, int mode, const char *source, const char *device,
-            int verify, int dry_run, int fill_random, int reserve_hidden,
-            int overwrite_all, int uuid_mode, const char *custom_hex,
-            const char *expected_sha, const char *confirm, char *err,
-            size_t errlen) {
-  char        rp[PATH_MAX], disk[16], canon[64], expect[64];
-  struct stat st;
+static int
+flash_job_busy(flash_job_t *j) {
+  int busy;
 
   pthread_mutex_lock(&j->lock);
-  int busy = j->thread_running || j->state == FJ_PREPARING ||
-             j->state == FJ_FILLING || j->state == FJ_WRITING ||
-             j->state == FJ_PATCHING || j->state == FJ_VERIFYING;
+  busy = j->thread_running || j->state == FJ_PREPARING ||
+         j->state == FJ_FILLING || j->state == FJ_WRITING ||
+         j->state == FJ_PATCHING || j->state == FJ_VERIFYING;
   pthread_mutex_unlock(&j->lock);
+  return busy;
+}
 
-  if(busy) {
-    snprintf(err, errlen, "a job is already running");
-    return -2;
+/* Sector/geometry policy for a target snapshot taken from an actual
+ * descriptor (preview inspect fd, bound re-open, or worker inspect
+ * fd).  Messages match the established flash_start refusals. */
+static int
+check_target_geometry(const char *device, int mode,
+                      const platform_media_info_t *info, char *err,
+                      size_t errlen) {
+  if(!info->size) {
+    set_err(err, errlen, "target reports zero size");
+    return -1;
   }
+  if(info->sector == 0) {
+    set_err(err, errlen, "%s reports an unknown logical sector size; "
+                         "refusing to use it",
+            device);
+    return -1;
+  }
+  if(info->sector != 512) {
+    set_err(err, errlen, "%s reports %u-byte logical sectors; only "
+                         "512-byte sectors are supported",
+            device, info->sector);
+    return -1;
+  }
+  if(source_less_mode(mode) && info->size % 512) {
+    set_err(err, errlen, "%s reports %llu bytes, not a multiple of "
+                         "512-byte sectors; refusing to reset it",
+            device, (unsigned long long)info->size);
+    return -1;
+  }
+  if(mode == FJ_MODE_RESTORE) {
+    fat32_t layout;
+    return fat32_compute_empty_layout(info->size / 512, "USB", &layout,
+                                      err, errlen);
+  }
+  if(mode == FJ_MODE_RESET && info->size / 512 < RESET_GPT_MIN_SECTORS) {
+    set_err(err, errlen, "%s is too small for an empty GPT: "
+                         "%llu bytes, needs at least %u sectors "
+                         "(%llu bytes); refusing to reset it",
+            device, (unsigned long long)info->size, RESET_GPT_MIN_SECTORS,
+            (unsigned long long)RESET_GPT_MIN_SECTORS * 512);
+    return -1;
+  }
+  return 0;
+}
 
-  /* Reset is a standalone mode with no source (callers pass an empty
-   * source, or NULL): it skips the source pin/hash/SHA-256 stages in
-   * both this function and the worker, but goes through exactly the
-   * same whole-device, confirmation, protected-mount, descriptor-pin
-   * and sector-geometry checks as the other modes. */
-  const int is_reset = (mode == FJ_MODE_RESET);
+int
+flash_preview_capture(int mode, const char *source, const char *device,
+                      int verify, int dry_run, int fill_random,
+                      int reserve_hidden, int overwrite_all, int uuid_mode,
+                      const char *custom_hex, const char *expected_sha,
+                      flash_binding_t *out, char *err, size_t errlen) {
+  char                    rp[PATH_MAX] = "";
+  char                    disk[16], canon[64];
+  char                    norm_sha[65];
+  unsigned char           guid[16];
+  flash_source_snapshot_t snap;
+  platform_media_info_t   probe;
+  int                     source_fd = -1, target_fd = -1;
+  const int               is_reset = source_less_mode(mode);
+  char                    why[128];
+
+  if(!out) {
+    set_err(err, errlen, "internal error: missing preview output");
+    return -1;
+  }
+  memset(out, 0, sizeof(*out));
+  memset(&snap, 0, sizeof(snap));
+  memset(&probe, 0, sizeof(probe));
+  memset(guid, 0, sizeof(guid));
 
   if(mode != FJ_MODE_IMAGE && mode != FJ_MODE_PUP && !is_reset) {
-    snprintf(err, errlen, "unknown flash mode");
+    set_err(err, errlen, "unknown flash mode");
+    return -1;
+  }
+  if(mode == FJ_MODE_RESTORE && dry_run) {
+    set_err(err, errlen, "use Inspect only before restoring FAT32");
     return -1;
   }
   if(!device || !device[0]) {
-    snprintf(err, errlen, "target must be a whole USB disk (/dev/daN)");
+    set_err(err, errlen, "target must be a whole USB disk (/dev/daN)");
     return -1;
   }
   if(!is_reset && (!source || !source[0])) {
-    snprintf(err, errlen, "source is not a readable file");
+    set_err(err, errlen, "source is not a readable file");
+    return -1;
+  }
+  if(!is_reset && uuid_mode == IMAGE_UUID_CUSTOM &&
+     image_guid_parse(custom_hex, guid) != 0) {
+    set_err(err, errlen, "invalid custom GUID");
+    return -1;
+  }
+  norm_sha[0] = '\0';
+  if(!is_reset && normalize_expected_sha(expected_sha, norm_sha) != 0) {
+    set_err(err, errlen, "sha256 must be 64 hex characters");
     return -1;
   }
 
-  /* No worker is running, so no descriptor is held: normalize the
-   * fields (flash_job_init memsets them to 0) before storing ours. */
-  pthread_mutex_lock(&j->lock);
-  j->device_fd = -1;
-  j->source_fd = -1;
-  pthread_mutex_unlock(&j->lock);
-
-  /* Pin the source descriptor from the accepted request now: the
-   * worker hashes and reads through this fd, and every source
-   * identity/on-target validation below is made on it (fstat and
-   * fd-based mount lookup), so replacing the pathname afterwards -
-   * including with a file on the target disk - cannot change the
-   * source being flashed from.  All failures close it. */
-  int        source_fd = -1;
-  uint64_t   snap_src_size = 0;
-  dev_t      snap_src_dev = 0;
-  ino_t      snap_src_ino = 0;
-  mode_t     snap_src_mode = 0;
-
-  if(!is_reset) {
-  if(!realpath(source, rp)) {
-    snprintf(err, errlen, "source is not a readable file");
+  /* Read-only pins only: source O_RDONLY, target O_RDONLY. */
+  if(!is_reset &&
+     open_source_pinned(source, rp, &source_fd, &snap, err, errlen) != 0) {
     return -1;
   }
-  source_fd = open(rp, O_RDONLY);
-  if(source_fd < 0) {
-    snprintf(err, errlen, "source is not a readable file");
-    return -1;
-  }
-  if(fstat(source_fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-    close(source_fd);
-    snprintf(err, errlen, "source is not a regular file");
-    return -1;
-  }
-  if(st.st_size == 0) {
-    close(source_fd);
-    snprintf(err, errlen, "source file is empty");
-    return -1;
-  }
-  snap_src_size = (uint64_t)st.st_size;
-  snap_src_dev  = st.st_dev;
-  snap_src_ino  = st.st_ino;
-  snap_src_mode = st.st_mode;
-  } /* if(!is_reset): pin the source descriptor (reset has none) */
   if(extract_disk(device, disk, sizeof(disk)) != 0) {
     close(source_fd);
-    snprintf(err, errlen, "target must be a whole USB disk (/dev/daN)");
+    set_err(err, errlen, "target must be a whole USB disk (/dev/daN)");
     return -1;
   }
   if(platform_disk_path(disk, canon, sizeof(canon)) != 0 ||
      strcmp(canon, device)) {
     close(source_fd);
-    snprintf(err, errlen, "unknown target device");
+    set_err(err, errlen, "unknown target device");
     return -1;
   }
-
-  if(!is_reset) {
-    /* FD-based on-target validation (fail closed if uncertain): the
-     * pinned source descriptor's mount identity, not its pathname.
-     * Checked before device_protected so a source that is itself on
-     * the target is reported as such, not masked by target-state
-     * errors. */
-    char src_disk[16];
-    int  src_rc = platform_disk_for_fd(source_fd, src_disk, sizeof(src_disk));
-
-    if(src_rc == -2 || (src_rc == 0 && !strcmp(src_disk, disk))) {
-      close(source_fd);
-      snprintf(err, errlen, "refusing: source file lives on the target "
-                             "drive (or its location cannot be verified)");
-      return -1;
-    }
+  if(!is_reset &&
+     check_source_not_on_disk(source_fd, disk, NULL, err, errlen) != 0) {
+    close(source_fd);
+    return -1;
   }
-
-  char why[128];
   if(device_protected(disk, why, sizeof(why))) {
     close(source_fd);
-    snprintf(err, errlen, "%s", why);
+    set_err(err, errlen, "%s", why);
     return -1;
   }
-
-  snprintf(expect, sizeof(expect), "%s %s", is_reset ? "RESET" : "ERASE",
-           disk);
-  if(!confirm || strcmp(confirm, expect)) {
+  if(open_target_inspect(device, &target_fd, &probe, err, errlen) != 0) {
     close(source_fd);
-    snprintf(err, errlen, "confirmation mismatch: expected \"%s\"", expect);
     return -1;
   }
-
-  /* Open the authoritative target descriptor at confirmation time -
-   * O_RDWR for a real write, O_RDONLY for a dry run - and snapshot its
-   * identity + geometry.  The descriptor stays open in the job while
-   * the worker hashes the source and is the very descriptor written
-   * through afterwards; there is no re-open by pathname.  The worker
-   * re-checks this descriptor's geometry and that the pathname still
-   * names the same node before unmounting or writing anything, and
-   * refuses if either changed (same-size replacement included).
-   * Every failure path from here to thread creation closes it. */
-  platform_media_info_t probe;
-  int                   target_fd = -1;
-  {
-    int rc = platform_open_media(device, !dry_run, &target_fd, &probe);
-    if(rc != 0) {
-      close(source_fd);
-      snprintf(err, errlen, "cannot probe target device (errno %d)", -rc);
-      return -1;
-    }
-    if(!probe.size) {
-      close(target_fd);
-      close(source_fd);
-      snprintf(err, errlen, "target reports zero size");
-      return -1;
-    }
-    if(probe.sector == 0) {
-      close(target_fd);
-      close(source_fd);
-      snprintf(err, errlen, "%s reports an unknown logical sector size; "
-               "refusing to use it", device);
-      return -1;
-    }
-    if(probe.sector != 512) {
-      close(target_fd);
-      close(source_fd);
-      snprintf(err, errlen, "%s reports %u-byte logical sectors; only "
-               "512-byte sectors are supported", device, probe.sector);
-      return -1;
-    }
-    if(is_reset && (probe.size % 512)) {
-      close(target_fd);
-      close(source_fd);
-      snprintf(err, errlen, "%s reports %llu bytes, not a multiple of "
-               "512-byte sectors; refusing to reset it",
-               device, (unsigned long long)probe.size);
-      return -1;
-    }
-    if(is_reset && probe.size / 512 < RESET_GPT_MIN_SECTORS) {
-      close(target_fd);
-      close(source_fd);
-      snprintf(err, errlen, "%s is too small for an empty GPT: "
-               "%llu bytes, needs at least %u sectors (%llu bytes); "
-               "refusing to reset it",
-               device, (unsigned long long)probe.size,
-               RESET_GPT_MIN_SECTORS,
-               (unsigned long long)RESET_GPT_MIN_SECTORS * 512);
-      return -1;
-    }
-  }
-
-  image_patchset_free(&j->patches);
-
-  if(!is_reset && expected_sha && strlen(expected_sha) > 64) {
+  if(check_target_geometry(device, mode, &probe, err, errlen) != 0) {
     close(target_fd);
     close(source_fd);
-    snprintf(err, errlen, "sha256 must be at most 64 characters");
     return -1;
   }
+
+  out->valid     = 1;
+  out->mode      = mode;
+  out->pc_recovery = 0; /* API sets 1 after capture for PC recovery */
+  snprintf(out->device, sizeof(out->device), "%s", device);
+  snprintf(out->disk, sizeof(out->disk), "%s", disk);
+  snprintf(out->source, sizeof(out->source), "%s", is_reset ? "" : rp);
+  out->target    = probe;
+  out->source_id = snap;
+  out->verify          = !!verify;
+  out->dry_run         = !!dry_run;
+  out->fill_random     = !!fill_random;
+  out->reserve_hidden  = !!reserve_hidden;
+  out->overwrite_all   = !!overwrite_all;
+  out->uuid_mode       = uuid_mode;
+  memcpy(out->custom_guid, guid, 16);
+  snprintf(out->expected_sha, sizeof(out->expected_sha), "%s", norm_sha);
+
+  close(target_fd);
+  close(source_fd);
+  if(err && errlen) {
+    err[0] = '\0';
+  }
+  return 0;
+}
+
+int
+flash_start_bound(flash_job_t *j, const flash_binding_t *binding,
+                  const char *confirm, char *err, size_t errlen) {
+  flash_binding_t         b;
+  char                    expect[64], canon[64], disk[16], rp[PATH_MAX];
+  char                    norm_sha[65];
+  flash_source_snapshot_t snap;
+  platform_media_info_t   probe;
+  int                     source_fd = -1, target_fd = -1;
+  int                     is_reset;
+  char                    why[128];
+
+  if(err && errlen) {
+    err[0] = '\0';
+  }
+  if(!j || !binding || !binding->valid) {
+    set_err(err, errlen,
+            "missing or invalid preview confirmation - refusing to write");
+    return -1;
+  }
+  /* Work on a copy; the caller's pc_recovery (set by the API after
+   * capture) is preserved, never recaptured away. */
+  b            = *binding;
+  b.pc_recovery = b.pc_recovery ? 1 : 0;
+
+  if(flash_job_busy(j)) {
+    set_err(err, errlen, "a job is already running");
+    return -2;
+  }
+
+  is_reset = source_less_mode(b.mode);
+  if(b.mode != FJ_MODE_IMAGE && b.mode != FJ_MODE_PUP && !is_reset) {
+    set_err(err, errlen, "unknown flash mode");
+    return -1;
+  }
+  if(is_reset) {
+    b.pc_recovery = 0; /* reset has no source to validate */
+    b.verify = 1;
+  }
+  if(b.mode == FJ_MODE_RESTORE && b.dry_run) {
+    set_err(err, errlen, "use Inspect only before restoring FAT32");
+    return -1;
+  }
+  if(extract_disk(b.device, disk, sizeof(disk)) != 0 ||
+     strcmp(disk, b.disk)) {
+    set_err(err, errlen, "invalid target in preview confirmation - "
+                         "refusing to write");
+    return -1;
+  }
+
+  if(confirm) {
+    snprintf(expect, sizeof(expect), "%s %s",
+             flash_confirm_verb(b.mode), b.disk);
+    if(strcmp(confirm, expect)) {
+      set_err(err, errlen, "confirmation mismatch: expected \"%s\"",
+              expect);
+      return -1;
+    }
+  }
+
+  /* Re-open the source read-only and compare the ACTUAL descriptor
+   * with the preview snapshot (path, identity, size, mode, times). */
+  memset(&snap, 0, sizeof(snap));
+  if(!is_reset) {
+    if(open_source_pinned(b.source, rp, &source_fd, &snap, err,
+                          errlen) != 0) {
+      return -1;
+    }
+    if(strcmp(rp, b.source) ||
+       !source_snapshot_equal(&snap, &b.source_id)) {
+      close(source_fd);
+      set_err(err, errlen,
+              "source changed since preview - refusing to write");
+      return -1;
+    }
+  }
+
+  if(platform_disk_path(b.disk, canon, sizeof(canon)) != 0 ||
+     strcmp(canon, b.device)) {
+    close(source_fd);
+    set_err(err, errlen, "unknown target device");
+    return -1;
+  }
+  if(!is_reset &&
+     check_source_not_on_disk(source_fd, b.disk, NULL, err, errlen) != 0) {
+    close(source_fd);
+    return -1;
+  }
+  if(device_protected(b.disk, why, sizeof(why))) {
+    close(source_fd);
+    set_err(err, errlen, "%s", why);
+    return -1;
+  }
+
+  /* Re-open the target read-only and compare the ACTUAL descriptor
+   * with the previewed identity/geometry.  This is the P0 rejection
+   * point for a same-name/same-size replacement between preview and
+   * approval: it fires before any job is queued, any writable open,
+   * or any unmount, leaving both nodes byte-identical. */
+  if(open_target_inspect(b.device, &target_fd, &probe, err, errlen) != 0) {
+    close(source_fd);
+    return -1;
+  }
+  if(check_target_geometry(b.device, b.mode, &probe, err, errlen) != 0) {
+    close(target_fd);
+    close(source_fd);
+    return -1;
+  }
+  if(!platform_media_identity_equal(&probe, &b.target) ||
+     probe.size != b.target.size || probe.sector != b.target.sector) {
+    close(target_fd);
+    close(source_fd);
+    set_err(err, errlen,
+            "target changed since preview (replaced or a different "
+            "device) - refusing to write");
+    return -1;
+  }
+  if(!target_path_matches(b.device, &probe)) {
+    close(target_fd);
+    close(source_fd);
+    set_err(err, errlen,
+            "target pathname no longer points to the confirmed device "
+            "node (replaced since confirmation) - refusing to write");
+    return -1;
+  }
+
+  norm_sha[0] = '\0';
+  if(!is_reset && normalize_expected_sha(b.expected_sha, norm_sha) != 0) {
+    close(target_fd);
+    close(source_fd);
+    set_err(err, errlen, "sha256 must be 64 hex characters");
+    return -1;
+  }
+  snprintf(b.expected_sha, sizeof(b.expected_sha), "%s", norm_sha);
+
+  image_patchset_free(&j->patches);
 
   pthread_mutex_lock(&j->lock);
   memset(j->notes, 0, sizeof(j->notes));
   j->nnotes = 0;
   j->analysis[0] = '\0';
-  j->mode = mode;
-  snprintf(j->source, sizeof(j->source), "%s", is_reset ? "" : rp);
-  snprintf(j->device, sizeof(j->device), "%s", device);
-  snprintf(j->disk, sizeof(j->disk), "%s", disk);
-  j->verify          = !!verify;
-  j->dry_run         = !!dry_run;
-  j->fill_random     = !!fill_random;
-  j->reserve_hidden  = !!reserve_hidden;
-  j->overwrite_all   = !!overwrite_all;
-  j->uuid_mode       = uuid_mode;
-  memset(j->custom_guid, 0, 16);
+  j->mode = b.mode;
+  snprintf(j->source, sizeof(j->source), "%s", b.source);
+  snprintf(j->device, sizeof(j->device), "%s", b.device);
+  snprintf(j->disk, sizeof(j->disk), "%s", b.disk);
+  j->verify          = b.verify;
+  j->dry_run         = b.dry_run;
+  j->fill_random     = b.fill_random;
+  j->reserve_hidden  = b.reserve_hidden;
+  j->overwrite_all   = b.overwrite_all;
+  j->uuid_mode       = b.uuid_mode;
+  memcpy(j->custom_guid, b.custom_guid, 16);
   j->sha_src[0] = '\0';
   j->sha_checked = 0;
   snprintf(j->sha_expected, sizeof(j->sha_expected), "%s",
-           is_reset || !expected_sha ? "" : expected_sha);
-  j->source_size = snap_src_size;
+           b.expected_sha);
+  j->source_size = is_reset ? 0 : snap.size;
   j->source_fd = source_fd;
-  j->source_dev = snap_src_dev;
-  j->source_ino = snap_src_ino;
-  j->source_mode = snap_src_mode;
+  j->source_dev = snap.dev;
+  j->source_ino = snap.ino;
+  j->source_mode = snap.mode;
   j->source_id_valid = is_reset ? 0 : 1;
   j->device_size = probe.size;
   j->device_sector = probe.sector;
@@ -2487,6 +3481,10 @@ flash_start(flash_job_t *j, int mode, const char *source, const char *device,
   j->device_info = probe;
   j->device_info_valid = 1;
   j->device_fd = target_fd;
+  j->binding = b;
+  j->binding_valid = 1;
+  j->source_staged = 0;
+  j->target_may_be_modified = 0;
   j->fill_seed = 0;
   j->fill_start = j->fill_end = 0;
   j->total = 0;
@@ -2500,35 +3498,67 @@ flash_start(flash_job_t *j, int mode, const char *source, const char *device,
   j->state = FJ_PREPARING;
   j->cancel = 0;
 
-  if(!is_reset && uuid_mode == IMAGE_UUID_CUSTOM &&
-     image_guid_parse(custom_hex, j->custom_guid) != 0) {
-    j->state = FJ_IDLE;
-    j->device_fd = -1;
-    j->source_fd = -1;
-    close(target_fd);
-    close(source_fd);
-    pthread_mutex_unlock(&j->lock);
-    snprintf(err, errlen, "invalid custom GUID");
-    return -1;
-  }
-
   j->thread_running = 1;
   if(pthread_create(&j->thread, NULL, worker, j) != 0) {
     j->thread_running = 0;
     j->state = FJ_IDLE;
     j->device_fd = -1;
     j->source_fd = -1;
+    j->binding_valid = 0;
     close(target_fd);
     close(source_fd);
     pthread_mutex_unlock(&j->lock);
-    snprintf(err, errlen, "failed to start worker thread");
+    set_err(err, errlen, "failed to start worker thread");
     return -1;
   }
   pthread_mutex_unlock(&j->lock);
   pthread_detach(j->thread);
 
-  err[0] = '\0';
+  if(err && errlen) {
+    err[0] = '\0';
+  }
   return 0;
+}
+
+int
+flash_start(flash_job_t *j, int mode, const char *source, const char *device,
+            int verify, int dry_run, int fill_random, int reserve_hidden,
+            int overwrite_all, int uuid_mode, const char *custom_hex,
+            const char *expected_sha, const char *confirm, char *err,
+            size_t errlen) {
+  flash_binding_t b;
+  char            expect[64];
+  int             rc;
+
+  if(!j) {
+    set_err(err, errlen, "internal error: missing flash job");
+    return -1;
+  }
+  if(flash_job_busy(j)) {
+    set_err(err, errlen, "a job is already running");
+    return -2;
+  }
+
+  /* Legacy path: capture the binding at submission time (no
+   * preview-to-confirmation gap protection of its own - the server
+   * token flow uses flash_preview_capture + flash_start_bound). */
+  rc = flash_preview_capture(mode, source, device, verify, dry_run,
+                             fill_random, reserve_hidden, overwrite_all,
+                             uuid_mode, custom_hex, expected_sha, &b, err,
+                             errlen);
+  if(rc != 0) {
+    return rc;
+  }
+  if(!confirm) {
+    snprintf(expect, sizeof(expect), "%s %s",
+             flash_confirm_verb(mode), b.disk);
+    set_err(err, errlen, "confirmation mismatch: expected \"%s\"", expect);
+    return -1;
+  }
+  if(err && errlen) {
+    err[0] = '\0';
+  }
+  return flash_start_bound(j, &b, confirm, err, errlen);
 }
 
 void
@@ -2586,6 +3616,9 @@ flash_snapshot(flash_job_t *j, flash_snapshot_t *s) {
   snprintf(s->sha_src, sizeof(s->sha_src), "%s", j->sha_src);
   snprintf(s->sha_expected, sizeof(s->sha_expected), "%s", j->sha_expected);
   s->sha_checked = j->sha_checked;
+  s->source_staged = j->source_staged;
+  s->pc_recovery   = j->binding_valid ? (j->binding.pc_recovery ? 1 : 0) : 0;
+  s->target_may_be_modified = j->target_may_be_modified;
   snprintf(s->analysis, sizeof(s->analysis), "%s", j->analysis);
   pthread_mutex_unlock(&j->lock);
 }

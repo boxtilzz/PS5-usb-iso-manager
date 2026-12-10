@@ -15,6 +15,20 @@
  * installed eboot.elf on every failure, no leftover temporary files,
  * the hardcoded official release URL, the loopback mock-URL seam, and
  * a successful verified install (including restart-ready semantics).
+ *
+ * GitHub metadata coverage (via the mock download_http_json()):
+ * the mock transport also serves fixed-repo api.github.com release
+ * metadata JSON generated from the fixture (real hash/size/tag), with
+ * per-case corruptions -- digest/tag/draft/duplicate/missing/malformed
+ * metadata and asset-size mismatch must all fail closed before commit.
+ *
+ * P2 durability coverage: ETCHER_UPDATE_FAULT injection at the install
+ * rename, the directory flushes around it, installed-file
+ * verification, rollback, and post-install backup cleanup, asserting
+ * the exact on-disk artifact (previous payload, new payload, or the
+ * retained .eboot.elf.previous), the UI state ("done" / "error" /
+ * "unverified") and the restart binding (verified_version /
+ * verified_sha256 / update_restart_ready()) after each fault.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -69,6 +83,25 @@ static enum mock_mode mock_mode = MOCK_SERVE;
 static char           mock_fixture[512] = "";
 static char           mock_last_url[1024] = "";
 
+enum mock_meta_mode {
+  META_NORMAL = 0,
+  META_DIGEST_MISMATCH,
+  META_MISSING_ASSET,
+  META_DUPLICATE,
+  META_NO_DIGEST,
+  META_BAD_DIGEST,
+  META_TAG_MISMATCH,
+  META_DRAFT,
+  META_URL_MISMATCH,
+  META_SIZE_MISMATCH,
+  META_FAIL,
+  META_OVERSIZE
+};
+
+static enum mock_meta_mode mock_meta_mode = META_NORMAL;
+
+static int hash_file(const char *path, char out[65]); /* defined below */
+
 static void
 mock_write_all(int fd, const void *buf, size_t len) {
   const unsigned char *p = (const unsigned char *)buf;
@@ -86,22 +119,158 @@ mock_write_all(int fd, const void *buf, size_t len) {
   }
 }
 
+/* Serve a generated api.github.com release-metadata document for the
+ * tag in url, derived from the current fixture's real hash and size
+ * (field order and nested objects mimic GitHub's, including braces
+ * inside a string value), with mock_meta_mode corruptions applied.
+ * Honours the progress/cancel contract like the payload path. */
+static int
+mock_serve_metadata(const char *url, int out_fd,
+                    download_progress_fn progress, void *context, char *err,
+                    size_t errlen) {
+  char         tag[64], sha[65], digest[80], asset_url[512], name[64];
+  char         draft[8], tag_name[64], asset[2048], json[4096];
+  char         padbuf[8192];
+  const char  *slash = strrchr(url, '/');
+  struct stat  st;
+  uint64_t     size, total, done;
+  int          n, pad = 0;
+
+  if(!slash || !slash[1] || snprintf(tag, sizeof(tag), "%s", slash + 1) >=
+                                  (int)sizeof(tag) ||
+     hash_file(mock_fixture, sha) != 0 || stat(mock_fixture, &st) != 0) {
+    snprintf(err, errlen, "mock metadata fixture unavailable");
+    return -1;
+  }
+  snprintf(digest, sizeof(digest), "sha256:%s", sha);
+  snprintf(name, sizeof(name), "%s", UPDATE_ASSET_NAME);
+  snprintf(asset_url, sizeof(asset_url),
+           "https://github.com/" UPDATE_RELEASE_REPO
+           "/releases/download/%s/" UPDATE_ASSET_NAME,
+           tag);
+  snprintf(draft, sizeof(draft), "false");
+  snprintf(tag_name, sizeof(tag_name), "%s", tag);
+  size = (uint64_t)st.st_size;
+  switch(mock_meta_mode) {
+  case META_DIGEST_MISMATCH:
+    memset(digest + 7, '0', 64);
+    break;
+  case META_BAD_DIGEST:
+    snprintf(digest, sizeof(digest), "sha256:xyz");
+    break;
+  case META_MISSING_ASSET:
+    snprintf(name, sizeof(name), "other.elf");
+    break;
+  case META_URL_MISMATCH:
+    snprintf(asset_url, sizeof(asset_url),
+             "https://github.com/evil/example/releases/download/%s/"
+             UPDATE_ASSET_NAME,
+             tag);
+    break;
+  case META_SIZE_MISMATCH:
+    size += 1;
+    break;
+  case META_DRAFT:
+    snprintf(draft, sizeof(draft), "true");
+    break;
+  case META_TAG_MISMATCH:
+    snprintf(tag_name, sizeof(tag_name), "v9.9.9");
+    break;
+  case META_OVERSIZE:
+    pad = 300000;
+    break;
+  default:
+    break;
+  }
+  if(mock_meta_mode == META_NO_DIGEST) {
+    n = snprintf(asset, sizeof(asset),
+                 "{\"name\":\"%s\",\"label\":\"\",\"uploader\":{\"login\":"
+                 "\"boxtilzz\",\"id\":296670867},\"content_type\":"
+                 "\"application/octet-stream\",\"state\":\"uploaded\","
+                 "\"size\":%llu,\"browser_download_url\":\"%s\"}",
+                 name, (unsigned long long)size, asset_url);
+  } else {
+    n = snprintf(asset, sizeof(asset),
+                 "{\"name\":\"%s\",\"label\":\"\",\"uploader\":{\"login\":"
+                 "\"boxtilzz\",\"id\":296670867},\"content_type\":"
+                 "\"application/octet-stream\",\"state\":\"uploaded\","
+                 "\"size\":%llu,\"digest\":\"%s\","
+                 "\"browser_download_url\":\"%s\"}",
+                 name, (unsigned long long)size, digest, asset_url);
+  }
+  if(n < 0 || n >= (int)sizeof(asset)) {
+    snprintf(err, errlen, "mock metadata asset too large");
+    return -1;
+  }
+  if(mock_meta_mode == META_DUPLICATE) {
+    n = snprintf(json, sizeof(json),
+                 "{\"tag_name\":\"%s\",\"draft\":%s,\"prerelease\":false,"
+                 "\"assets\":[%s,%s],\"body\":\"notes with } brace and "
+                 "{ brace\",\"tarball_url\":\"https://api.github.com/x\"}",
+                 tag_name, draft, asset, asset);
+  } else {
+    n = snprintf(json, sizeof(json),
+                 "{\"tag_name\":\"%s\",\"draft\":%s,\"prerelease\":false,"
+                 "\"assets\":[%s],\"body\":\"notes with } brace and "
+                 "{ brace\",\"tarball_url\":\"https://api.github.com/x\"}",
+                 tag_name, draft, asset);
+  }
+  if(n < 0 || n >= (int)sizeof(json)) {
+    snprintf(err, errlen, "mock metadata too large");
+    return -1;
+  }
+  total = (uint64_t)n + (uint64_t)pad;
+  if(progress && progress(context, 0, total)) {
+    return 1;
+  }
+  mock_write_all(out_fd, json, (size_t)n);
+  done = (uint64_t)n;
+  if(progress && progress(context, done, total)) {
+    return 1;
+  }
+  memset(padbuf, ' ', sizeof(padbuf));
+  while(pad > 0) {
+    int chunk = pad > (int)sizeof(padbuf) ? (int)sizeof(padbuf) : pad;
+
+    mock_write_all(out_fd, padbuf, (size_t)chunk);
+    done += (uint64_t)chunk;
+    pad -= chunk;
+    if(progress && progress(context, done, total)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
 /* Local transport mock: copies the fixture file to out_fd, honouring
- * the progress/cancel contract of download_http(). */
-int
-download_http(const char *url, int out_fd, download_progress_fn progress,
-              void *context, char *err, size_t errlen) {
+ * the progress/cancel contract of download_http().  Release-metadata
+ * URLs (…/releases/tags/…) are served generated JSON instead. */
+static int
+mock_download(const char *url, int out_fd, download_progress_fn progress,
+              void *context, char *err, size_t errlen, int json_mode) {
   int           fd;
   struct stat   st;
   unsigned char buf[8192];
   uint64_t      bytes = 0;
+  int           is_meta;
 
   snprintf(mock_last_url, sizeof(mock_last_url), "%s", url ? url : "");
   if(err && errlen) {
     err[0] = '\0';
   }
+  is_meta = url && strstr(url, "/releases/tags/") != NULL;
   if(mock_mode == MOCK_FAIL) {
     snprintf(err, errlen, "mock transport failure");
+    return -1;
+  }
+  if(is_meta && mock_meta_mode == META_FAIL) {
+    snprintf(err, errlen, "mock metadata failure");
+    return -1;
+  }
+  if(json_mode && !is_meta) {
+    /* The JSON purpose is only ever used for release metadata here;
+     * anything else would be an updater bug. */
+    snprintf(err, errlen, "mock json purpose for non-metadata URL");
     return -1;
   }
   if(mock_mode == MOCK_SLOW) {
@@ -113,6 +282,9 @@ download_http(const char *url, int out_fd, download_progress_fn progress,
       }
       usleep(10000);
     }
+  }
+  if(is_meta) {
+    return mock_serve_metadata(url, out_fd, progress, context, err, errlen);
   }
   if(mock_mode == MOCK_OVERSIZE) {
     static unsigned char zeros[65536];
@@ -159,6 +331,28 @@ download_http(const char *url, int out_fd, download_progress_fn progress,
   }
   close(fd);
   return 0;
+}
+
+int
+download_http(const char *url, int out_fd, download_progress_fn progress,
+              void *context, char *err, size_t errlen) {
+  return mock_download(url, out_fd, progress, context, err, errlen, 0);
+}
+
+/* JSON-purpose entry point (see download_transport.h): HTTPS only,
+ * like the real transport.  The byte bound is enforced by the
+ * updater's metadata progress callback in this mock; the real
+ * transports enforce it themselves as well. */
+int
+download_http_json(const char *url, int out_fd, uint64_t max_bytes,
+                   download_progress_fn progress, void *context, char *err,
+                   size_t errlen) {
+  (void)max_bytes;
+  if(!url || strncmp(url, "https://", 8) != 0) {
+    snprintf(err, errlen, "mock json purpose requires https");
+    return -1;
+  }
+  return mock_download(url, out_fd, progress, context, err, errlen, 1);
 }
 
 /* ------------------------------------------------------------------ */
@@ -380,6 +574,33 @@ dir_has_only_eboot(const char *dir) {
   return count == 1 && saw_eboot;
 }
 
+/* Exactly eboot.elf plus the retained previous payload: the state a
+ * failed rollback (durability unknown) must leave behind. */
+static int
+dir_has_eboot_and_backup(const char *dir) {
+  DIR           *d = opendir(dir);
+  struct dirent *dp;
+  int            count = 0, saw_eboot = 0, saw_backup = 0;
+
+  if(!d) {
+    return 0;
+  }
+  while((dp = readdir(d)) != NULL) {
+    if(!strcmp(dp->d_name, ".") || !strcmp(dp->d_name, "..")) {
+      continue;
+    }
+    count++;
+    if(!strcmp(dp->d_name, "eboot.elf")) {
+      saw_eboot = 1;
+    }
+    if(!strcmp(dp->d_name, UPDATE_BACKUP_NAME)) {
+      saw_backup = 1;
+    }
+  }
+  closedir(d);
+  return count == 2 && saw_eboot && saw_backup;
+}
+
 static int
 wait_idle(void) {
   int i;
@@ -402,6 +623,77 @@ status_now(void) {
 
   update_status(&st);
   return st;
+}
+
+/* Arm (spec != NULL) or clear (spec == NULL) commit fault injection
+ * for the next update attempt.  Read by the worker thread at each
+ * commit point, so it must stay set until wait_idle() returns. */
+static void
+set_update_fault(const char *spec) {
+  if(spec && *spec) {
+    setenv("ETCHER_UPDATE_FAULT", spec, 1);
+  } else {
+    unsetenv("ETCHER_UPDATE_FAULT");
+  }
+}
+
+/* Restart readiness must be bound to exactly this verified artifact:
+ * snapshot fields and the getter must agree. */
+static void
+expect_bound(const char *sha, const char *ver, const char *label) {
+  update_status_t st;
+
+  update_status(&st);
+  checks++;
+  if(st.restart_ready == 1 && update_restart_ready() == 1 &&
+     !strcmp(st.verified_sha256, sha) && !strcmp(st.verified_version, ver) &&
+     st.github_digest_match == 1 && !strcmp(st.github_sha256, sha)) {
+    printf("  ok: bound to %s (%s): %s\n", ver, sha, label);
+  } else {
+    failures++;
+    printf("  FAIL: bound to %s (%s): %s -> ready=%d/%d ver=%s sha=%s "
+           "github=%s match=%d\n",
+           ver, sha, label, st.restart_ready, update_restart_ready(),
+           st.verified_version, st.verified_sha256, st.github_sha256,
+           st.github_digest_match);
+  }
+}
+
+static void
+expect_no_bound(const char *label) {
+  update_status_t st;
+
+  update_status(&st);
+  checks++;
+  if(st.restart_ready == 0 && update_restart_ready() == 0 &&
+     st.verified_sha256[0] == '\0' && st.verified_version[0] == '\0' &&
+     st.github_sha256[0] == '\0' && st.github_digest_match == 0) {
+    printf("  ok: no restart binding: %s\n", label);
+  } else {
+    failures++;
+    printf("  FAIL: no restart binding: %s -> ready=%d/%d ver=%s sha=%s "
+           "github=%s match=%d\n",
+           label, st.restart_ready, update_restart_ready(),
+           st.verified_version, st.verified_sha256, st.github_sha256,
+           st.github_digest_match);
+  }
+}
+
+/* A metadata rejection must surface as state "error" (not changed)
+ * whose message names the metadata problem. */
+static void
+expect_meta_rejected(const char *substr, const char *label) {
+  update_status_t st;
+
+  update_status(&st);
+  checks++;
+  if(!strcmp(st.state, "error") && strstr(st.error, substr)) {
+    printf("  ok: metadata rejected (%s): %s\n", label, st.error);
+  } else {
+    failures++;
+    printf("  FAIL: metadata rejected (%s): state=%s error=%s\n", label,
+           st.state, st.error);
+  }
 }
 
 static void
@@ -429,20 +721,36 @@ run_and_wait(const char *version, const char *sha) {
   return wait_idle();
 }
 
+/* One corrupted-metadata attempt against the OLD-EBOOT sentinel: must
+ * fail closed with the named metadata error, sentinel intact, no
+ * temp/backup left, and no restart binding. */
+static void
+meta_reject_case(enum mock_meta_mode mode, const char *version,
+                 const char *sha, const char *substr, const char *label,
+                 const char *installed, const char *install_dir) {
+  mock_meta_mode = mode;
+  check(run_and_wait(version, sha) == 0, label);
+  mock_meta_mode = META_NORMAL;
+  expect_meta_rejected(substr, label);
+  check(file_equals_text(installed, "OLD-EBOOT"), label);
+  check(dir_has_only_eboot(install_dir), label);
+  expect_no_bound(label);
+}
+
 /* ------------------------------------------------------------------ */
 
 int
 main(void) {
   char          tmpl[] = "/tmp/etcher-update-test-XXXXXX";
   char         *sb;
-  char          install_dir[256], installed[512];
+  char          install_dir[256], installed[512], backup[512], other[512];
   char          good[512], good2[512], badtext[512], mutant[512];
   char          good_sha[65], good2_sha[65], upper_sha[65];
   char          valid_sha[65];
   /* Versions are derived from the running ETCHER_VERSION so this test
    * keeps working when the payload version is bumped. */
   char          ver_next[24], ver_next_v[25], ver_next2[24], ver_next3[24];
-  char          ver_same_v[25], ver_older[24], want_url[256];
+  char          ver_same_v[25], ver_older[24], want_url[256], want_meta_url[256];
   unsigned      vmaj = 0, vmin = 0, vpat = 0;
   struct stat   st;
   update_status_t s;
@@ -457,12 +765,15 @@ main(void) {
   printf("update_test sandbox: %s\n", sb);
   snprintf(install_dir, sizeof(install_dir), "%s/install", sb);
   snprintf(installed, sizeof(installed), "%s/eboot.elf", install_dir);
+  snprintf(backup, sizeof(backup), "%s/" UPDATE_BACKUP_NAME, install_dir);
+  snprintf(other, sizeof(other), "%s/other-payload", sb);
   if(mkdir(install_dir, 0755) != 0) {
     fprintf(stderr, "FAIL: cannot create install dir\n");
     return 1;
   }
   setenv("ETCHER_UPDATE_DIR", install_dir, 1);
   unsetenv("ETCHER_UPDATE_MOCK_URL");
+  unsetenv("ETCHER_UPDATE_FAULT");
 
   if(sscanf(ETCHER_VERSION, "%u.%u.%u", &vmaj, &vmin, &vpat) != 3) {
     fprintf(stderr, "FAIL: ETCHER_VERSION is not X.Y.Z\n");
@@ -483,6 +794,10 @@ main(void) {
   snprintf(want_url, sizeof(want_url),
            "https://github.com/boxtilzz/PS5-usb-iso-manager/releases/"
            "download/v%s/ps5_iso_manager.elf",
+           ver_next);
+  snprintf(want_meta_url, sizeof(want_meta_url),
+           "https://api.github.com/repos/boxtilzz/PS5-usb-iso-manager/"
+           "releases/tags/v%s",
            ver_next);
   printf("running version %s; testing updates to %s / %s / %s\n",
          ETCHER_VERSION, ver_next, ver_next2, ver_next3);
@@ -524,6 +839,10 @@ main(void) {
             s.error[0] == '\0',
         "starts idle, empty version/error");
   check(update_restart_ready() == 0, "restart not ready initially");
+  check(s.restart_ready == 0 && s.verified_version[0] == '\0' &&
+            s.verified_sha256[0] == '\0' && s.backup_retained == 0 &&
+            s.github_sha256[0] == '\0' && s.github_digest_match == 0,
+        "no restart binding, GitHub digest or retained backup initially");
   update_status(NULL); /* must be a safe no-op */
   check(1, "update_status(NULL) is safe");
 
@@ -599,9 +918,12 @@ main(void) {
     s = status_now();
     check(!strcmp(s.state, "error") && strstr(s.error, "SHA-256 mismatch"),
           "wrong sha -> error state with mismatch");
-    check(!strcmp(mock_last_url, want_url),
-          "transport used the hardcoded official GitHub release URL");
-    if(strcmp(mock_last_url, want_url)) {
+    /* The supplied digest is cross-checked against the fixed repo's
+     * GitHub API metadata before any payload bytes are fetched, so
+     * the metadata URL must be the last (only) request made. */
+    check(!strcmp(mock_last_url, want_meta_url),
+          "supplied sha rejected against fixed-repo GitHub metadata first");
+    if(strcmp(mock_last_url, want_meta_url)) {
       printf("    got URL: %s\n", mock_last_url);
     }
     check(update_restart_ready() == 0, "mismatch did not mark restart ready");
@@ -616,6 +938,8 @@ main(void) {
   s         = status_now();
   check(!strcmp(s.state, "error") && strstr(s.error, "mock transport failure"),
         "transport error surfaces in status");
+  check(!strcmp(mock_last_url, want_meta_url),
+        "transport failure hit the metadata fetch first");
   check(file_equals_text(installed, "OLD-EBOOT"), "transport failure preserved payload");
   check(dir_has_only_eboot(install_dir), "transport failure removed temp file");
 
@@ -683,6 +1007,211 @@ main(void) {
   snprintf(mock_fixture, sizeof(mock_fixture), "%s", good);
   check(update_restart_ready() == 0, "no failure path marked restart ready");
 
+  /* Fault injection at each commit point.  Entry state: the sentinel
+   * "OLD-EBOOT" is installed, nothing is restart-bound, and no
+   * backup is retained.  `error` must mean not-changed on disk,
+   * `unverified` must mean replaced-but-durability-unknown with no
+   * binding to restart into. */
+  printf("== fault injection: rename fails ==\n");
+  set_update_fault("rename_install");
+  check(run_and_wait(ver_next, good_sha) == 0, "rename-fault update ran");
+  set_update_fault(NULL);
+  s = status_now();
+  check(!strcmp(s.state, "error") &&
+            strstr(s.error, "Cannot install update") &&
+            strstr(s.error, "unchanged"),
+        "rename failure -> error/not-changed");
+  check(file_equals_text(installed, "OLD-EBOOT"),
+        "rename failure preserved payload");
+  check(dir_has_only_eboot(install_dir), "rename failure left no backup/temp");
+  check(s.backup_retained == 0, "rename failure retained no backup");
+  expect_no_bound("rename failure");
+
+  printf("== fault injection: backup directory flush fails ==\n");
+  set_update_fault("dirfsync_backup");
+  check(run_and_wait(ver_next, good_sha) == 0, "backup-flush update ran");
+  set_update_fault(NULL);
+  s = status_now();
+  check(!strcmp(s.state, "error") &&
+            strstr(s.error, "flush previous payload backup") &&
+            strstr(s.error, "unchanged"),
+        "backup flush failure -> error/not-changed before rename");
+  check(file_equals_text(installed, "OLD-EBOOT"),
+        "backup flush failure preserved payload");
+  check(dir_has_only_eboot(install_dir), "backup flush failure cleaned backup/temp");
+  expect_no_bound("backup flush failure");
+
+  printf("== fault injection: installed verification fails ==\n");
+  set_update_fault("verify_installed");
+  check(run_and_wait(ver_next, good_sha) == 0, "verify-fault update ran");
+  set_update_fault(NULL);
+  s = status_now();
+  check(!strcmp(s.state, "error") && strstr(s.error, "rolled back"),
+        "installed verification failure -> error after rollback");
+  check(file_equals_text(installed, "OLD-EBOOT"),
+        "verification failure restored previous payload");
+  check(dir_has_only_eboot(install_dir), "verification failure left no backup/temp");
+  expect_no_bound("verification failure rolled back");
+
+  printf("== fault injection: directory flush after rename fails ==\n");
+  set_update_fault("dirfsync_install");
+  check(run_and_wait(ver_next, good_sha) == 0, "dir-flush update ran");
+  set_update_fault(NULL);
+  s = status_now();
+  check(!strcmp(s.state, "error") &&
+            strstr(s.error, "Cannot commit update directory") &&
+            strstr(s.error, "rolled back"),
+        "install flush failure -> error/not-changed after rollback");
+  check(file_equals_text(installed, "OLD-EBOOT"),
+        "install flush failure restored previous payload on disk");
+  check(dir_has_only_eboot(install_dir), "install flush rollback left no backup/temp");
+  expect_no_bound("install flush failure rolled back");
+
+  printf("== fault injection: install flush + rollback rename fail ==\n");
+  set_update_fault("dirfsync_install,rename_rollback");
+  check(run_and_wait(ver_next, good_sha) == 0, "unverified-replace update ran");
+  set_update_fault(NULL);
+  s = status_now();
+  check(!strcmp(s.state, "unverified") &&
+            strstr(s.error, "durability is unknown") &&
+            strstr(s.error, "do not restart"),
+        "failed rollback -> unverified (replaced, durability unknown)");
+  check(files_equal(installed, good),
+        "unverified: new payload is the file now at eboot.elf");
+  check(file_equals_text(backup, "OLD-EBOOT"),
+        "unverified: previous payload retained at backup path");
+  check(dir_has_eboot_and_backup(install_dir),
+        "unverified: exactly eboot.elf + retained backup");
+  check(s.backup_retained == 1, "unverified reports backup retained");
+  expect_no_bound("unverified replacement must not be restartable");
+
+  printf("== fault injection: install flush + rollback flush fail ==\n");
+  /* Fixture reset only: put the sentinel back at eboot.elf.  The
+   * retained backup from the case above is still in place and the
+   * next attempt must discard that stale copy itself. */
+  check(write_text(installed, "OLD-EBOOT") == 0, "sentinel reset for rollback-flush fault");
+  set_update_fault("dirfsync_install,dirfsync_rollback");
+  check(run_and_wait(ver_next, good_sha) == 0, "rollback-flush update ran");
+  set_update_fault(NULL);
+  s = status_now();
+  check(!strcmp(s.state, "unverified") &&
+            strstr(s.error, "durability is unknown"),
+        "rollback flush failure -> unverified, not error/not-changed");
+  check(file_equals_text(installed, "OLD-EBOOT"),
+        "rollback flush failure: previous bytes are back in memory");
+  check(dir_has_only_eboot(install_dir),
+        "rollback flush failure consumed backup and left no temp");
+  check(s.backup_retained == 0, "rollback flush failure: no backup remains");
+  expect_no_bound("rollback flush failure");
+
+  printf("== fault injection: hardlink unavailable (copy fallback) ==\n");
+  set_update_fault("link_backup");
+  check(run_and_wait(ver_next, good_sha) == 0, "copy-fallback update ran");
+  set_update_fault(NULL);
+  s = status_now();
+  check(!strcmp(s.state, "done") && s.error[0] == '\0',
+        "copy-fallback preservation installs cleanly");
+  check(files_equal(installed, good), "copy-fallback installed payload matches");
+  check(dir_has_only_eboot(install_dir), "copy-fallback left no backup/temp");
+  expect_bound(good_sha, ver_next, "copy-fallback verified install");
+
+  printf("== fault injection: copy fallback + install flush fails ==\n");
+  snprintf(mock_fixture, sizeof(mock_fixture), "%s", good2);
+  set_update_fault("link_backup,dirfsync_install");
+  check(run_and_wait(ver_next2, good2_sha) == 0, "copy-rollback update ran");
+  set_update_fault(NULL);
+  s = status_now();
+  check(!strcmp(s.state, "error") && strstr(s.error, "rolled back"),
+        "copy-fallback rollback -> error/not-changed");
+  check(files_equal(installed, good),
+        "copy-fallback rollback restored previous payload bytes");
+  check(dir_has_only_eboot(install_dir), "copy-fallback rollback left no backup/temp");
+  /* The binding must point back at the exact earlier verified
+   * artifact (good/ver_next), not at the rolled-back attempt. */
+  expect_bound(good_sha, ver_next, "rollback rebinds previous verified artifact");
+
+  printf("== fault injection: post-install backup cleanup fails ==\n");
+  set_update_fault("unlink_backup_cleanup");
+  check(run_and_wait(ver_next2, good2_sha) == 0, "cleanup-fault update ran");
+  set_update_fault(NULL);
+  s = status_now();
+  check(!strcmp(s.state, "done") &&
+            strstr(s.error, "removing the previous payload failed"),
+        "cleanup unlink failure -> done with warning (install itself verified)");
+  check(files_equal(installed, good2), "cleanup failure kept installed new payload");
+  check(files_equal(backup, good), "cleanup failure retained previous payload");
+  check(dir_has_eboot_and_backup(install_dir), "cleanup failure left eboot + backup");
+  check(s.backup_retained == 1, "cleanup failure reports backup retained");
+  expect_bound(good2_sha, ver_next2, "cleanup failure keeps new artifact bound");
+
+  printf("== fault injection: cleanup directory flush fails ==\n");
+  snprintf(mock_fixture, sizeof(mock_fixture), "%s", good);
+  set_update_fault("dirfsync_cleanup");
+  check(run_and_wait(ver_next, good_sha) == 0, "cleanup-flush update ran");
+  set_update_fault(NULL);
+  s = status_now();
+  check(!strcmp(s.state, "done") &&
+            strstr(s.error, "flushing removal of the previous payload failed"),
+        "cleanup flush failure -> done with warning");
+  check(files_equal(installed, good), "cleanup flush failure kept installed payload");
+  check(dir_has_only_eboot(install_dir),
+        "cleanup flush failure: backup gone in memory, no temp");
+  check(s.backup_retained == 0, "cleanup flush failure retained no backup");
+  expect_bound(good_sha, ver_next, "cleanup flush failure keeps artifact bound");
+
+  printf("== restart binding drops when install path is replaced ==\n");
+  check(write_text(other, "SOMEONE-ELSE") == 0 && rename(other, installed) == 0,
+        "fixture replaces eboot.elf externally");
+  check(file_equals_text(installed, "SOMEONE-ELSE"), "external replacement in place");
+  expect_no_bound("external replacement of bound artifact");
+  snprintf(mock_fixture, sizeof(mock_fixture), "%s", good);
+
+  printf("== GitHub release metadata cross-check ==\n");
+  check(write_text(installed, "OLD-EBOOT") == 0, "sentinel reset for metadata cases");
+  meta_reject_case(META_DIGEST_MISMATCH, ver_next, good_sha,
+                   "GitHub release metadata SHA-256 mismatch",
+                   "metadata digest != supplied sha", installed, install_dir);
+  check(!strcmp(mock_last_url, want_meta_url),
+        "digest mismatch rejected before payload fetch");
+  meta_reject_case(META_MISSING_ASSET, ver_next, good_sha,
+                   "no ps5_iso_manager.elf asset",
+                   "metadata has no matching asset", installed, install_dir);
+  meta_reject_case(META_DUPLICATE, ver_next, good_sha, "duplicate",
+                   "metadata has duplicate assets", installed, install_dir);
+  meta_reject_case(META_NO_DIGEST, ver_next, good_sha,
+                   "has no SHA-256 digest", "metadata asset has no digest",
+                   installed, install_dir);
+  meta_reject_case(META_BAD_DIGEST, ver_next, good_sha,
+                   "malformed SHA-256 digest", "metadata digest malformed",
+                   installed, install_dir);
+  meta_reject_case(META_TAG_MISMATCH, ver_next, good_sha, "tag mismatch",
+                   "metadata tag mismatch", installed, install_dir);
+  meta_reject_case(META_DRAFT, ver_next, good_sha, "draft release",
+                   "metadata is a draft", installed, install_dir);
+  meta_reject_case(META_URL_MISMATCH, ver_next, good_sha,
+                   "asset URL mismatch", "metadata asset URL mismatch",
+                   installed, install_dir);
+  meta_reject_case(META_FAIL, ver_next, good_sha, "mock metadata failure",
+                   "metadata fetch failure", installed, install_dir);
+  check(!strcmp(mock_last_url, want_meta_url),
+        "metadata failure happened before payload fetch");
+  meta_reject_case(META_OVERSIZE, ver_next, good_sha,
+                   "exceeds the size limit", "metadata oversize",
+                   installed, install_dir);
+  meta_reject_case(META_SIZE_MISMATCH, ver_next, good_sha,
+                   "does not match GitHub release metadata",
+                   "asset size mismatch", installed, install_dir);
+  check(!strcmp(mock_last_url, want_url),
+        "size mismatch detected after payload fetch, before commit");
+  /* Matching metadata: installs and binds the GitHub digest. */
+  check(run_and_wait(ver_next, good_sha) == 0, "matching-metadata update ran");
+  s = status_now();
+  check(!strcmp(s.state, "done") && s.error[0] == '\0',
+        "matching metadata installs cleanly");
+  check(files_equal(installed, good), "matching metadata installed payload");
+  expect_bound(good_sha, ver_next, "matching metadata binds GitHub digest");
+  snprintf(mock_fixture, sizeof(mock_fixture), "%s", good);
+
   printf("== verified install ==\n");
   /* Upper-case digest and "v" prefix must both be accepted. */
   check(run_and_wait(ver_next_v, upper_sha) == 0, "good update ran to completion");
@@ -694,6 +1223,10 @@ main(void) {
             s.total == (uint64_t)st.st_size,
         "status bytes/total reflect the installed payload size");
   check(update_restart_ready() == 1, "verified install marks restart ready");
+  check(!strcmp(s.verified_sha256, good_sha) &&
+            !strcmp(s.verified_version, ver_next) && s.restart_ready == 1 &&
+            s.backup_retained == 0,
+        "verified install binds restart to its version+digest, backup cleaned");
   check(files_equal(installed, good), "installed eboot.elf matches the payload");
   check(stat(installed, &st) == 0 && (st.st_mode & 0777) == 0755,
         "installed eboot.elf is 0755 like a distributed payload");
@@ -733,6 +1266,10 @@ main(void) {
           "post-success mismatch preserved verified eboot.elf");
     check(update_restart_ready() == 1,
           "restart stays ready (verified file still installed)");
+    /* status.version names the failed attempt; the binding must
+     * still name the artifact actually installed (good2). */
+    expect_bound(good2_sha, ver_next2,
+                 "failed later attempt does not steal the binding");
     check(dir_has_only_eboot(install_dir), "post-success failure removed temp file");
   }
 

@@ -11,9 +11,15 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
+/* PS5/FreeBSD statfs names are _MNAMELEN (1024)-byte arrays; keep the
+ * destination at least as large so a long but valid mount source/path is
+ * rejected by an explicit length check only when it truly does not fit,
+ * not merely because the local copy was smaller. */
+#define PLATFORM_MOUNT_FIELD_MAX 1024
+
 typedef struct {
-  char source[256];
-  char mountpoint[512];
+  char source[PLATFORM_MOUNT_FIELD_MAX];
+  char mountpoint[PLATFORM_MOUNT_FIELD_MAX];
   char fstype[64];
 } mount_info_t;
 
@@ -54,6 +60,7 @@ typedef struct {
   mode_t   mode;   /* st_mode */
   uint64_t size;
   unsigned sector;
+  char     provider_id[256]; /* optional PS5 GEOM identifier */
 } platform_media_info_t;
 
 /* Expose the real filesystem root (payloads may start chrooted). */
@@ -80,8 +87,9 @@ int platform_media_info_fd(int fd, platform_media_info_t *info);
 int platform_open_media(const char *path, int writable, int *fd_out,
                         platform_media_info_t *info_out);
 
-/* 1 if both snapshots name the same device node (device/fsdev/inode and
- * file type; geometry is compared separately by the caller), else 0.
+/* 1 if both snapshots name the same device node (device/fsdev/inode,
+ * file type and any available provider ID; geometry is compared
+ * separately by the caller), else 0.
  * Detects a same-size replacement of the node at a path, which a size
  * comparison alone cannot. */
 int platform_media_identity_equal(const platform_media_info_t *a,
@@ -90,6 +98,32 @@ int platform_media_identity_equal(const platform_media_info_t *a,
 /* Returns 0 on success and fills size/sector. Negative errno on failure.
  * Implemented via a single open + descriptor geometry query. */
 int platform_media_size(const char *path, uint64_t *size, unsigned *sector);
+
+/* Strictly read-only media probe used by the diagnostic scan and any
+ * Inspect-only path.
+ *
+ * It opens the node O_RDONLY exactly once, takes identity/geometry from
+ * that descriptor, and closes it.  It never opens O_RDWR and never
+ * writes, unmounts, chmods or otherwise changes permissions/device
+ * state.  A successful probe therefore does NOT certify writability.
+ *
+ * write_state is PLATFORM_WRITE_UNKNOWN unless a platform can answer a
+ * read-only write-protection question without a write-capable open.  It
+ * is never set to a guessed "writable" value.  The destructive worker's
+ * O_RDWR open immediately before reset is the authoritative check.
+ *
+ * Returns 0 when identity/geometry were obtained, or a negative errno if
+ * the read-only probe itself failed. */
+#define PLATFORM_WRITE_UNKNOWN   0
+#define PLATFORM_WRITE_READ_ONLY 1
+
+typedef struct {
+  platform_media_info_t info;
+  int identity_known; /* geometry came from a descriptor for this path */
+  int write_state;    /* UNKNOWN, or positively READ_ONLY; never guessed RW */
+} platform_media_probe_t;
+
+int platform_probe_media(const char *path, platform_media_probe_t *out);
 
 /* Returns 0 on success, errno on failure. */
 int platform_unmount(const char *mountpoint);

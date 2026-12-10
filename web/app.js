@@ -5,7 +5,8 @@ var S = {
   status: null,
   image: null,
   drive: null,
-  resetDevice: null,
+  driveApproval: null,
+  previewPending: false,
   busy: false,
   lastState: "idle",
   timer: null,
@@ -151,15 +152,17 @@ function renderDrives() {
     if (d["protected"] || !d.accessible) cls += " dis";
     div.className = cls;
 
-    var badge = d["protected"]
-      ? '<span class="badge bad">protected</span>'
-      : (d.accessible ? '<span class="badge">USB disk</span>'
-                      : '<span class="badge warn">blocked</span>');
+    var blocked = d["protected"] || !d.accessible;
+    var labelText = d.diagnosis_label || (blocked ? "Blocked" : "USB disk");
+    var badge = '<span class="badge' + (d["protected"] ? " bad" : (blocked ? " warn" : "")) +
+      '">' + esc(labelText) + "</span>";
+    var diagnosis = d.diagnosis_detail || d.reason;
 
     div.innerHTML =
       '<div class="t"><span>' + esc(label) + "</span>" + badge + "</div>" +
       '<div class="s">' + sub.join(" · ") +
-      (d["protected"] && d.reason ? "<br>" + esc(d.reason) : "") +
+      (diagnosis ? "<br>" + esc(diagnosis) : "") +
+      (d.next_action ? "<br>" + esc(d.next_action) : "") +
       "</div>";
 
     if (!(d["protected"] || !d.accessible)) {
@@ -195,8 +198,12 @@ function updateActions() {
   var drv = selectedDrive();
   var btn = $("btn-flash");
   var sum = $("flash-summary");
-  var unavailable = !drv || drv.protected || !drv.accessible;
-  $("btn-reset").disabled = S.busy || unavailable;
+  var readOnly = !!(S.status && S.status.view_only);
+  var unavailable = readOnly || !drv || drv.protected || !drv.accessible;
+  $("btn-reset").disabled = S.busy || S.previewPending || unavailable ||
+    drv.recoverable === false;
+  $("btn-restore").disabled = $("btn-reset").disabled;
+  $("btn-inspect").disabled = S.busy || S.previewPending || unavailable;
   var preset = $("pc-recovery-preset");
   preset.disabled = !img || img.kind === "pup";
   if (preset.disabled) preset.checked = false;
@@ -214,7 +221,7 @@ function updateActions() {
     "<b>" + esc(img.name) + "</b> (" + fmtBytes(img.size) + ") → <b>" +
     esc(drv.path) + "</b> · " + mode;
 
-  btn.disabled = S.busy || unavailable;
+  btn.disabled = S.busy || S.previewPending || unavailable;
 }
 
 /* ---------------------------------------------------------------- */
@@ -263,12 +270,15 @@ function showResult(job, st) {
   title.style.color = ok ? "var(--ok)"
     : (job.state === "cancelled" ? "var(--warn)" : "var(--bad)");
   msg.textContent = job.error || job.message || "";
+  if (!ok && job.target_may_be_modified) {
+    msg.textContent += " The USB may be partially written. Recovery did not complete.";
+  }
 
   if (job.sha256) {
     var li = document.createElement("li");
     var tail = "";
     if (job.sha_checked) {
-      tail = " (matched the reference you provided)";
+      tail = " (matched the supplied reference; publisher provenance was not independently checked)";
     } else if (job.sha256_ref) {
       tail = " — did NOT match the reference you provided";
     } else {
@@ -284,6 +294,13 @@ function showResult(job, st) {
     li.textContent = n;
     notes.appendChild(li);
   });
+
+  if (ok && !job.dry_run && (job.mode === "image" || job.mode === "pup")) {
+    var validation = document.createElement("li");
+    validation.textContent = (job.verify ? "Write read-back passed." : "Write read-back was skipped.") +
+      " Bootability was not tested.";
+    notes.appendChild(validation);
+  }
 
   if (job.analysis) {
     try {
@@ -301,7 +318,9 @@ function showResult(job, st) {
     $("alert").classList.remove("hidden");
     $("alert").textContent = job.mode === "reset"
       ? "The USB has a fresh, empty GPT and a new disk GUID. You can now flash an image, or create a partition and format it for storage."
-      : "You can now remove the drive. The console may ask to reformat it next time — that is normal after a raw write.";
+      : (job.mode === "restore"
+        ? "Safely remove and reconnect the USB to check whether the PS5 recognizes the new FAT32 volume."
+        : "You can now remove the drive. The console may ask to reformat it next time — that is normal after a raw write.");
   } else {
     $("alert").classList.add("hidden");
   }
@@ -314,33 +333,79 @@ function showResult(job, st) {
 function openModal() {
   var img = selectedImage();
   var drv = selectedDrive();
-  if (!img || !drv) return;
-  S.resetDevice = null;
-
-  var disk = drv.path.replace(/^.*\//, "");
+  if (!img || !drv || S.busy || S.previewPending || drv.protected || !drv.accessible) return;
   var preset = $("pc-recovery-preset").checked;
-  var dry = !preset && $("opt-dry").checked;
+  var guid = ($("opt-guid").value || "").trim();
+  var uuid = $("opt-uuid").checked ? (guid ? "custom" : "random") : "keep";
+  var body = {
+    mode: img.kind === "pup" ? "pup" : "image",
+    pc_recovery: preset,
+    source: img.path,
+    device: drv.path,
+    verify: $("opt-verify").checked,
+    dry: $("opt-dry").checked,
+    fill: $("opt-fill").checked,
+    reserve: $("opt-reserve").checked,
+    overwrite: $("opt-overwrite").checked,
+    uuid: uuid,
+    guid: uuid === "custom" ? guid : "",
+    sha256: ($("opt-sha").value || "").trim().toLowerCase().replace(/[\s-]/g, "")
+  };
   var details = preset
-    ? "The whole USB will be overwritten, then the boot image will be written with its layout and IDs preserved. The image and remaining filler will be read back."
-    : ($("opt-overwrite").checked ? "The whole USB will be overwritten before flashing. " :
-       ($("opt-fill").checked ? "Unused space will be overwritten with filler data. " : ""));
-  $("m-text").innerHTML =
-    "<b>" + esc(img.name) + "</b> (" + fmtBytes(img.size) +
-    ") → <b>" + esc(drv.path) + "</b>.<br>" +
-    (dry ? "This dry run will analyze the image without writing to the USB."
-         : details + " Everything currently on the drive will be destroyed.");
-  showConfirm("ERASE " + disk, "Flash!");
+    ? "The whole USB will be wiped. The image layout and IDs will be preserved and the result read back. "
+    : (body.overwrite ? "The whole USB will be overwritten before flashing. " : "");
+  previewDriveJob("/api/flash", body, function (preview) {
+    $("m-title").textContent = body.dry ? "Inspect an image and USB" : "Confirm USB flash";
+    $("m-text").textContent = img.name + " (" + fmtBytes(preview.source_size) + ") → " + preview.device + " (" +
+      fmtBytes(preview.size) + ", " + preview.sector + "-byte sectors). " +
+      (body.dry ? "Inspection only. The USB will not be written or unmounted."
+                : details + " Everything currently on the drive will be lost.");
+    showConfirm(preview.confirm, body.dry ? "Inspect only" : "Flash USB");
+  });
 }
 
 function openResetModal() {
+  openEraseModal(false);
+}
+
+function openEraseModal(restore) {
   var drv = selectedDrive();
-  if (S.busy || !drv || !drv.accessible || drv.protected) return;
-  S.resetDevice = drv.path;
-  $("m-text").textContent = "Reset " + drv.path + " (" + fmtBytes(drv.size) +
-    ")? All addressable sectors will be overwritten and checked. USB ISO Manager will " +
-    "write a new disk GUID, protective MBR, and empty primary and backup GPT. " +
-    "All files and partitions will be lost.";
-  showConfirm("RESET " + drv.path.replace(/^.*\//, ""), "Reset USB");
+  if (S.busy || S.previewPending || !drv || !drv.accessible || drv.protected ||
+      drv.recoverable === false) return;
+  previewDriveJob(restore ? "/api/restore" : "/api/reset", { device: drv.path }, function (preview) {
+    $("m-title").textContent = restore ? "Confirm FAT32 restore" : "Confirm USB erase";
+    $("m-text").textContent = "Erase " + preview.device + " (" + fmtBytes(preview.size) +
+      ", " + preview.sector + "-byte sectors)? All addressable sectors will be overwritten and checked. " +
+      (restore ? "One empty FAT32 volume will be created. " : "A new disk GUID and an empty GPT will be written. ") +
+      "All files and partitions will be lost.";
+    showConfirm(preview.confirm, restore ? "Restore FAT32" : "Erase USB");
+  });
+}
+
+function inspectReset() {
+  var drv = selectedDrive();
+  if (S.busy || S.previewPending || !drv || !drv.accessible || drv.protected) return;
+  submitDriveJob("/api/reset/inspect", { device: drv.path });
+}
+
+function previewDriveJob(route, body, render) {
+  S.previewPending = true;
+  S.driveApproval = null;
+  updateActions();
+  api(route + "/preview", body).then(function (r) {
+    if (r.status !== 200 || !r.json.token) {
+      throw new Error(r.json.error || "Could not inspect the selected drive.");
+    }
+    S.driveApproval = { route: route, token: r.json.token };
+    render(r.json);
+  }).catch(function (err) {
+    var alert = $("alert");
+    alert.classList.remove("hidden");
+    alert.textContent = err.message;
+  }).then(function () {
+    S.previewPending = false;
+    updateActions();
+  });
 }
 
 function showConfirm(code, label) {
@@ -353,49 +418,16 @@ function showConfirm(code, label) {
 }
 
 function closeModal() {
-  S.resetDevice = null;
+  S.driveApproval = null;
   $("modal").classList.add("hidden");
 }
 
 function startFlash() {
-  if ($("m-input").value !== $("m-code").textContent) return;
-  if (S.resetDevice) {
-    var device = S.resetDevice;
-    closeModal();
-    submitDriveJob("/api/reset", { device: device, confirm: $("m-input").value });
-    return;
-  }
-  var img = selectedImage();
-  var drv = selectedDrive();
-  if (!img || !drv) return;
+  var approval = S.driveApproval;
+  var confirm = $("m-input").value;
+  if (!approval || confirm !== $("m-code").textContent) return;
   closeModal();
-
-  var mode = img.kind === "pup" ? "pup" : "image";
-  var preset = $("pc-recovery-preset").checked;
-  var uuid = "keep";
-  if ($("opt-uuid").checked) {
-    uuid = "custom";
-    var g = ($("opt-guid").value || "").trim();
-    uuid = g ? "custom" : "random";
-  }
-
-  var body = {
-    mode: mode,
-    pc_recovery: preset,
-    source: img.path,
-    device: drv.path,
-    confirm: $("m-input").value,
-    verify: $("opt-verify").checked,
-    dry: !preset && $("opt-dry").checked,
-    fill: $("opt-fill").checked,
-    reserve: $("opt-reserve").checked,
-    overwrite: $("opt-overwrite").checked,
-    uuid: uuid,
-    guid: uuid === "custom" ? ($("opt-guid").value || "").trim() : "",
-    sha256: ($("opt-sha").value || "").trim().toLowerCase().replace(/[\s-]/g, "")
-  };
-
-  submitDriveJob("/api/flash", body);
+  submitDriveJob(approval.route, { token: approval.token, confirm: confirm });
 }
 
 function submitDriveJob(route, body) {
@@ -449,30 +481,40 @@ function renderDownload(job) {
 function applyDownloadSource() {
   var select = $("download-source");
   var source = select.options[select.selectedIndex];
-  $("download-publisher").hidden = source.value === "custom";
+  var custom = source.value === "custom";
+  $("download-publisher").hidden = custom;
+  $("download-verify-hint").hidden = custom;
+  $("download-manual-option").hidden = custom;
   $("download-url").value = source.getAttribute("data-url") || "";
   $("download-name").value = source.getAttribute("data-name") || "";
+  /* Deliberately cleared, never prefilled: this build cannot check the
+   * publisher's signature, so a value fetched from an unsigned manifest must
+   * not be trusted automatically. Switching sources also drops any pasted
+   * digest and the manual-verification tick so neither carries over. */
   $("download-sha").value = "";
+  $("download-manual").checked = false;
   $("download-torrent").checked = false;
   $("download-error").textContent = "";
-  if (source.value !== "custom") {
+  if (!custom) {
     $("download-checksums").href = source.getAttribute("data-checksum");
     $("download-signature").href = source.getAttribute("data-signature");
     $("download-guide").href = source.getAttribute("data-guide");
   }
+  checkDownloadLink();
 }
 
 function downloadChecksum(input, name) {
   var text = input.trim();
   if (!text || /^[0-9a-f]{64}$/i.test(text)) return text.toLowerCase();
 
-  var hash = "";
+  var hash = "", rows = 0;
   var lines = text.split(/\r?\n/);
   for (var i = 0; i < lines.length; i++) {
     var line = lines[i].trim();
     var gnu = /^([0-9a-f]{64})[ \t]+[* ]?(.+)$/i.exec(line);
     var bsd = /^SHA256 \((.+)\) = ([0-9a-f]{64})$/i.exec(line);
     if (!gnu && !bsd) continue;
+    rows++;
     var file = (gnu ? gnu[2] : bsd[1]).replace(/^\.\//, "");
     if (file !== name) continue;
     var candidate = (gnu ? gnu[1] : bsd[2]).toLowerCase();
@@ -481,20 +523,75 @@ function downloadChecksum(input, name) {
     }
     hash = candidate;
   }
-  if (!hash) throw new Error("No SHA-256 matching " + name + " in the checksum file");
+  if (!rows) {
+    throw new Error("No SHA-256 rows found in the pasted text. Paste the " +
+      "publisher’s checksum file (or its single 64-character SHA-256), not " +
+      "a signature, a link or an error page.");
+  }
+  if (!hash) {
+    throw new Error("No SHA-256 row for " + name + " in the checksum file: " +
+      "wrong release, architecture or artifact. Rows for other files are " +
+      "ignored; the local \"Save as\" name does not select rows.");
+  }
   return hash;
+}
+
+/* Checksum rows are matched against the publisher's upstream artifact name
+ * (the option's data-name), never against the local "Save as" name: renaming
+ * the destination must not reject the correct signed manifest row. Custom
+ * sources have no upstream manifest, so they keep matching the saved name. */
+function downloadArtifactName(sourceValue, upstreamName, saveAs) {
+  return sourceValue === "custom" ? saveAs : (upstreamName || saveAs);
+}
+
+function downloadLinkFile(url) {
+  var path = String(url || "").split(/[?#]/)[0];
+  return path.substring(path.lastIndexOf("/") + 1);
+}
+
+/* Advisory only: a mirror URL whose filename differs from the upstream
+ * artifact is still allowed (the SHA-256 decides), but a wrong release is
+ * called out before the download starts. */
+function checkDownloadLink() {
+  var el = $("download-warn");
+  var select = $("download-source");
+  var source = select && select.options[select.selectedIndex];
+  if (!el || !source || source.value === "custom") {
+    if (el) el.textContent = "";
+    return;
+  }
+  var artifact = source.getAttribute("data-name") || "";
+  var url = $("download-url").value.trim();
+  var file = downloadLinkFile(url);
+  el.textContent = (url && artifact && file &&
+                    file.toLowerCase() !== artifact.toLowerCase())
+    ? "The download link’s filename (“" + file + "”) does not match the " +
+      "upstream artifact (" + artifact + "). Wrong release? The saved file " +
+      "must still match the pasted SHA-256 exactly or it is refused."
+    : "";
 }
 
 function startDownload(e) {
   e.preventDefault();
   var button = $("download-start");
+  var select = $("download-source");
+  var sourceValue = select.value;
   var name = $("download-name").value.trim();
+  var upstream = select.options[select.selectedIndex].getAttribute("data-name");
+  var artifact = downloadArtifactName(sourceValue, upstream, name);
   var checksum;
   $("download-error").textContent = "";
   try {
-    checksum = downloadChecksum($("download-sha").value, name);
-    if ($("download-source").value !== "custom" && !checksum) {
-      throw new Error("Paste the publisher’s checksum before downloading Bluefin");
+    /* Parsed against the upstream artifact name, so a renamed destination
+     * still matches the signed manifest row for the release. */
+    checksum = downloadChecksum($("download-sha").value, artifact);
+    if (sourceValue !== "custom") {
+      if (!checksum) {
+        throw new Error("Manual publisher verification required: paste the verified checksum for " + artifact);
+      }
+      if (!$("download-manual").checked) {
+        throw new Error("Tick the box to confirm you verified this checksum against the publisher’s signature — this payload cannot check it for you");
+      }
     }
   } catch (err) {
     $("download-error").textContent = err.message;
@@ -522,21 +619,31 @@ function startDownload(e) {
 function renderUpdate(st) {
   var job = st.update;
   if (!job) return;
-  var busy = job.busy || S.busy || (st.download && st.download.busy);
+  var busy = st.view_only || job.busy || S.busy || (st.download && st.download.busy);
   $("update-current").textContent = "Running version: " + st.version;
   $("update-install").disabled = busy;
   $("update-restart").hidden = !job.can_restart;
   $("update-restart").disabled = busy;
-  $("update-stop").hidden = job.state !== "done";
+  $("update-stop").hidden = !job.restart_ready;
   $("update-stop").disabled = busy;
 
   var text = "";
   if (job.busy) {
     text = "Downloading and verifying " + job.version + "…";
+  } else if (job.state === "unverified") {
+    text = "Install durability could not be confirmed. Restart is disabled. " + job.error;
+    if (job.backup_retained) text += " The previous ELF is retained for recovery.";
   } else if (job.state === "error") {
-    text = job.error;
+    text = "This update did not change the installed payload. " + job.error;
+    if (job.restart_ready) text += " The earlier verified install can still be launched.";
   } else if (job.state === "done") {
-    text = "Installed " + job.version + ". Select Restart via elfldr, or stop this instance and launch the new payload from your manager.";
+    text = job.restart_ready
+      ? "Installed " + job.verified_version + " and verified it against the reference digest."
+      : "Restart is disabled because the installed file no longer matches the verified install.";
+    if (job.restart_ready && job.github_digest_match) {
+      text += " The digest also matches the official GitHub release metadata.";
+    }
+    if (job.error) text += " " + job.error;
   }
   $("update-status").textContent = text;
 }
@@ -591,6 +698,12 @@ function poll() {
     renderJob(r.json);
     renderDownload(r.json.download);
     renderUpdate(r.json);
+    if (r.json.view_only) {
+      $("conn-text").textContent = "Connected · view only";
+      $("download-form").hidden = true;
+      $("update-form").hidden = true;
+      $("btn-cancel").hidden = true;
+    }
 
     clearTimeout(S.timer);
     var active = S.busy || (r.json.download && r.json.download.busy) ||
@@ -618,6 +731,7 @@ window.addEventListener("DOMContentLoaded", function () {
   $("update-restart").addEventListener("click", function () { stopForUpdate(true); });
   $("update-stop").addEventListener("click", function () { stopForUpdate(false); });
   $("download-source").addEventListener("change", applyDownloadSource);
+  $("download-url").addEventListener("input", checkDownloadLink);
   $("pc-recovery-preset").addEventListener("change", updateActions);
   $("download-form").addEventListener("submit", startDownload);
   $("download-cancel").addEventListener("click", function () {
@@ -637,6 +751,8 @@ window.addEventListener("DOMContentLoaded", function () {
 
   $("btn-flash").addEventListener("click", openModal);
   $("btn-reset").addEventListener("click", openResetModal);
+  $("btn-restore").addEventListener("click", function () { openEraseModal(true); });
+  $("btn-inspect").addEventListener("click", inspectReset);
   $("m-cancel").addEventListener("click", closeModal);
   $("m-go").addEventListener("click", startFlash);
   $("m-input").addEventListener("input", function () {

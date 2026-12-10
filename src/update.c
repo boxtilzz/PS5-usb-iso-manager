@@ -5,20 +5,49 @@
  * Downloads one pinned release asset (never a caller-supplied URL, see
  * update.h) through the shared download_http() transport into a secure
  * temporary file in the install directory, enforces a 16 MiB cap, the
- * exact SHA-256 from the release notes and the PS5 ELF shape, fsyncs,
- * and only then atomically renames over the fixed eboot.elf path.  Any
- * failure or cancellation removes the temporary file and leaves the
- * previously installed payload byte-for-byte intact.  Nothing here
- * launches or restarts the new payload: update_restart_ready() merely
- * reports that a verified install happened in this process.
+ * exact SHA-256 from the release notes and the PS5 ELF shape, and
+ * fsyncs the staged file.  Matching the caller-supplied digest proves
+ * the bytes are the ones that digest describes; it does not by itself
+ * authenticate the publisher (no signature is checked here).
+ *
+ * GitHub metadata cross-check: before downloading the payload, the
+ * fixed repository's api.github.com release metadata for the exact
+ * tag is fetched through the transport's explicit JSON-purpose mode
+ * (download_http_json: HTTPS-only, application/json required, body
+ * bounded -- the image-purpose content filter is unchanged), and
+ * its asset digest/size/URL must agree with the caller-supplied
+ * digest and the downloaded payload, failing closed otherwise.  It
+ * is a consistency cross-check against GitHub repository metadata
+ * over HTTPS, not a cryptographic author signature, and the payload
+ * download comes from the same GitHub origin.
+ *
+ * Commit protocol (see update.h for the states this produces):
+ * the previous eboot.elf is first preserved at UPDATE_BACKUP_NAME
+ * (hardlink, copy fallback) and the directory flushed, so a recoverable
+ * copy exists before anything is replaced.  The staged file is then
+ * renamed over eboot.elf, the directory is flushed, and the installed
+ * file is re-opened and re-verified (inode/size/ELF/SHA-256) before
+ * the restart binding is made to it.  A flush or verification failure
+ * after the rename rolls back from the preserved copy and flushes
+ * again; only if that rollback also cannot be proven does the worker
+ * report the "unverified" (replaced, durability unknown) state, with
+ * any surviving previous artifact retained and no restart binding.
+ * Failures before the rename leave the previous payload untouched.
+ * Nothing here launches or restarts the new payload.
  *
  * Host-test seams (both ignored entirely on a real PS5, where
  * platform_is_ps5() is true): ETCHER_UPDATE_DIR overrides the install
  * directory, and ETCHER_UPDATE_MOCK_URL may point the transport at a
  * loopback http:// URL ending in /ps5_iso_manager.elf so host tests can
- * serve a fixture locally.  Production builds always construct the
+ * serve a fixture locally.  ETCHER_UPDATE_FAULT may name a comma-
+ * separated list of commit fault points (link_backup, dirfsync_backup,
+ * rename_install, dirfsync_install, verify_installed, rename_rollback,
+ * dirfsync_rollback, unlink_backup_cleanup, dirfsync_cleanup) at which
+ * the corresponding commit syscall fails once per call site with EIO,
+ * so host tests can inject faults at rename, directory flush and
+ * post-install cleanup.  Production builds always construct the
  * hardcoded official GitHub release URL and always install to
- * UPDATE_INSTALL_PATH. */
+ * UPDATE_INSTALL_PATH, and ignore the fault seam entirely. */
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE 1
 #endif
@@ -37,6 +66,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 #define UPDATE_DIR_MAX  512
@@ -61,7 +91,28 @@ static struct {
   char url[UPDATE_URL_MAX];
 } request;
 static int cancelled;
-static int restart_ready;
+
+/* The exact artifact restart readiness is bound to: set only after a
+ * post-rename directory flush plus re-verification of the installed
+ * file, dropped as soon as a replacement rename lands or the file at
+ * the install path stops being this inode/size.  All fields are
+ * guarded by lock; valid==0 means no binding. */
+typedef struct {
+  int      valid;
+  char     version[24];
+  char     sha256[65];
+  char     github_sha256[65]; /* metadata digest for this artifact, "" if none */
+  char     path[UPDATE_PATH_MAX];
+  uint64_t size;
+  dev_t    dev;
+  ino_t    ino;
+} bound_artifact_t;
+
+/* github_sha256 is the digest fixed-repo GitHub API metadata
+ * published for the bound artifact ("" when metadata was not
+ * consulted); see bound_artifact_t in the restart-binding section. */
+static bound_artifact_t bound;
+static int              backup_retained;
 
 typedef struct {
   int exceeded;
@@ -82,6 +133,129 @@ was_cancelled(void) {
   stop = cancelled;
   pthread_mutex_unlock(&lock);
   return stop;
+}
+
+/* ------------------------------------------------------------------ */
+/* commit fault injection (host tests only)                            */
+/* ------------------------------------------------------------------ */
+
+/* Named points in the commit protocol at which a host test can make
+ * the corresponding syscall fail with EIO.  FAULT_NONE is never armed
+ * and is used for best-effort cleanups outside the commit sequence.
+ * Armed only when platform_is_ps5() is false (host/test builds), via
+ * the comma-separated ETCHER_UPDATE_FAULT environment variable. */
+typedef enum {
+  FAULT_NONE = 0,
+  FAULT_LINK_BACKUP,
+  FAULT_DIRFSYNC_BACKUP,
+  FAULT_RENAME_INSTALL,
+  FAULT_DIRFSYNC_INSTALL,
+  FAULT_VERIFY_INSTALLED,
+  FAULT_RENAME_ROLLBACK,
+  FAULT_DIRFSYNC_ROLLBACK,
+  FAULT_UNLINK_BACKUP_CLEANUP,
+  FAULT_DIRFSYNC_CLEANUP
+} fault_point_t;
+
+static const char *
+fault_name(fault_point_t point) {
+  switch(point) {
+  case FAULT_LINK_BACKUP:           return "link_backup";
+  case FAULT_DIRFSYNC_BACKUP:       return "dirfsync_backup";
+  case FAULT_RENAME_INSTALL:        return "rename_install";
+  case FAULT_DIRFSYNC_INSTALL:      return "dirfsync_install";
+  case FAULT_VERIFY_INSTALLED:      return "verify_installed";
+  case FAULT_RENAME_ROLLBACK:       return "rename_rollback";
+  case FAULT_DIRFSYNC_ROLLBACK:     return "dirfsync_rollback";
+  case FAULT_UNLINK_BACKUP_CLEANUP: return "unlink_backup_cleanup";
+  case FAULT_DIRFSYNC_CLEANUP:      return "dirfsync_cleanup";
+  case FAULT_NONE:
+  default:                          return "";
+  }
+}
+
+static int
+fault_is_armed(fault_point_t point) {
+  const char *spec;
+  const char *name;
+  const char *p;
+  size_t      nlen;
+
+  if(point == FAULT_NONE || platform_is_ps5()) {
+    return 0;
+  }
+  spec = getenv("ETCHER_UPDATE_FAULT");
+  if(!spec || !*spec) {
+    return 0;
+  }
+  name = fault_name(point);
+  nlen = strlen(name);
+  p    = spec;
+  while(*p) {
+    const char *start;
+    const char *end;
+
+    while(*p == ' ' || *p == ',') {
+      p++;
+    }
+    if(!*p) {
+      break;
+    }
+    start = p;
+    while(*p && *p != ',') {
+      p++;
+    }
+    end = p;
+    while(end > start && end[-1] == ' ') {
+      end--;
+    }
+    if((size_t)(end - start) == nlen && !strncmp(start, name, nlen)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/* Commit wrappers: identical to the plain syscalls unless a fault is
+ * armed at point, in which case they fail with EIO without touching
+ * the filesystem. */
+static int
+commit_rename(const char *oldpath, const char *newpath, fault_point_t point) {
+  if(fault_is_armed(point)) {
+    errno = EIO;
+    return -1;
+  }
+  return rename(oldpath, newpath);
+}
+
+static int
+commit_link(const char *oldpath, const char *newpath, fault_point_t point) {
+  if(fault_is_armed(point)) {
+    /* EPERM, not EIO: this fault simulates a filesystem without
+     * hardlink support, which is exactly the case preserve_previous()
+     * falls back to copying for. */
+    errno = EPERM;
+    return -1;
+  }
+  return link(oldpath, newpath);
+}
+
+static int
+commit_unlink(const char *path, fault_point_t point) {
+  if(fault_is_armed(point)) {
+    errno = EIO;
+    return -1;
+  }
+  return unlink(path);
+}
+
+static int
+commit_fsync_dir(int dirfd, fault_point_t point) {
+  if(fault_is_armed(point)) {
+    errno = EIO;
+    return -1;
+  }
+  return fsync(dirfd);
 }
 
 /* ------------------------------------------------------------------ */
@@ -374,9 +548,11 @@ rd64(const unsigned char *p) {
  * 64-bit little-endian, ET_DYN, x86-64, a sane program-header table
  * inside the file, at least one PT_LOAD and one PT_DYNAMIC segment with
  * in-file bounds, and an entry point inside an executable PT_LOAD.
- * Returns 0 on success, 1 when cancelled, -1 on any mismatch. */
+ * Returns 0 on success, 1 when cancelled (only when honour_cancel),
+ * -1 on any mismatch.  honour_cancel is 0 for post-commit verification,
+ * which must run to a deterministic outcome once the rename has landed. */
 static int
-verify_elf(int fd, uint64_t size, char *err, size_t errlen) {
+verify_elf(int fd, uint64_t size, char *err, size_t errlen, int honour_cancel) {
   unsigned char eh[64];
   uint64_t      entry;
   uint64_t      phoff;
@@ -419,7 +595,7 @@ verify_elf(int fd, uint64_t size, char *err, size_t errlen) {
     uint32_t      type, flags;
     uint64_t      off, vaddr, filesz, memsz, align;
 
-    if(was_cancelled()) {
+    if(honour_cancel && was_cancelled()) {
       snprintf(err, errlen, "Update cancelled");
       return 1;
     }
@@ -473,23 +649,34 @@ verify_elf(int fd, uint64_t size, char *err, size_t errlen) {
   return 0;
 }
 
-/* Hash the whole temporary file and compare it with the expected digest
- * from the release notes.  Returns 0 on success, 1 when cancelled, -1
- * on error/mismatch. */
+/* Constant-time equality for two validated 64-hex digest strings. */
 static int
-verify_sha256(int fd, const char *expected, char *err, size_t errlen) {
+sha256_text_equal(const char *a, const char *b) {
+  unsigned diff = 0;
+  size_t   i;
+
+  for(i = 0; i < 64; i++) {
+    diff |= (unsigned int)((unsigned char)a[i] ^ (unsigned char)b[i]);
+  }
+  return diff == 0;
+}
+
+/* Hash the whole temporary file and compare it with the expected digest
+ * from the release notes.  Returns 0 on success, 1 when cancelled (only
+ * when honour_cancel), -1 on error/mismatch. */
+static int
+verify_sha256(int fd, const char *expected, char *err, size_t errlen,
+              int honour_cancel) {
   sha256_ctx_t  hash;
   unsigned char buf[32768], digest[32];
   char          hex[65];
   uint64_t      off = 0;
-  unsigned      diff = 0;
-  size_t        i;
 
   sha256_init(&hash);
   for(;;) {
     ssize_t n;
 
-    if(was_cancelled()) {
+    if(honour_cancel && was_cancelled()) {
       snprintf(err, errlen, "Update cancelled");
       return 1;
     }
@@ -510,11 +697,871 @@ verify_sha256(int fd, const char *expected, char *err, size_t errlen) {
   }
   sha256_final(&hash, digest);
   sha256_hex(digest, hex);
-  for(i = 0; i < 64; i++) {
-    diff |= (unsigned int)((unsigned char)hex[i] ^ (unsigned char)expected[i]);
-  }
-  if(diff != 0) {
+  if(!sha256_text_equal(hex, expected)) {
     snprintf(err, errlen, "SHA-256 mismatch (downloaded %.64s)", hex);
+    return -1;
+  }
+  return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* GitHub release metadata cross-check                                 */
+/* ------------------------------------------------------------------ */
+
+#define UPDATE_METADATA_MAX_BYTES (256ull * 1024)
+
+typedef struct {
+  char     sha256[65]; /* normalized digest from the API metadata */
+  uint64_t size;       /* asset size from the API metadata */
+} release_asset_meta_t;
+
+static int
+meta_is_ws(char c) {
+  return c == ' ' || c == '\n' || c == '\r' || c == '\t';
+}
+
+/* Index just past the closing quote of the string starting at s[i]
+ * (s[i] == '"'), honouring backslash escapes; n when unterminated. */
+static size_t
+meta_json_string_end(const char *s, size_t n, size_t i) {
+  i++;
+  while(i < n) {
+    if(s[i] == '\\') {
+      i += 2;
+      continue;
+    }
+    if(s[i] == '"') {
+      return i + 1;
+    }
+    i++;
+  }
+  return n;
+}
+
+/* Index just past the bracket matching the '{' or '[' at s[i]. */
+static size_t
+meta_json_composite_end(const char *s, size_t n, size_t i) {
+  size_t depth = 0;
+
+  while(i < n) {
+    char c = s[i];
+
+    if(c == '"') {
+      i = meta_json_string_end(s, n, i);
+      continue;
+    }
+    if(c == '{' || c == '[') {
+      depth++;
+    } else if(c == '}' || c == ']') {
+      depth--;
+      if(depth == 0) {
+        return i + 1;
+      }
+    }
+    i++;
+  }
+  return n;
+}
+
+static int
+meta_json_string_equals(const char *s, size_t start, size_t end,
+                        const char *lit) {
+  size_t len = strlen(lit);
+
+  if(end < start + 2 || end - start - 2 != len) {
+    return 0;
+  }
+  if(memchr(s + start + 1, '\\', len)) {
+    return 0; /* escaped keys are not recognised: fail closed */
+  }
+  return !memcmp(s + start + 1, lit, len);
+}
+
+/* Find key at object depth 1 in the object segment s[0..n) (s[0] must
+ * be '{').  On a match returns 1 with the value token in vs/vl: for
+ * a string the bounds are the inner (unquoted) bytes and *is_str is
+ * 1; for a composite they span the brackets; otherwise they span the
+ * bare literal/number token. */
+static int
+meta_json_field(const char *s, size_t n, const char *key, const char **vs,
+                size_t *vl, int *is_str) {
+  size_t i = 0, depth = 0;
+
+  if(n == 0 || s[0] != '{') {
+    return 0;
+  }
+  while(i < n) {
+    char c = s[i];
+
+    if(c == '"') {
+      size_t send = meta_json_string_end(s, n, i);
+
+      if(depth == 1) {
+        size_t j = send;
+
+        while(j < n && meta_is_ws(s[j])) {
+          j++;
+        }
+        if(j < n && s[j] == ':' &&
+           meta_json_string_equals(s, i, send, key)) {
+          j++;
+          while(j < n && meta_is_ws(s[j])) {
+            j++;
+          }
+          if(j >= n) {
+            return 0;
+          }
+          *vs     = s + j;
+          *is_str = s[j] == '"';
+          if(*is_str) {
+            size_t ve = meta_json_string_end(s, n, j);
+
+            *vl = ve >= j + 2 ? ve - j - 2 : 0;
+            *vs = s + j + 1;
+          } else if(s[j] == '{' || s[j] == '[') {
+            *vl = meta_json_composite_end(s, n, j) - j;
+          } else {
+            size_t ve = j;
+
+            while(ve < n && s[ve] != ',' && s[ve] != '}' &&
+                  !meta_is_ws(s[ve])) {
+              ve++;
+            }
+            *vl = ve - j;
+          }
+          return 1;
+        }
+      }
+      i = send;
+      continue;
+    }
+    if(c == '{' || c == '[') {
+      depth++;
+    } else if(c == '}' || c == ']') {
+      if(depth > 0) {
+        depth--;
+      }
+      if(depth == 0) {
+        break;
+      }
+    }
+    i++;
+  }
+  return 0;
+}
+
+static int
+meta_json_copy(const char *v, size_t vl, char *out, size_t outsz) {
+  if(vl >= outsz || memchr(v, '\\', vl)) {
+    return -1;
+  }
+  memcpy(out, v, vl);
+  out[vl] = '\0';
+  return 0;
+}
+
+static int
+meta_json_string_field(const char *s, size_t n, const char *key, char *out,
+                       size_t outsz) {
+  const char *v;
+  size_t      vl;
+  int         is_str;
+
+  if(!meta_json_field(s, n, key, &v, &vl, &is_str) || !is_str) {
+    return 0;
+  }
+  return meta_json_copy(v, vl, out, outsz) == 0;
+}
+
+static int
+meta_json_bool_field(const char *s, size_t n, const char *key, int *out) {
+  const char *v;
+  size_t      vl;
+  int         is_str;
+
+  if(!meta_json_field(s, n, key, &v, &vl, &is_str) || is_str) {
+    return 0;
+  }
+  if(vl == 4 && !memcmp(v, "true", 4)) {
+    *out = 1;
+    return 1;
+  }
+  if(vl == 5 && !memcmp(v, "false", 5)) {
+    *out = 0;
+    return 1;
+  }
+  return 0;
+}
+
+static int
+meta_json_uint_field(const char *s, size_t n, const char *key,
+                     uint64_t *out) {
+  const char *v;
+  size_t      vl, i;
+  int         is_str;
+  uint64_t    num = 0;
+
+  if(!meta_json_field(s, n, key, &v, &vl, &is_str) || is_str || vl == 0) {
+    return 0;
+  }
+  for(i = 0; i < vl; i++) {
+    if(v[i] < '0' || v[i] > '9') {
+      return 0;
+    }
+    if(num > ((uint64_t)-1) / 10u ||
+       (num == ((uint64_t)-1) / 10u && (uint64_t)(v[i] - '0') > 9)) {
+      return 0;
+    }
+    num = num * 10u + (uint64_t)(v[i] - '0');
+  }
+  *out = num;
+  return 1;
+}
+
+/* Validate the release document and extract the one asset this
+ * updater may install.  expected_asset_url is built by the caller
+ * from the fixed repo/tag/asset name, never taken from the document.
+ * Returns 0 on success (out filled, metadata digest already compared
+ * equal to caller_sha), -1 with err set on any problem. */
+static int
+parse_release_metadata(const char *doc, size_t len,
+                       const char *canonical_version,
+                       const char *expected_asset_url,
+                       const char *caller_sha, release_asset_meta_t *out,
+                       char *err, size_t errlen) {
+  char        expect_tag[32], tag[64];
+  const char *arr;
+  size_t      arrlen, idx;
+  int         is_str, draft, prerelease, found = 0, terminated = 0;
+
+  snprintf(expect_tag, sizeof(expect_tag), "v%s", canonical_version);
+  if(!meta_json_string_field(doc, len, "tag_name", tag, sizeof(tag)) ||
+     strcmp(tag, expect_tag) != 0) {
+    snprintf(err, errlen, "GitHub release metadata tag mismatch");
+    return -1;
+  }
+  if(!meta_json_bool_field(doc, len, "draft", &draft)) {
+    snprintf(err, errlen, "GitHub release metadata is malformed (draft flag)");
+    return -1;
+  }
+  if(draft) {
+    snprintf(err, errlen, "GitHub release metadata is a draft release");
+    return -1;
+  }
+  if(!meta_json_bool_field(doc, len, "prerelease", &prerelease)) {
+    snprintf(err, errlen,
+             "GitHub release metadata is malformed (prerelease flag)");
+    return -1;
+  }
+  if(prerelease) {
+    snprintf(err, errlen, "GitHub release metadata is a prerelease");
+    return -1;
+  }
+  if(!meta_json_field(doc, len, "assets", &arr, &arrlen, &is_str) || is_str ||
+     arrlen == 0 || arr[0] != '[') {
+    snprintf(err, errlen, "GitHub release metadata has no assets array");
+    return -1;
+  }
+
+  idx = 1;
+  while(idx < arrlen) {
+    size_t oend;
+
+    while(idx < arrlen && (meta_is_ws(arr[idx]) || arr[idx] == ',')) {
+      idx++;
+    }
+    if(idx >= arrlen) {
+      break;
+    }
+    if(arr[idx] == ']') {
+      terminated = 1;
+      break;
+    }
+    if(arr[idx] != '{') {
+      snprintf(err, errlen, "GitHub release metadata asset entry is malformed");
+      return -1;
+    }
+    oend = meta_json_composite_end(arr, arrlen, idx);
+    if(oend <= idx || oend > arrlen) {
+      snprintf(err, errlen, "GitHub release metadata asset entry is malformed");
+      return -1;
+    }
+    {
+      const char *obj = arr + idx;
+      size_t      objn = oend - idx;
+      char        name[128];
+
+      if(!meta_json_string_field(obj, objn, "name", name, sizeof(name))) {
+        snprintf(err, errlen,
+                 "GitHub release metadata asset entry is malformed");
+        return -1;
+      }
+      if(!strcmp(name, UPDATE_ASSET_NAME)) {
+        char digest_raw[128], asset_url[UPDATE_URL_MAX];
+        size_t i;
+
+        found++;
+        if(found > 1) {
+          snprintf(err, errlen,
+                   "GitHub release metadata has duplicate " UPDATE_ASSET_NAME
+                   " assets");
+          return -1;
+        }
+        if(!meta_json_string_field(obj, objn, "digest", digest_raw,
+                                   sizeof(digest_raw))) {
+          snprintf(err, errlen,
+                   "GitHub release metadata asset has no SHA-256 digest");
+          return -1;
+        }
+        if(!meta_json_string_field(obj, objn, "browser_download_url",
+                                   asset_url, sizeof(asset_url)) ||
+           !meta_json_uint_field(obj, objn, "size", &out->size)) {
+          snprintf(err, errlen,
+                   "GitHub release metadata asset is missing required fields");
+          return -1;
+        }
+        if(strlen(digest_raw) != 71 || strncmp(digest_raw, "sha256:", 7) != 0) {
+          snprintf(err, errlen,
+                   "GitHub release metadata asset has a malformed SHA-256 digest");
+          return -1;
+        }
+        for(i = 0; i < 64; i++) {
+          char c = digest_raw[7 + i];
+
+          if(c >= '0' && c <= '9') {
+            out->sha256[i] = c;
+          } else if(c >= 'a' && c <= 'f') {
+            out->sha256[i] = c;
+          } else if(c >= 'A' && c <= 'F') {
+            out->sha256[i] = (char)(c - 'A' + 'a');
+          } else {
+            snprintf(err, errlen,
+                     "GitHub release metadata asset has a malformed SHA-256 digest");
+            return -1;
+          }
+        }
+        out->sha256[64] = '\0';
+        if(strcmp(asset_url, expected_asset_url) != 0) {
+          snprintf(err, errlen, "GitHub release metadata asset URL mismatch");
+          return -1;
+        }
+      }
+    }
+    idx = oend;
+  }
+  if(!terminated) {
+    snprintf(err, errlen, "GitHub release metadata assets array is malformed");
+    return -1;
+  }
+  if(found == 0) {
+    snprintf(err, errlen,
+             "GitHub release metadata has no " UPDATE_ASSET_NAME " asset");
+    return -1;
+  }
+  if(!sha256_text_equal(out->sha256, caller_sha)) {
+    snprintf(err, errlen,
+             "GitHub release metadata SHA-256 mismatch with supplied "
+             "digest (metadata %.64s)",
+             out->sha256);
+    return -1;
+  }
+  return 0;
+}
+
+static int
+metadata_progress(void *ctx, uint64_t bytes, uint64_t total) {
+  transfer_limits_t *limits = (transfer_limits_t *)ctx;
+  int                stop;
+
+  pthread_mutex_lock(&lock);
+  stop = cancelled;
+  pthread_mutex_unlock(&lock);
+  if(bytes > UPDATE_METADATA_MAX_BYTES ||
+     (total != 0 && total > UPDATE_METADATA_MAX_BYTES)) {
+    if(limits) {
+      limits->exceeded = 1;
+    }
+    return 1;
+  }
+  return stop;
+}
+
+/* Fetch the fixed repository's metadata for v<canonical_version> from
+ * api.github.com over HTTPS (the transport enforces TLS verification
+ * and https-only redirects for https URLs) and validate it against
+ * the caller-supplied digest.  Returns 0 on success, 1 when
+ * cancelled, -1 on any failure with err set. */
+static int
+fetch_release_metadata(const char *canonical_version, const char *caller_sha,
+                       release_asset_meta_t *out, char *err, size_t errlen) {
+  char              meta_url[UPDATE_URL_MAX], asset_url[UPDATE_URL_MAX];
+  char              merr[256] = "";
+  transfer_limits_t limits = {0};
+  FILE             *mf;
+  struct stat       st;
+  char             *doc;
+  int               fd, rc;
+
+  if(snprintf(meta_url, sizeof(meta_url),
+              "https://api.github.com/repos/" UPDATE_RELEASE_REPO
+              "/releases/tags/v%s",
+              canonical_version) >= (int)sizeof(meta_url) ||
+     snprintf(asset_url, sizeof(asset_url),
+              "https://github.com/" UPDATE_RELEASE_REPO
+              "/releases/download/v%s/" UPDATE_ASSET_NAME,
+              canonical_version) >= (int)sizeof(asset_url)) {
+    snprintf(err, errlen, "Update URL is unavailable");
+    return -1;
+  }
+  mf = tmpfile();
+  if(!mf) {
+    int e = errno;
+
+    snprintf(err, errlen, "Cannot create temporary metadata file: %s",
+             strerror(e));
+    return -1;
+  }
+  fd = fileno(mf);
+  /* Explicit JSON purpose: HTTPS-only, application/json required,
+   * body bounded to UPDATE_METADATA_MAX_BYTES by the transport
+   * itself; metadata_progress re-checks the same bound and
+   * cancellation on the updater side. */
+  rc = download_http_json(meta_url, fd, UPDATE_METADATA_MAX_BYTES,
+                          metadata_progress, &limits, merr, sizeof(merr));
+  if(limits.exceeded) {
+    snprintf(err, errlen, "GitHub release metadata exceeds the size limit");
+    fclose(mf);
+    return -1;
+  }
+  if(rc == 1) {
+    if(was_cancelled()) {
+      snprintf(err, errlen, "Update cancelled");
+      fclose(mf);
+      return 1;
+    }
+    snprintf(err, errlen, "Cannot fetch GitHub release metadata: %.180s",
+             merr[0] ? merr : "transfer stopped");
+    fclose(mf);
+    return -1;
+  }
+  if(rc != 0) {
+    snprintf(err, errlen, "Cannot fetch GitHub release metadata: %.180s",
+             merr[0] ? merr : "transfer failed");
+    fclose(mf);
+    return -1;
+  }
+  if(fstat(fd, &st) != 0 || st.st_size <= 0 ||
+     (uint64_t)st.st_size > UPDATE_METADATA_MAX_BYTES) {
+    snprintf(err, errlen, "GitHub release metadata is empty or too large");
+    fclose(mf);
+    return -1;
+  }
+  doc = (char *)malloc((size_t)st.st_size + 1);
+  if(!doc) {
+    snprintf(err, errlen, "Cannot allocate GitHub release metadata buffer");
+    fclose(mf);
+    return -1;
+  }
+  rc = read_exact_at(fd, 0, doc, (size_t)st.st_size);
+  fclose(mf);
+  if(rc != 0) {
+    int e = errno;
+
+    free(doc);
+    snprintf(err, errlen, "Cannot read GitHub release metadata: %s",
+             strerror(e));
+    return -1;
+  }
+  doc[st.st_size] = '\0';
+  rc = parse_release_metadata(doc, (size_t)st.st_size, canonical_version,
+                              asset_url, caller_sha, out, err, errlen);
+  free(doc);
+  return rc;
+}
+
+/* ------------------------------------------------------------------ */
+/* restart binding                                                     */
+/* ------------------------------------------------------------------ */
+
+/* Drop the binding if the file at the bound path is no longer the
+ * bound inode/size.  Called with lock held; stat() of one path is
+ * quick and takes no other lock, so this cannot deadlock. */
+static void
+refresh_binding_locked(void) {
+  struct stat st;
+
+  if(!bound.valid) {
+    return;
+  }
+  if(stat(bound.path, &st) != 0 || st.st_dev != bound.dev ||
+     st.st_ino != bound.ino || (uint64_t)st.st_size != bound.size) {
+    memset(&bound, 0, sizeof(bound));
+  }
+}
+
+static void
+snapshot_binding(bound_artifact_t *out) {
+  pthread_mutex_lock(&lock);
+  refresh_binding_locked();
+  *out = bound;
+  pthread_mutex_unlock(&lock);
+}
+
+static void
+bind_artifact(const char *path, const char *version, const char *sha,
+              const char *github_sha, uint64_t size, dev_t dev, ino_t ino) {
+  pthread_mutex_lock(&lock);
+  memset(&bound, 0, sizeof(bound));
+  bound.valid = 1;
+  snprintf(bound.version, sizeof(bound.version), "%s", version);
+  snprintf(bound.sha256, sizeof(bound.sha256), "%s", sha);
+  snprintf(bound.github_sha256, sizeof(bound.github_sha256), "%s",
+           github_sha ? github_sha : "");
+  snprintf(bound.path, sizeof(bound.path), "%s", path);
+  bound.size = size;
+  bound.dev  = dev;
+  bound.ino  = ino;
+  pthread_mutex_unlock(&lock);
+}
+
+static void
+set_backup_retained(int retained) {
+  pthread_mutex_lock(&lock);
+  backup_retained = retained;
+  pthread_mutex_unlock(&lock);
+}
+
+/* 1 when dest is a regular file of exactly size bytes hashing to sha;
+ * on a match dev_out/ino_out hold its identity (which, after a
+ * copy-fallback rollback, is the backup copy's inode, not the
+ * original's -- the digest, not the inode, is the authority here). */
+static int
+dest_matches_digest(const char *dest, const char *sha, uint64_t size,
+                    dev_t *dev_out, ino_t *ino_out) {
+  char        err[64] = "";
+  struct stat st;
+  int         fd, rc;
+
+  fd = open(dest, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  if(fd < 0) {
+    return 0;
+  }
+  if(fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+     (uint64_t)st.st_size != size) {
+    close(fd);
+    return 0;
+  }
+  rc = verify_sha256(fd, sha, err, sizeof(err), 0);
+  if(rc == 0) {
+    *dev_out = st.st_dev;
+    *ino_out = st.st_ino;
+  }
+  close(fd);
+  return rc == 0;
+}
+
+/* Rebind a previously verified artifact after a rollback restored it,
+ * but only if the restored file re-hashes to the bound digest. */
+static void
+restore_prev_binding(const bound_artifact_t *prev, const char *dest) {
+  dev_t dev;
+  ino_t ino;
+
+  if(!prev->valid) {
+    return;
+  }
+  if(dest_matches_digest(dest, prev->sha256, prev->size, &dev, &ino)) {
+    bind_artifact(dest, prev->version, prev->sha256, prev->github_sha256,
+                  prev->size, dev, ino);
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* commit helpers                                                      */
+/* ------------------------------------------------------------------ */
+
+/* Copy the open previous payload to a fresh backup file (used only
+ * when hardlinks are unavailable).  srcfd must be unlinked-from-any-
+ * name irrelevant; its offset is rewound here. */
+static int
+copy_preserve(int srcfd, const char *backup, char *err, size_t errlen) {
+  unsigned char buf[32768];
+  int           bfd, e;
+
+  bfd = open(backup, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+             0600);
+  if(bfd < 0) {
+    e = errno;
+    snprintf(err, errlen, "Cannot preserve previous payload: %s",
+             strerror(e));
+    return -1;
+  }
+  if(lseek(srcfd, 0, SEEK_SET) < 0) {
+    e = errno;
+    close(bfd);
+    commit_unlink(backup, FAULT_NONE);
+    snprintf(err, errlen, "Cannot preserve previous payload: %s",
+             strerror(e));
+    return -1;
+  }
+  for(;;) {
+    ssize_t n = read(srcfd, buf, sizeof(buf));
+    size_t  off = 0;
+
+    if(n < 0 && errno == EINTR) {
+      continue;
+    }
+    if(n < 0) {
+      e = errno;
+      close(bfd);
+      commit_unlink(backup, FAULT_NONE);
+      snprintf(err, errlen, "Cannot preserve previous payload: %s",
+               strerror(e));
+      return -1;
+    }
+    if(n == 0) {
+      break;
+    }
+    while(off < (size_t)n) {
+      ssize_t w = write(bfd, buf + off, (size_t)n - off);
+
+      if(w < 0 && errno == EINTR) {
+        continue;
+      }
+      if(w <= 0) {
+        e = errno;
+        close(bfd);
+        commit_unlink(backup, FAULT_NONE);
+        snprintf(err, errlen, "Cannot preserve previous payload: %s",
+                 strerror(e));
+        return -1;
+      }
+      off += (size_t)w;
+    }
+  }
+  if(fsync(bfd) != 0) {
+    e = errno;
+    close(bfd);
+    commit_unlink(backup, FAULT_NONE);
+    snprintf(err, errlen, "Cannot flush previous payload backup: %s",
+             strerror(e));
+    return -1;
+  }
+  if(close(bfd) != 0) {
+    e = errno;
+    commit_unlink(backup, FAULT_NONE);
+    snprintf(err, errlen, "Cannot preserve previous payload: %s",
+             strerror(e));
+    return -1;
+  }
+  return 0;
+}
+
+static int
+link_unsupported(int e) {
+  if(e == EPERM || e == EXDEV || e == ENOSYS) {
+    return 1;
+  }
+#ifdef EOPNOTSUPP
+  if(e == EOPNOTSUPP) {
+    return 1;
+  }
+#endif
+  return 0;
+}
+
+/* Preserve the currently installed payload at backup before any
+ * replacement.  A stale backup from an earlier attempt (e.g. one whose
+ * post-install cleanup failed) is removed first; it is never the file
+ * at dest, so discarding it cannot change the installed payload.
+ * Returns 0 with *has_prev set, -1 (err set, *has_prev=0, no backup
+ * left behind) when the previous payload cannot be preserved; callers
+ * must then abort before the rename. */
+static int
+preserve_previous(const char *dest, const char *backup, int *has_prev,
+                  char *err, size_t errlen) {
+  struct stat st;
+  int         dfd, e;
+
+  *has_prev = 0;
+  if(commit_unlink(backup, FAULT_NONE) != 0 && errno != ENOENT) {
+    e = errno;
+    snprintf(err, errlen, "Cannot remove stale previous payload: %s",
+             strerror(e));
+    return -1;
+  }
+  dfd = open(dest, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  if(dfd < 0) {
+    if(errno == ENOENT) {
+      return 0; /* nothing installed yet: nothing to preserve */
+    }
+    e = errno;
+    snprintf(err, errlen, "Cannot open installed payload: %s", strerror(e));
+    return -1;
+  }
+  if(fstat(dfd, &st) != 0) {
+    e = errno;
+    close(dfd);
+    snprintf(err, errlen, "Cannot stat installed payload: %s", strerror(e));
+    return -1;
+  }
+  if(!S_ISREG(st.st_mode)) {
+    close(dfd);
+    snprintf(err, errlen, "Installed payload is not a regular file");
+    return -1;
+  }
+  if(commit_link(dest, backup, FAULT_LINK_BACKUP) == 0) {
+    close(dfd);
+    *has_prev = 1;
+    return 0;
+  }
+  e = errno;
+  if(e == ENOENT) {
+    close(dfd);
+    return 0; /* raced with a removal: nothing to preserve */
+  }
+  if(link_unsupported(e)) {
+    if((uint64_t)st.st_size > UPDATE_MAX_BYTES) {
+      close(dfd);
+      snprintf(err, errlen,
+               "Previous payload is too large to preserve without hardlinks");
+      return -1;
+    }
+    if(copy_preserve(dfd, backup, err, errlen) != 0) {
+      close(dfd);
+      return -1;
+    }
+    close(dfd);
+    *has_prev = 1;
+    return 0;
+  }
+  close(dfd);
+  snprintf(err, errlen, "Cannot preserve previous payload: %s", strerror(e));
+  return -1;
+}
+
+/* Best-effort removal of the backup on a pre-commit abort.  Updates
+ * *present; a failed unlink leaves the backup in place and reported
+ * as retained rather than silently dropped. */
+static void
+discard_backup(int dirfd, const char *backup, int *present) {
+  if(!*present) {
+    return;
+  }
+  if(commit_unlink(backup, FAULT_NONE) != 0 && errno != ENOENT) {
+    return;
+  }
+  *present = 0;
+  (void)commit_fsync_dir(dirfd, FAULT_NONE);
+}
+
+/* Roll a landed rename back to the preserved previous payload (or to
+ * no payload when there was none) and flush the directory.  Returns 0
+ * only when both the rename/unlink and the flush succeeded, i.e. the
+ * rollback is durable.  *backup_present is updated to reflect whether
+ * the backup path still exists afterwards. */
+static int
+rollback_install(int dirfd, const char *dest, const char *backup,
+                 int has_prev, int *backup_present, char *err,
+                 size_t errlen) {
+  int e, rc;
+
+  if(has_prev) {
+    rc = commit_rename(backup, dest, FAULT_RENAME_ROLLBACK);
+  } else {
+    rc = commit_unlink(dest, FAULT_NONE);
+  }
+  if(rc != 0) {
+    e = errno;
+    *backup_present = has_prev;
+    snprintf(err, errlen, "rollback failed: %s", strerror(e));
+    return -1;
+  }
+  *backup_present = 0;
+  if(commit_fsync_dir(dirfd, FAULT_DIRFSYNC_ROLLBACK) != 0) {
+    e = errno;
+    snprintf(err, errlen, "rollback could not be flushed: %s", strerror(e));
+    return -1;
+  }
+  return 0;
+}
+
+/* Re-verify the file now at dest is exactly the staged payload: the
+ * same inode rename() landed, the staged size, a valid PS5 ELF shape
+ * and the expected SHA-256, all checked on one opened descriptor. */
+static int
+verify_installed_file(const char *dest, dev_t dev, ino_t ino, uint64_t size,
+                      const char *sha, char *err, size_t errlen) {
+  struct stat st;
+  int         fd, rc;
+
+  if(fault_is_armed(FAULT_VERIFY_INSTALLED)) {
+    snprintf(err, errlen, "installed payload verification failed (injected fault)");
+    return -1;
+  }
+  fd = open(dest, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  if(fd < 0) {
+    int e = errno;
+
+    snprintf(err, errlen, "Cannot open installed payload: %s", strerror(e));
+    return -1;
+  }
+  if(fstat(fd, &st) != 0) {
+    int e = errno;
+
+    snprintf(err, errlen, "Cannot stat installed payload: %s", strerror(e));
+    close(fd);
+    return -1;
+  }
+  if(!S_ISREG(st.st_mode) || st.st_dev != dev || st.st_ino != ino ||
+     (uint64_t)st.st_size != size) {
+    snprintf(err, errlen,
+             "Installed payload identity mismatch (file at install path changed)");
+    close(fd);
+    return -1;
+  }
+  rc = verify_elf(fd, size, err, errlen, 0);
+  if(rc == 0) {
+    rc = verify_sha256(fd, sha, err, errlen, 0);
+  }
+  close(fd);
+  return rc == 0 ? 0 : -1;
+}
+
+/* Post-install cleanup of the preserved previous payload.  The new
+ * payload is already verified and flushed at this point, so a cleanup
+ * failure is a warning, not an install failure: the exact verified
+ * artifact stays bound and restartable.  *present reports whether the
+ * backup still exists (retained for the next attempt to discard). */
+static int
+cleanup_backup_after_install(int dirfd, const char *backup, int has_prev,
+                             int *present, char *err, size_t errlen) {
+  int e;
+
+  if(!has_prev) {
+    *present = 0;
+    return 0;
+  }
+  if(commit_unlink(backup, FAULT_UNLINK_BACKUP_CLEANUP) != 0) {
+    if(errno == ENOENT) {
+      *present = 0;
+      return 0;
+    }
+    e = errno;
+    *present = 1;
+    snprintf(err, errlen,
+             "Installed and verified, but removing the previous payload "
+             "failed: %s (retained at %s)",
+             strerror(e), UPDATE_BACKUP_NAME);
+    return -1;
+  }
+  *present = 0;
+  if(commit_fsync_dir(dirfd, FAULT_DIRFSYNC_CLEANUP) != 0) {
+    e = errno;
+    snprintf(err, errlen,
+             "Installed and verified, but flushing removal of the "
+             "previous payload failed: %s",
+             strerror(e));
     return -1;
   }
   return 0;
@@ -524,21 +1571,48 @@ verify_sha256(int fd, const char *expected, char *err, size_t errlen) {
 /* worker                                                              */
 /* ------------------------------------------------------------------ */
 
+/* Worker outcomes, mapped onto update_status_t.state in the finish
+ * block: DONE -> "done" (installed/verified), ERROR -> "error"
+ * (not changed), UNKNOWN -> "unverified" (replaced, durability
+ * unknown). */
+#define UPDATE_OUT_DONE    0
+#define UPDATE_OUT_ERROR   1
+#define UPDATE_OUT_UNKNOWN 2
+
 static void *
 worker(void *unused) {
   (void)unused;
   char              dir[UPDATE_DIR_MAX], dest[UPDATE_PATH_MAX];
-  char              tmp[UPDATE_PATH_MAX];
+  char              tmp[UPDATE_PATH_MAX], backup[UPDATE_PATH_MAX];
+  char              url[UPDATE_URL_MAX], sha[65], version[24];
   char              err[256] = "";
   int               fd = -1, dirfd = -1, rc = -1;
-  int               has_tmp = 0, installed = 0;
+  int               has_tmp = 0, has_prev = 0, backup_present = 0;
+  int               outcome = UPDATE_OUT_ERROR;
+  uint64_t          payload_size = 0;
+  dev_t             payload_dev = 0;
+  ino_t             payload_ino = 0;
+  bound_artifact_t  prev_bound;
   transfer_limits_t limits = {0};
   struct stat       st;
+  char              github_sha[65] = ""; /* verified metadata digest */
+  uint64_t          meta_size = 0;       /* metadata asset size */
+
+  /* Copy the request under the lock so the commit phase below works
+   * from stable locals (finish clears the shared request). */
+  memset(&prev_bound, 0, sizeof(prev_bound));
+  pthread_mutex_lock(&lock);
+  snprintf(url, sizeof(url), "%s", request.url);
+  snprintf(sha, sizeof(sha), "%s", request.sha256);
+  snprintf(version, sizeof(version), "%s", request.version);
+  pthread_mutex_unlock(&lock);
 
   if(install_dir(dir, sizeof(dir)) != 0 ||
      snprintf(dest, sizeof(dest), "%s/eboot.elf", dir) >= (int)sizeof(dest) ||
      snprintf(tmp, sizeof(tmp), "%s/.eboot.elf.update-XXXXXX", dir) >=
-         (int)sizeof(tmp)) {
+         (int)sizeof(tmp) ||
+     snprintf(backup, sizeof(backup), "%s/" UPDATE_BACKUP_NAME, dir) >=
+         (int)sizeof(backup)) {
     snprintf(err, sizeof(err), "Update directory path is too long");
     goto finish;
   }
@@ -569,7 +1643,23 @@ worker(void *unused) {
   }
   has_tmp = 1;
 
-  rc = download_http(request.url, fd, progress, &limits, err, sizeof(err));
+  /* Cross-check fixed-repo GitHub metadata before downloading any
+   * payload bytes: its asset digest must equal the caller-supplied
+   * digest (fail closed otherwise, previous payload untouched). */
+  {
+    release_asset_meta_t release_meta;
+
+    memset(&release_meta, 0, sizeof(release_meta));
+    rc = fetch_release_metadata(version, sha, &release_meta, err,
+                                sizeof(err));
+    if(rc != 0) {
+      goto finish;
+    }
+    memcpy(github_sha, release_meta.sha256, sizeof(github_sha));
+    meta_size = release_meta.size;
+  }
+
+  rc = download_http(url, fd, progress, &limits, err, sizeof(err));
   if(limits.exceeded) {
     snprintf(err, sizeof(err),
              "Downloaded payload exceeds the 16 MiB update limit");
@@ -607,6 +1697,20 @@ worker(void *unused) {
              strerror(errno));
     goto finish;
   }
+  /* Identity of the staged file: rename() preserves it, and the
+   * post-install verification below requires exactly this inode at
+   * the install path. */
+  payload_size = (uint64_t)st.st_size;
+  payload_dev  = st.st_dev;
+  payload_ino  = st.st_ino;
+  if(payload_size != meta_size) {
+    snprintf(err, sizeof(err),
+             "Downloaded payload size %llu does not match GitHub "
+             "release metadata size %llu",
+             (unsigned long long)payload_size,
+             (unsigned long long)meta_size);
+    goto finish;
+  }
 
   pthread_mutex_lock(&lock);
   status.state = "checking";
@@ -614,11 +1718,11 @@ worker(void *unused) {
   status.total = (uint64_t)st.st_size;
   pthread_mutex_unlock(&lock);
 
-  rc = verify_elf(fd, (uint64_t)st.st_size, err, sizeof(err));
+  rc = verify_elf(fd, (uint64_t)st.st_size, err, sizeof(err), 1);
   if(rc != 0) {
     goto finish;
   }
-  rc = verify_sha256(fd, request.sha256, err, sizeof(err));
+  rc = verify_sha256(fd, sha, err, sizeof(err), 1);
   if(rc != 0) {
     goto finish;
   }
@@ -641,48 +1745,136 @@ worker(void *unused) {
   }
   fd = -1;
 
-  /* Point of no return, made atomic and race-free against cancellation:
-   * the cancelled check and the rename happen under the same lock that
+  /* Commit phase.  Everything before the install rename leaves the
+   * installed payload untouched; the rename is the point of no
+   * return, after which the outcome is always driven to a proven
+   * state (installed/verified, rolled back, or explicitly
+   * "unverified") instead of being cancelled halfway. */
+  snapshot_binding(&prev_bound);
+  if(preserve_previous(dest, backup, &has_prev, err, sizeof(err)) != 0) {
+    goto finish; /* previous payload untouched, backup already gone */
+  }
+  backup_present = has_prev;
+  set_backup_retained(backup_present);
+  if(has_prev && commit_fsync_dir(dirfd, FAULT_DIRFSYNC_BACKUP) != 0) {
+    int e = errno;
+
+    snprintf(err, sizeof(err),
+             "Cannot flush previous payload backup: %s; "
+             "previous payload unchanged",
+             strerror(e));
+    discard_backup(dirfd, backup, &backup_present);
+    goto finish;
+  }
+
+  /* The cancelled check and the rename happen under the same lock that
    * update_shutdown() must take to request cancellation. */
   pthread_mutex_lock(&lock);
   if(cancelled) {
     snprintf(err, sizeof(err), "Update cancelled");
-    rc = 1;
-  } else if(rename(tmp, dest) != 0) {
-    snprintf(err, sizeof(err), "Cannot install update: %s", strerror(errno));
-    rc = -1;
-  } else {
-    installed = 1;
-    has_tmp   = 0;
-    if(fsync(dirfd) != 0) {
-      snprintf(err, sizeof(err), "Cannot commit update directory: %s",
-               strerror(errno));
-      rc = -1;
-    } else {
-      restart_ready = 1;
-      rc            = 0;
+    pthread_mutex_unlock(&lock);
+    discard_backup(dirfd, backup, &backup_present);
+    goto finish;
+  }
+  if(commit_rename(tmp, dest, FAULT_RENAME_INSTALL) != 0) {
+    int e = errno;
+
+    snprintf(err, sizeof(err), "Cannot install update: %s; "
+             "previous payload unchanged",
+             strerror(e));
+    pthread_mutex_unlock(&lock);
+    discard_backup(dirfd, backup, &backup_present);
+    goto finish;
+  }
+  has_tmp = 0;
+  /* dest is no longer the previously verified artifact: drop its
+   * binding now.  It is remade only after the directory flush and
+   * post-install verification below (prev_bound keeps a copy for a
+   * possible rollback rebind). */
+  memset(&bound, 0, sizeof(bound));
+  pthread_mutex_unlock(&lock);
+
+  if(commit_fsync_dir(dirfd, FAULT_DIRFSYNC_INSTALL) != 0) {
+    int  e = errno;
+    char rb_err[256] = "";
+
+    if(rollback_install(dirfd, dest, backup, has_prev, &backup_present,
+                        rb_err, sizeof(rb_err)) != 0) {
+      snprintf(err, sizeof(err),
+               "Update replaced the payload but its durability is "
+               "unknown (%s) and rollback failed (%.100s); previous "
+               "artifact %s; do not restart",
+               strerror(e), rb_err,
+               backup_present ? "retained for recovery" : "not retained");
+      outcome = UPDATE_OUT_UNKNOWN;
+      goto finish;
+    }
+    restore_prev_binding(&prev_bound, dest);
+    snprintf(err, sizeof(err),
+             "Cannot commit update directory: %s; previous payload "
+             "rolled back and unchanged",
+             strerror(e));
+    goto finish;
+  }
+
+  {
+    char verr[256] = "";
+
+    if(verify_installed_file(dest, payload_dev, payload_ino, payload_size,
+                             sha, verr, sizeof(verr)) != 0) {
+      char rb_err[256] = "";
+
+      if(rollback_install(dirfd, dest, backup, has_prev, &backup_present,
+                          rb_err, sizeof(rb_err)) != 0) {
+        snprintf(err, sizeof(err),
+                 "Installed payload failed verification (%.50s) and "
+                 "rollback failed (%.50s); durability unknown; previous "
+                 "artifact %s; do not restart",
+                 verr, rb_err,
+                 backup_present ? "retained for recovery" : "not retained");
+        outcome = UPDATE_OUT_UNKNOWN;
+        goto finish;
+      }
+      restore_prev_binding(&prev_bound, dest);
+      snprintf(err, sizeof(err),
+               "Installed payload failed verification and was rolled "
+               "back: %.140s; previous payload unchanged",
+               verr);
+      goto finish;
     }
   }
-  pthread_mutex_unlock(&lock);
+
+  /* Durably installed and exactly the verified staged file: bind
+   * restart readiness to it before cleaning up the previous copy. */
+  bind_artifact(dest, version, sha, github_sha, payload_size, payload_dev,
+                payload_ino);
+  if(cleanup_backup_after_install(dirfd, backup, has_prev, &backup_present,
+                                  err, sizeof(err)) != 0) {
+    outcome = UPDATE_OUT_DONE; /* err holds the cleanup warning */
+  } else {
+    err[0]  = '\0';
+    outcome = UPDATE_OUT_DONE;
+  }
 
 finish:
   if(fd >= 0) {
     close(fd);
   }
-  if(has_tmp && !installed) {
-    unlink(tmp);
+  if(has_tmp) {
+    commit_unlink(tmp, FAULT_NONE);
   }
   if(dirfd >= 0) {
     close(dirfd);
   }
   pthread_mutex_lock(&lock);
-  status.state = rc == 0 ? "done" : "error";
-  if(rc == 0) {
-    status.error[0] = '\0';
-  } else {
-    snprintf(status.error, sizeof(status.error), "%s",
-             err[0] ? err : "Update failed");
-  }
+  status.state = outcome == UPDATE_OUT_DONE    ? "done"
+                 : outcome == UPDATE_OUT_UNKNOWN ? "unverified"
+                                                 : "error";
+  /* On "done" this copies a cleanup warning when there is one and the
+   * empty string otherwise; on the other outcomes it is the reason. */
+  snprintf(status.error, sizeof(status.error), "%s",
+           err[0] ? err : (outcome == UPDATE_OUT_DONE ? "" : "Update failed"));
+  backup_retained = backup_present;
   memset(&request, 0, sizeof(request));
   status.busy = 0;
   pthread_cond_broadcast(&finished);
@@ -737,7 +1929,10 @@ update_start(const char *version, const char *sha, char *err, size_t errlen) {
   snprintf(request.version, sizeof(request.version), "%s", canonical);
   snprintf(request.sha256, sizeof(request.sha256), "%s", sha_norm);
   snprintf(request.url, sizeof(request.url), "%s", url);
-  /* restart_ready is deliberately not cleared: see update.h. */
+  /* The restart binding is deliberately not cleared here: until a new
+   * payload actually replaces eboot.elf, the previously verified
+   * artifact is still exactly what is installed.  The worker drops
+   * and remakes it at the rename; see update.h. */
   snprintf(status.version, sizeof(status.version), "%s", canonical);
   status.error[0] = '\0';
   status.bytes    = 0;
@@ -767,7 +1962,27 @@ update_status(update_status_t *out) {
     return;
   }
   pthread_mutex_lock(&lock);
+  refresh_binding_locked();
   *out = status;
+  if(bound.valid) {
+    snprintf(out->verified_version, sizeof(out->verified_version), "%s",
+             bound.version);
+    snprintf(out->verified_sha256, sizeof(out->verified_sha256), "%s",
+             bound.sha256);
+    snprintf(out->github_sha256, sizeof(out->github_sha256), "%s",
+             bound.github_sha256);
+    out->github_digest_match =
+        bound.github_sha256[0] != '\0' &&
+        sha256_text_equal(bound.github_sha256, bound.sha256);
+    out->restart_ready = 1;
+  } else {
+    out->verified_version[0]   = '\0';
+    out->verified_sha256[0]    = '\0';
+    out->github_sha256[0]      = '\0';
+    out->github_digest_match   = 0;
+    out->restart_ready         = 0;
+  }
+  out->backup_retained = backup_retained;
   pthread_mutex_unlock(&lock);
 }
 
@@ -786,7 +2001,8 @@ update_restart_ready(void) {
   int ready;
 
   pthread_mutex_lock(&lock);
-  ready = restart_ready;
+  refresh_binding_locked();
+  ready = bound.valid;
   pthread_mutex_unlock(&lock);
   return ready;
 }

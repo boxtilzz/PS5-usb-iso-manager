@@ -4,8 +4,11 @@
 # Compiles src/update.c against the local mock transport in
 # test/update_test.c (no network: fixtures are synthetic PS5-shaped
 # ELFs served from a mkdtemp sandbox, and the install directory is
-# redirected with ETCHER_UPDATE_DIR).  Extra CFLAGS can be passed via
-# CFLAGS, e.g. sanitizers:
+# redirected with ETCHER_UPDATE_DIR).  The mock transport also
+# implements download_http_json() (the transport's explicit JSON
+# purpose, used by the updater for api.github.com release metadata)
+# and serves generated metadata JSON for the fixture.  Extra CFLAGS
+# can be passed via CFLAGS, e.g. sanitizers:
 #
 #   CFLAGS="-fsanitize=address,undefined" test/run-update.sh
 set -eu

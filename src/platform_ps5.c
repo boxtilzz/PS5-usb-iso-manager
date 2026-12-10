@@ -14,6 +14,7 @@
 #include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sys/socket.h>
 #include <stdio.h>
 #include <string.h>
@@ -70,14 +71,24 @@ platform_switch_root(char *msg, size_t msglen) {
   return 0;
 }
 
+/* getmntinfo() returns a pointer into libc-owned static storage that is
+ * rewritten by the next call.  The API thread and a destructive worker
+ * can both enumerate mounts, so serialize the call and the complete
+ * copy into caller memory; no pointer into that buffer escapes here.
+ * (This fixes the reuse race, not a proven hardware fault.) */
+static pthread_mutex_t g_mounts_lock = PTHREAD_MUTEX_INITIALIZER;
+
 int
 platform_list_mounts(mount_info_t *out, int max) {
   struct statfs *buf = NULL;
   int            n;
+  int            rc = -1;
 
   if(!out || max <= 0) {
     return -1;
   }
+
+  pthread_mutex_lock(&g_mounts_lock);
 
   n = getmntinfo(&buf, MNT_WAIT);
   /* A live system always has at least one mount, so 0 (like -1 or a
@@ -85,30 +96,43 @@ platform_list_mounts(mount_info_t *out, int max) {
    * returning 0 here would tell callers "no mount protects this
    * disk" and fail open. */
   if(n <= 0 || !buf) {
-    return -1;
+    goto out;
   }
 
-  /* Fail closed on truncation: more mounts than fit, or a field that
-   * does not fit its buffer, must not look like a complete list. */
+  /* Fail closed on truncation: more mounts than fit must not look like
+   * a complete list that happens to miss the mount the caller cares
+   * about. */
   if(n > max) {
-    return -1;
+    goto out;
   }
 
   for(int i = 0; i < n; i++) {
-    if(strlen(buf[i].f_mntfromname) >= sizeof(out[i].source) ||
-       strlen(buf[i].f_mntonname) >= sizeof(out[i].mountpoint) ||
-       strlen(buf[i].f_fstypename) >= sizeof(out[i].fstype)) {
-      return -1;
+    /* Bound by each source array's own size, then require that the
+     * value (including its terminator) fits the destination.  An
+     * unterminated or over-long field rejects the whole snapshot
+     * instead of being read past its end. */
+    size_t slen = strnlen(buf[i].f_mntfromname,
+                          sizeof(buf[i].f_mntfromname));
+    size_t mlen = strnlen(buf[i].f_mntonname,
+                          sizeof(buf[i].f_mntonname));
+    size_t flen = strnlen(buf[i].f_fstypename,
+                          sizeof(buf[i].f_fstypename));
+
+    if(slen >= sizeof(out[i].source) ||
+       mlen >= sizeof(out[i].mountpoint) ||
+       flen >= sizeof(out[i].fstype)) {
+      goto out;
     }
-    snprintf(out[i].source, sizeof(out[i].source), "%s",
-             buf[i].f_mntfromname);
-    snprintf(out[i].mountpoint, sizeof(out[i].mountpoint), "%s",
-             buf[i].f_mntonname);
-    snprintf(out[i].fstype, sizeof(out[i].fstype), "%s",
-             buf[i].f_fstypename);
+    memcpy(out[i].source, buf[i].f_mntfromname, slen + 1);
+    memcpy(out[i].mountpoint, buf[i].f_mntonname, mlen + 1);
+    memcpy(out[i].fstype, buf[i].f_fstypename, flen + 1);
   }
 
-  return n;
+  rc = n;
+
+out:
+  pthread_mutex_unlock(&g_mounts_lock);
+  return rc;
 }
 
 int
@@ -204,6 +228,13 @@ platform_media_info_fd(int fd, platform_media_info_t *info) {
   info->mode   = st.st_mode;
   info->size   = (uint64_t)media;
   info->sector = (unsigned)sec;
+#ifdef DIOCGIDENT
+  char ident[DISK_IDENT_SIZE] = {0};
+  if(ioctl(fd, DIOCGIDENT, ident) == 0 &&
+     strnlen(ident, sizeof(ident)) < sizeof(ident)) {
+    snprintf(info->provider_id, sizeof(info->provider_id), "%s", ident);
+  }
+#endif
   return 0;
 }
 
@@ -244,7 +275,8 @@ platform_media_identity_equal(const platform_media_info_t *a,
   }
   return a->device == b->device && a->fsdev == b->fsdev &&
          a->inode == b->inode &&
-         (a->mode & S_IFMT) == (b->mode & S_IFMT);
+         (a->mode & S_IFMT) == (b->mode & S_IFMT) &&
+         !strcmp(a->provider_id, b->provider_id);
 }
 
 int
@@ -265,6 +297,35 @@ platform_media_size(const char *path, uint64_t *size, unsigned *sector) {
   if(sector) {
     *sector = info.sector;
   }
+  return 0;
+}
+
+int
+platform_probe_media(const char *path, platform_media_probe_t *out) {
+  platform_media_info_t info;
+  int                   fd;
+  int                   rc;
+
+  if(!path || !out) {
+    return -EINVAL;
+  }
+  memset(out, 0, sizeof(*out));
+
+  /* Strictly O_RDONLY: scanning/inspection never requests write access,
+   * never unmounts and never changes device controls. */
+  rc = platform_open_media(path, 0, &fd, &info);
+  if(rc != 0) {
+    return rc;
+  }
+  close(fd);
+
+  out->info           = info;
+  out->identity_known = 1;
+  /* FreeBSD exposes no portable "media is write-protected" ioctl that
+   * avoids a write-capable open.  Do not guess writability here: the
+   * reset worker's O_RDWR open immediately before writing is the
+   * authoritative check and reports EROFS/EACCES/etc. */
+  out->write_state = PLATFORM_WRITE_UNKNOWN;
   return 0;
 }
 

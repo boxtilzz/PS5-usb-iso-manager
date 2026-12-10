@@ -7,6 +7,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -188,7 +189,7 @@ copy_header(const char *buf, const char *name, char *out, size_t cap) {
 }
 
 static void
-handle_conn(int cfd, int loopback_peer, http_handler_t h) {
+handle_conn(int cfd, int loopback_peer, int view_only, http_handler_t h) {
   char          buf[HDR_LIMIT];
   size_t        len = 0;
   http_req_t    req;
@@ -198,6 +199,7 @@ handle_conn(int cfd, int loopback_peer, http_handler_t h) {
   memset(&req, 0, sizeof(req));
   req.fd = cfd;
   req.loopback_peer = loopback_peer;
+  req.view_only = view_only;
 
   struct timeval tv = {5, 0};
   setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -292,28 +294,91 @@ handle_conn(int cfd, int loopback_peer, http_handler_t h) {
   free(req.body);
 }
 
-void
-http_serve_forever(int lfd, http_handler_t h) {
-  struct timeval tv = {1, 0};
+static int
+peer_is_loopback(const struct sockaddr_in *peer) {
+  return peer->sin_family == AF_INET &&
+         peer->sin_addr.s_addr == htonl(INADDR_LOOPBACK);
+}
 
-  setsockopt(lfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+void
+http_serve_pair_forever(int control_lfd, int view_lfd, http_handler_t h) {
+  struct pollfd pfd[2];
+  int           nfds = 0;
+  int           view_idx = -1;
+
+  if(control_lfd >= 0) {
+    pfd[nfds].fd = control_lfd;
+    pfd[nfds].events = POLLIN;
+    pfd[nfds].revents = 0;
+    nfds++;
+  }
+  if(view_lfd >= 0) {
+    view_idx = nfds;
+    pfd[nfds].fd = view_lfd;
+    pfd[nfds].events = POLLIN;
+    pfd[nfds].revents = 0;
+    nfds++;
+  }
 
   while(!http_should_stop()) {
-    struct sockaddr_in peer = {0};
-    socklen_t peer_len = sizeof(peer);
-    int cfd = accept(lfd, (struct sockaddr *)&peer, &peer_len);
+    int ready = poll(pfd, (nfds_t)nfds, 1000);
 
-    if(cfd < 0) {
-      if(errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+    if(ready < 0) {
+      if(errno == EINTR) {
         continue;
       }
       break;
     }
+    if(ready == 0) {
+      continue;
+    }
 
-    handle_conn(cfd, peer.sin_family == AF_INET &&
-                     peer.sin_addr.s_addr == htonl(INADDR_LOOPBACK), h);
-    close(cfd);
+    for(int i = 0; i < nfds; i++) {
+      struct sockaddr_in peer;
+      socklen_t          peer_len;
+      int                cfd;
+
+      if(!pfd[i].revents) {
+        continue;
+      }
+
+      memset(&peer, 0, sizeof(peer));
+      peer_len = sizeof(peer);
+      cfd = accept(pfd[i].fd, (struct sockaddr *)&peer, &peer_len);
+      if(cfd < 0) {
+        if(errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+          continue;
+        }
+        goto done;
+      }
+
+      handle_conn(cfd, peer_is_loopback(&peer), i == view_idx, h);
+      close(cfd);
+
+      /* Shutdown may be requested by the request that just finished
+       * (including a restart).  Close both listeners before returning
+       * so the replacement instance can bind them; never accept more
+       * work after that point. */
+      if(http_should_stop()) {
+        goto done;
+      }
+
+      /* One connection per poll round: keeps handling serial and stops
+       * a busy listener from starving the other one. */
+      break;
+    }
   }
 
-  close(lfd);
+done:
+  if(control_lfd >= 0) {
+    close(control_lfd);
+  }
+  if(view_lfd >= 0) {
+    close(view_lfd);
+  }
+}
+
+void
+http_serve_forever(int lfd, http_handler_t h) {
+  http_serve_pair_forever(lfd, -1, h);
 }

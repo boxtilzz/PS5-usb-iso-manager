@@ -64,9 +64,20 @@
           </label>
           <div id="download-publisher" class="hint" hidden>
             <a id="download-checksums" target="_blank" rel="noopener noreferrer">Publisher checksums</a> ·
-            <a id="download-signature" target="_blank" rel="noopener noreferrer">Checksum signature</a> ·
+            <a id="download-signature" target="_blank" rel="noopener noreferrer">Checksum signature (verify manually)</a> ·
             <a id="download-guide" target="_blank" rel="noopener noreferrer">Release guide</a>
           </div>
+          <p id="download-verify-hint" class="hint" hidden>
+            <b>Manual publisher verification.</b> This payload cannot check the
+            publisher’s GPG or Sigstore signature. Fetch the checksum file and
+            its signature from the links above, verify them with the
+            publisher’s public key in a tool you trust
+            (<span class="mono">gpg --verify</span> or sigstore tooling), and
+            download the image from that same release. Nothing is accepted
+            automatically: the download is refused unless the pasted text
+            contains a SHA-256 row for the exact upstream artifact name, and
+            the saved file must match that row byte-for-byte.
+          </p>
           <label>Download link
             <input id="download-url" type="text" maxlength="4095" required
                    placeholder="https://mirror.example/linux.iso" autocomplete="off" spellcheck="false">
@@ -74,10 +85,17 @@
           <label>Save as
             <input id="download-name" type="text" maxlength="127" required
                    placeholder="linux.iso" autocomplete="off" spellcheck="false">
+            <span class="hint">Local filename only: checksum rows are matched
+            against the publisher’s upstream artifact name, so renaming the
+            saved file does not affect verification.</span>
           </label>
-          <label>Expected SHA-256 (optional)
+          <label>Expected SHA-256 / publisher checksum file
             <textarea id="download-sha" rows="2" maxlength="16384" spellcheck="false"
                       placeholder="Paste the SHA-256 or the publisher’s checksum file"></textarea>
+          </label>
+          <label id="download-manual-option" hidden>
+            <input id="download-manual" type="checkbox">
+            I verified this checksum against the publisher’s signature myself
           </label>
           <label id="download-torrent-option" hidden>
             <input id="download-torrent" type="checkbox"> Link points to a .torrent file
@@ -89,6 +107,7 @@
         </form>
         <p id="download-error" class="hint" role="alert"></p>
         <p id="download-status" class="hint" role="status"></p>
+        <p id="download-warn" class="hint" role="status"></p>
       </details>
     </section>
 
@@ -110,7 +129,7 @@
     <label class="opt"><input type="checkbox" id="opt-verify" checked>
       <span>Verify after write</span>
       <em class="hint">reads the drive back and compares it byte-for-byte; off = no read-back check</em></label>
-    <label class="opt"><input type="checkbox" id="opt-fill" checked>
+    <label class="opt"><input type="checkbox" id="opt-fill">
       <span>Random-fill unused space</span>
       <em class="hint">destroys anything hiding outside the written content</em></label>
     <label class="opt"><input type="checkbox" id="opt-reserve">
@@ -119,16 +138,16 @@
     <label class="opt"><input type="checkbox" id="opt-overwrite">
       <span>Wipe entire drive first</span>
       <em class="hint">slow, most thorough</em></label>
-    <label class="opt"><input type="checkbox" id="opt-uuid" checked>
+    <label class="opt"><input type="checkbox" id="opt-uuid">
       <span>Randomize drive IDs</span>
       <em class="hint">GPT/MBR ids + FAT/NTFS volume serials</em></label>
     <div id="uuid-custom" class="uuid-custom hidden">
       <input type="text" id="opt-guid" placeholder="Custom GUID, e.g. 123e4567-e89b-42d3-a456-426614174000" spellcheck="false">
       <div class="hint">Used for the GPT disk GUID / MBR disk signature.</div>
     </div>
+    </fieldset>
     <label class="opt"><input type="checkbox" id="opt-dry">
       <span>Dry run (no writes)</span></label>
-    </fieldset>
     <div class="uuid-custom">
       <input type="text" id="opt-sha" placeholder="Expected SHA-256 (optional) — refuses to write on mismatch" spellcheck="false">
       <div class="hint">Paste the checksum from the image's download page. If supplied it must be exactly 64 hex characters and must match the source before anything is written, otherwise the flash is refused. Without it the image is written as-is: its computed hash is still shown in the result, but that alone does not prove authenticity.</div>
@@ -137,7 +156,9 @@
 
   <div class="actions">
     <div id="flash-summary" class="summary">Select an image and a drive</div>
-    <button id="btn-reset" class="btn danger" type="button" disabled>Reset USB</button>
+    <button id="btn-inspect" class="btn" type="button" disabled>Inspect only</button>
+    <button id="btn-reset" class="btn danger" type="button" disabled>Erase to empty GPT</button>
+    <button id="btn-restore" class="btn danger" type="button" disabled>Restore FAT32</button>
     <button id="btn-flash" class="btn primary" disabled>Flash!</button>
   </div>
 
@@ -174,7 +195,7 @@
     <form id="update-form">
       <label>Release tag
         <input id="update-version" type="text" required maxlength="23"
-               placeholder="v0.2.1" spellcheck="false" autocomplete="off">
+               placeholder="vX.Y.Z" spellcheck="false" autocomplete="off">
       </label>
       <label>ELF SHA-256
         <input id="update-sha" type="text" required maxlength="64"
@@ -192,14 +213,14 @@
 
   <p class="foot">A raw write destroys all data on the target drive. After
   flashing, the console may ask to reformat the USB drive - that is expected.
-  The UI is served over plain HTTP with no TLS: only use it on a trusted
-  LAN (or loopback), never expose it to the internet.
+  Drive control is available on the console. Remote viewing requires
+  the separate view listener and an encrypted connection to its proxy.
   Only use images you have the right to use.</p>
 </main>
 
 <div id="modal" class="modal hidden">
   <div class="modal-card">
-    <h2>This will erase the drive</h2>
+    <h2 id="m-title">Confirm drive operation</h2>
     <p id="m-text"></p>
     <p>Type <code id="m-code"></code> to confirm:</p>
     <input id="m-input" autocomplete="off" spellcheck="false">
@@ -213,12 +234,10 @@
 <div id="keymodal" class="modal hidden">
   <div class="modal-card">
     <h2>Access key required</h2>
-    <p>Enter the key shown in the startup notification on the PS5 screen
-    (or the fixed key supplied with <span class="mono">--key</span>). It is
-    not written to the log or Diagnostics, and it is different for every
-    run unless <span class="mono">--key</span> is used. It is sent only in
-    the <span class="mono">X-UsbIsoKey</span> header, over plain HTTP -
-    so only unlock on a trusted LAN or loopback.</p>
+    <p>On the console, enter the control key from the startup notification.
+    For remote viewing, use the separate view key over your encrypted
+    connection. Keys travel in the <span class="mono">X-UsbIsoKey</span>
+    header and never appear in URLs or Diagnostics.</p>
     <input id="k-input" autocomplete="off" spellcheck="false">
     <div class="modal-actions">
       <button id="k-go" class="btn primary" disabled>Unlock</button>

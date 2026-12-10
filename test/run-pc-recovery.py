@@ -10,8 +10,10 @@ End-to-end regression for the complete PC flow on the host build:
   2. The finished download is discovered by the normal image scan.
   3. It is flashed to a mock USB disk (a regular file in a sandbox
      ETCHER_DEV_DIR) with uuid=keep, fill=false, reserve=false,
-     overwrite=false, verify=true and the correct "ERASE da0"
-     confirmation.
+     overwrite=false, verify=true: POST /api/flash/preview (every
+     flash option except confirm) returns a bound token, then
+     POST /api/flash with only {token, confirm: "ERASE da0"} starts
+     the job. A wrong confirmation at that final step is refused.
   4. The device must then hold the image byte-for-byte -- protective
      MBR, GPT primary/backup headers and entries, partition GUIDs and
      the FAT32 boot sector all preserved (no ID rewrite, no GPT
@@ -362,6 +364,37 @@ def api(method, path, body=None, timeout=15):
     return code, parsed, raw
 
 
+def preview_token(endpoint, body):
+    """POST a preview body (no confirm); return (code, js, raw, token)."""
+    code, js, raw = api("POST", endpoint, body=body)
+    token = js.get("token") if isinstance(js, dict) else None
+    return code, js, raw, token
+
+
+def check_preview(label, code, js, raw, device_name, device_bytes):
+    token = js.get("token") if isinstance(js, dict) else None
+    check(label + ": preview -> 200 {token,device,size,sector,...}",
+          code == 200 and isinstance(token, str) and bool(token) and
+          device_name in str(js.get("device", "")) and
+          js.get("size") in (device_bytes, device_bytes // SECTOR) and
+          js.get("sector") == SECTOR,
+          "code=%s body=%s" % (code, raw[:400]))
+    return token
+
+
+def flash_start(preview_body, confirm):
+    """Preview (options except confirm), then final {token, confirm} only.
+
+    Returns the final (code, js, raw), or the preview result verbatim
+    if preview itself rejects (bad target/size/options may now reject
+    at preview instead of start)."""
+    assert "confirm" not in preview_body, "confirm belongs only in the final call"
+    code, js, raw, token = preview_token("/api/flash/preview", preview_body)
+    if code != 200 or not token:
+        return code, js, raw
+    return api("POST", "/api/flash", body={"token": token, "confirm": confirm})
+
+
 def status():
     code, js, raw = api("GET", "/api/status")
     check("GET /api/status -> 200", code == 200 and isinstance(js, dict),
@@ -576,24 +609,31 @@ def main():
         print("=== flash guards: wrong confirmation refused ===")
         check("mock device still holds its pre-flash pattern",
               device_path.read_bytes() == expected_device, "")
-        flash_body = {
+        # Preview options: every flash option except confirm. The
+        # confirm string is sent only to the final /api/flash call.
+        flash_opts = {
             "source": entry.get("path"), "device": str(device_path),
             "mode": "image", "uuid": "keep", "fill": False, "reserve": False,
             "overwrite": False, "verify": True, "sha256": ref_sha,
-            "confirm": "ERASE da0",
         }
-        wrong = dict(flash_body, confirm="ERASE wrong0")
-        code, js, raw = api("POST", "/api/flash", body=wrong)
+        pcode, pjs, praw, _token = preview_token("/api/flash/preview", flash_opts)
+        token = check_preview("flash da0", pcode, pjs, praw, "da0", DEVICE_BYTES)
+        if pcode != 200 or not token:
+            raise AbortSuite()
+        code, js, raw = api("POST", "/api/flash", body={
+            "token": token, "confirm": "ERASE wrong0"})
         err = js.get("error", "") if isinstance(js, dict) else raw
-        check("wrong confirmation -> 400 confirmation mismatch (ERASE da0 expected)",
+        check("wrong confirmation at final -> 400 confirmation mismatch (ERASE da0 expected)",
               code == 400 and "confirmation mismatch" in err and "ERASE da0" in err,
               "code=%s body=%s" % (code, raw[:400]))
         check("wrong confirmation wrote nothing",
               device_path.read_bytes() == expected_device, "")
 
         print("=== flash: uuid=keep fill=false reserve=false overwrite=false verify=true ===")
-        code, js, raw = api("POST", "/api/flash", body=flash_body)
-        check("POST /api/flash (correct confirmation) -> 202 {ok:true}",
+        # Fresh preview+token for the real attempt (a token may be
+        # consumed/invalidated by the wrong-confirm attempt above).
+        code, js, raw = flash_start(flash_opts, "ERASE da0")
+        check("POST /api/flash/preview+final (correct confirmation) -> 202 {ok:true}",
               code == 202 and isinstance(js, dict) and js.get("ok") is True,
               "code=%s body=%s" % (code, raw[:400]))
         if code != 202:
@@ -656,17 +696,21 @@ def main():
         verify_structure(disk, "device")
 
         print("=== clean Linux recovery preset: preserve the image and replace the tail ===")
-        preset = dict(flash_body, pc_recovery=True, uuid="random", fill=True,
+        preset = dict(flash_opts, pc_recovery=True, uuid="random", fill=True,
                       reserve=True, overwrite=False, verify=False, sha256="")
-        code, js, raw = api("POST", "/api/flash", body=dict(preset, dry=True))
-        check("preset dry run -> 202", code == 202, raw[:400])
+        # Dry stays dry through the new flow: dry=true is a preview
+        # option bound into the token, and the final call carries only
+        # {token, confirm} -- it can never flip the job to a write.
+        code, js, raw = flash_start(dict(preset, dry=True), "ERASE da0")
+        check("preset dry run (preview dry=true -> final {token,confirm}) -> 202",
+              code == 202, raw[:400])
         if code != 202:
             raise AbortSuite()
         job = wait_job()
-        check("preset honors dry run and writes nothing",
+        check("preset dry run stays dry and writes nothing",
               job.get("state") == "done" and job.get("dry_run") is True
               and device_path.read_bytes() == disk, repr(job))
-        code, js, raw = api("POST", "/api/flash", body=preset)
+        code, js, raw = flash_start(preset, "ERASE da0")
         check("clean recovery preset -> 202", code == 202, raw[:400])
         if code != 202:
             raise AbortSuite()

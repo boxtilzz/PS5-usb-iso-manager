@@ -8,6 +8,7 @@
 #include "log.h"
 #include "platform.h"
 #include "scan.h"
+#include "sha256.h"
 #include "update.h"
 #include "util.h"
 #include "web_assets.h"
@@ -32,11 +33,13 @@
 
 #define IMAGE_CACHE_MS 2000
 #define DRIVE_CACHE_MS 1000
+#define APPROVAL_MOUNT_MAX 256
 
 static void refresh_scans(int force);
 
 static flash_job_t   g_job;
 static char          g_key[65];
+static char          g_view_key[65];
 static image_info_t  g_images[ETCHER_MAX_IMAGES];
 static int           g_nimages;
 static uint64_t      g_images_at;
@@ -185,6 +188,27 @@ key_equal(const char *a, const char *b) {
   return diff == 0;
 }
 
+int
+api_set_view_key(const char *key) {
+  if(!key || strlen(key) < 32 || strlen(key) >= sizeof(g_view_key) ||
+     key_equal(key, g_key)) {
+    return -1;
+  }
+  snprintf(g_view_key, sizeof(g_view_key), "%s", key);
+  return 0;
+}
+
+static int
+control_peer(const http_req_t *req) {
+  char loopback[64], localhost[64];
+  snprintf(loopback, sizeof(loopback), "127.0.0.1:%d", g_port);
+  snprintf(localhost, sizeof(localhost), "localhost:%d", g_port);
+  return req->loopback_peer && !req->view_only &&
+         (!strcmp(req->host, loopback) || !strcmp(req->host, localhost) ||
+          (g_port == 80 && (!strcmp(req->host, "127.0.0.1") ||
+                           !strcmp(req->host, "localhost"))));
+}
+
 /* Header-only auth. The X-UsbIsoKey header is the sole credential:
  * ?key=... URL credentials and JSON-body "key" credentials are retired
  * and deliberately not accepted (401), because URLs leak into proxy and
@@ -193,11 +217,8 @@ key_equal(const char *a, const char *b) {
  * closed and deny everything. */
 int
 api_authorized(const http_req_t *req) {
-  if(!g_key[0]) {
-    return 0;
-  }
-
-  return req->key[0] && key_equal(req->key, g_key);
+  const char *key = req->view_only ? g_view_key : g_key;
+  return key[0] && req->key[0] && key_equal(req->key, key);
 }
 
 void
@@ -245,6 +266,7 @@ job_json(sbuf_t *b) {
               "\"phase\":",
               flash_state_name(s.state), s.busy ? "true" : "false",
               s.mode == FJ_MODE_RESET ? "reset" :
+              s.mode == FJ_MODE_RESTORE ? "restore" :
               (s.mode == FJ_MODE_PUP ? "pup" : "image"));
   sbuf_json_string(b, s.phase);
   sbuf_puts(b, ",\"message\":");
@@ -269,11 +291,13 @@ job_json(sbuf_t *b) {
   sbuf_json_string(b, s.disk);
   sbuf_printf(b,
               ",\"verify\":%s,\"dry_run\":%s,\"fill\":%s,\"reserve\":%s,"
-              "\"overwrite_all\":%s,\"uuid_mode\":\"%s\",",
+                  "\"overwrite_all\":%s,\"target_may_be_modified\":%s,"
+                  "\"uuid_mode\":\"%s\",",
               s.verify ? "true" : "false", s.dry_run ? "true" : "false",
               s.fill_random ? "true" : "false",
-              s.reserve_hidden ? "true" : "false",
-              s.overwrite_all ? "true" : "false",
+               s.reserve_hidden ? "true" : "false",
+               s.overwrite_all ? "true" : "false",
+               s.target_may_be_modified ? "true" : "false",
               s.uuid_mode == IMAGE_UUID_CUSTOM
                   ? "custom"
                   : (s.uuid_mode == IMAGE_UUID_RANDOM ? "random" : "keep"));
@@ -342,6 +366,22 @@ drives_json(sbuf_t *b) {
     sbuf_printf(b, ",\"protected\":%s,\"reason\":",
                 d->protected_ ? "true" : "false");
     sbuf_json_string(b, d->protect_reason);
+    sbuf_printf(b, ",\"sector\":%u,\"recoverable\":%s,\"mounts_known\":%s,"
+                   "\"identity_known\":%s,\"geometry_ok\":%s,\"diagnosis\":",
+                d->sector, d->recoverable ? "true" : "false",
+                d->mounts_known ? "true" : "false",
+                d->identity_known ? "true" : "false",
+                d->geometry_ok ? "true" : "false");
+    sbuf_json_string(b, drive_diag_name(d->diag));
+    sbuf_puts(b, ",\"diagnosis_label\":");
+    sbuf_json_string(b, drive_diag_label(d->diag));
+    sbuf_puts(b, ",\"diagnosis_detail\":");
+    sbuf_json_string(b, d->diag_reason);
+    sbuf_puts(b, ",\"write_status\":");
+    sbuf_json_string(b, d->write_state == DRIVE_WRITE_READ_ONLY ?
+                        "read_only" : "untested");
+    sbuf_puts(b, ",\"next_action\":");
+    sbuf_json_string(b, d->diag_action);
     sbuf_puts(b, ",\"mounts\":[");
     for(int m = 0; m < d->mount_count; m++) {
       if(m) {
@@ -376,19 +416,32 @@ update_json(sbuf_t *b) {
   update_status(&s);
   sbuf_printf(b, "{\"state\":\"%s\",\"busy\":%s,\"can_restart\":%s,\"version\":",
               s.state, s.busy ? "true" : "false",
-              platform_is_ps5() && update_restart_ready() ? "true" : "false");
+               platform_is_ps5() && s.restart_ready ? "true" : "false");
   sbuf_json_string(b, s.version);
   sbuf_puts(b, ",\"error\":");
   sbuf_json_string(b, s.error);
+  sbuf_puts(b, ",\"verified_version\":");
+  sbuf_json_string(b, s.verified_version);
+  sbuf_puts(b, ",\"verified_sha256\":");
+  sbuf_json_string(b, s.verified_sha256);
+  sbuf_puts(b, ",\"github_sha256\":");
+  sbuf_json_string(b, s.github_sha256);
+  sbuf_printf(b, ",\"github_digest_match\":%s,\"restart_ready\":%s,"
+                 "\"backup_retained\":%s",
+              s.github_digest_match ? "true" : "false",
+              s.restart_ready ? "true" : "false",
+              s.backup_retained ? "true" : "false");
   sbuf_putc(b, '}');
 }
 
 static void
-status_json(sbuf_t *b) {
+status_json(sbuf_t *b, int view_only) {
   refresh_scans(0);
 
-  sbuf_printf(b, "{\"version\":\"%s\",\"platform\":\"%s\",\"port\":%d,",
-              ETCHER_VERSION, platform_name(), g_port);
+  sbuf_printf(b, "{\"version\":\"%s\",\"platform\":\"%s\",\"port\":%d,"
+                 "\"view_only\":%s,",
+              ETCHER_VERSION, platform_name(), g_port,
+              view_only ? "true" : "false");
   sbuf_puts(b, "\"host\":{\"ip\":");
   sbuf_json_string(b, g_ip);
   sbuf_printf(b, ",\"fw\":\"0x%08x\",\"uptime\":%llu,\"root\":",
@@ -414,10 +467,8 @@ status_json(sbuf_t *b) {
 
 static void
 diag_json(sbuf_t *b) {
-  mount_info_t mounts[64];
-  int          nm = platform_list_mounts(mounts, 64);
-  char         disks[ETCHER_MAX_DRIVES][16];
-  int          nd = platform_list_disks(disks, ETCHER_MAX_DRIVES);
+  mount_info_t *mounts = malloc(APPROVAL_MOUNT_MAX * sizeof(*mounts));
+  int nm = mounts ? platform_list_mounts(mounts, APPROVAL_MOUNT_MAX) : -1;
 
   refresh_scans(1);
 
@@ -426,7 +477,7 @@ diag_json(sbuf_t *b) {
   sbuf_printf(b, ",\"port\":%d,\"fw\":\"0x%08x\",\"root\":", g_port,
               platform_fw_version());
   sbuf_json_string(b, g_rootmsg);
-  sbuf_puts(b, ",\"mounts\":[");
+  sbuf_printf(b, ",\"mounts_known\":%s,\"mounts\":[", nm >= 0 ? "true" : "false");
   for(int i = 0; i < nm; i++) {
     if(i) {
       sbuf_putc(b, ',');
@@ -439,34 +490,10 @@ diag_json(sbuf_t *b) {
     sbuf_json_string(b, mounts[i].fstype);
     sbuf_putc(b, '}');
   }
-  sbuf_puts(b, "],\"disks\":[");
-  for(int i = 0; i < nd; i++) {
-    char path[64];
-    uint64_t size = 0;
-    unsigned sector = 0;
-    int rc = platform_disk_path(disks[i], path, sizeof(path)) == 0
-                 ? platform_media_size(path, &size, &sector)
-                 : -EIO;
-    char why[128];
-    why[0] = '\0';
-
-    if(i) {
-      sbuf_putc(b, ',');
-    }
-    sbuf_printf(b, "{\"name\":");
-    sbuf_json_string(b, disks[i]);
-    sbuf_printf(b, ",\"path\":");
-    sbuf_json_string(b, path);
-    sbuf_printf(b, ",\"size\":%llu,\"sector\":%u,\"ok\":%s,\"errno\":%d,"
-                   "\"protected\":%s,\"reason\":",
-                (unsigned long long)size, sector, rc == 0 ? "true" : "false",
-                rc == 0 ? 0 : -rc,
-                device_protected(disks[i], why, sizeof(why)) ? "true"
-                                                             : "false");
-    sbuf_json_string(b, why);
-    sbuf_putc(b, '}');
-  }
-  sbuf_puts(b, "],\"images\":");
+  free(mounts);
+  sbuf_puts(b, "],\"disks\":");
+  drives_json(b);
+  sbuf_puts(b, ",\"images\":");
   images_json(b);
   sbuf_puts(b, ",\"log\":");
   log_json(b);
@@ -550,151 +577,400 @@ updating(http_req_t *req) {
   return s.busy;
 }
 
-static void
-h_flash(http_req_t *req) {
-  char source[PATH_MAX] = "", device[64] = "", confirm[64] = "";
-  char guid[64] = "", mode[16] = "auto", uuid[16] = "random";
-  char sha[80] = "";
-  int  verify = 1, dry = 0, fill = 1, reserve = 0, overwrite = 0;
-  int  uuid_mode = IMAGE_UUID_RANDOM;
-  int  job_mode = FJ_MODE_IMAGE;
-  int  pc_recovery = 0;
-  char err[256];
+typedef struct {
+  const char *name;
+  char       *string;
+  size_t      capacity;
+  int        *boolean;
+  int         seen;
+} drive_field_t;
 
-  if(updating(req)) {
-    return;
-  }
-  if(!req->body || !req->body_len) {
-    const char *msg = "{\"error\":\"empty request\"}";
-    http_reply(req, 400, "application/json", msg, strlen(msg));
-    return;
-  }
+#define DRIVE_TEXT(name, buf) {name, buf, sizeof(buf), NULL, 0}
+#define DRIVE_BOOL(name, var) {name, NULL, 0, &var, 0}
 
-  json_get_str(req->body, "source", source, sizeof(source));
-  json_get_str(req->body, "device", device, sizeof(device));
-  json_get_str(req->body, "confirm", confirm, sizeof(confirm));
-  json_get_str(req->body, "guid", guid, sizeof(guid));
-  json_get_str(req->body, "mode", mode, sizeof(mode));
-  /* "sha256" is parsed separately below: supplied-but-malformed must be
-   * rejected, not silently treated as omitted. */
-  if(json_get_str(req->body, "uuid", uuid, sizeof(uuid)) != 0) {
-    snprintf(uuid, sizeof(uuid), "random");
+/* Drive requests are flat objects of strings and JSON booleans. Reject
+ * duplicates, unknown keys, malformed strings and trailing input. Paths
+ * arrive as literal UTF-8; accept only simple escapes that preserve them. */
+static int
+drive_string(const char **cursor, char *out, size_t cap) {
+  const char *p = *cursor;
+  size_t n = 0;
+  if(*p++ != '"') {
+    return -1;
   }
-  json_get_bool(req->body, "verify", &verify);
-  json_get_bool(req->body, "dry", &dry);
-  json_get_bool(req->body, "fill", &fill);
-  json_get_bool(req->body, "reserve", &reserve);
-  json_get_bool(req->body, "overwrite", &overwrite);
-  if(json_key_present(req->body, "pc_recovery") &&
-     json_get_bool(req->body, "pc_recovery", &pc_recovery) != 0) {
-    const char *msg = "{\"error\":\"pc_recovery must be a boolean\"}";
-    http_reply(req, 400, "application/json", msg, strlen(msg));
-    return;
-  }
-
-  if(!source[0] || !device[0]) {
-    const char *msg = "{\"error\":\"source and device required\"}";
-    http_reply(req, 400, "application/json", msg, strlen(msg));
-    return;
-  }
-
-  /* Optional reference checksum. Absent or empty string = not supplied
-   * (no authenticity check; the computed source hash is still shown in
-   * the result). Any other supplied value must be exactly 64 hex
-   * characters, otherwise reject the request (400) before any job is
-   * started -- this covers short/non-hex strings, overlong strings that
-   * do not fit the buffer, and non-string JSON values (number/bool/null).
-   * A well-formed but wrong checksum is a different case: the job is
-   * accepted and then refuses to write with a SHA-256 mismatch error. */
-  if(json_key_present(req->body, "sha256")) {
-    memset(sha, 0, sizeof(sha));
-    if(json_get_str(req->body, "sha256", sha, sizeof(sha)) != 0) {
-      const char *msg = "{\"error\":\"sha256 must be 64 hex characters\"}";
-      http_reply(req, 400, "application/json", msg, strlen(msg));
-      return;
+  while(*p != '"') {
+    unsigned char c = (unsigned char)*p++;
+    if(c < 32 || n + 1 >= cap) {
+      return -1;
     }
-  }
-  if(sha[0] && !sha256_is_hex64(sha)) {
-    const char *msg = "{\"error\":\"sha256 must be 64 hex characters\"}";
-    http_reply(req, 400, "application/json", msg, strlen(msg));
-    return;
-  }
-
-  if(!strcmp(mode, "pup")) {
-    job_mode = FJ_MODE_PUP;
-  } else if(!strcmp(mode, "image")) {
-    job_mode = FJ_MODE_IMAGE;
-  } else {
-    const char *ext = strrchr(source, '.');
-    job_mode = (ext && !strcasecmp(ext, ".pup")) ? FJ_MODE_PUP
-                                                 : FJ_MODE_IMAGE;
-  }
-
-  if(!strcmp(uuid, "keep")) {
-    uuid_mode = IMAGE_UUID_KEEP;
-  } else if(!strcmp(uuid, "custom")) {
-    uuid_mode = IMAGE_UUID_CUSTOM;
-  } else {
-    uuid_mode = IMAGE_UUID_RANDOM;
-  }
-
-  if(pc_recovery) {
-    const char *ext = strrchr(source, '.');
-    if(job_mode != FJ_MODE_IMAGE || (ext && !strcasecmp(ext, ".pup"))) {
-      const char *msg = "{\"error\":\"PC recovery requires a raw PC boot image, not a PS5 PUP\"}";
-      http_reply(req, 400, "application/json", msg, strlen(msg));
-      return;
-    }
-    if(!sha[0]) {
-      download_status_t saved;
-      download_status(&saved);
-      if(saved.sha_checked && !strcmp(source, saved.path)) {
-        snprintf(sha, sizeof(sha), "%s", saved.sha256);
+    if(c == '\\') {
+      c = (unsigned char)*p++;
+      if(c != '"' && c != '\\' && c != '/') {
+        return -1;
       }
     }
-    if(!sha[0]) {
-      const char *msg = "{\"error\":\"Enter the image publisher's SHA-256 to use Clean Linux recovery USB\"}";
-      http_reply(req, 400, "application/json", msg, strlen(msg));
-      return;
+    out[n++] = (char)c;
+  }
+  out[n] = '\0';
+  *cursor = p + 1;
+  return 0;
+}
+
+static const char *
+json_space(const char *p) {
+  return p + strspn(p, " \r\n\t");
+}
+
+static int
+drive_object(const http_req_t *req, drive_field_t *fields, size_t count) {
+  if(!req->body || strlen(req->body) != req->body_len) {
+    return -1;
+  }
+  const char *p = json_space(req->body);
+  if(*p++ != '{') {
+    return -1;
+  }
+  do {
+    char name[32];
+    drive_field_t *field = NULL;
+    p = json_space(p);
+    if(drive_string(&p, name, sizeof(name)) != 0) {
+      return -1;
     }
-    verify = 1;
-    fill = 0; /* Full wipe below; do not enable GPT relocation. */
-    reserve = 0;
-    overwrite = 1;
-    uuid_mode = IMAGE_UUID_KEEP;
+    for(size_t i = 0; i < count; i++) {
+      if(!strcmp(name, fields[i].name)) {
+        field = &fields[i];
+        break;
+      }
+    }
+    p = json_space(p);
+    if(!field || field->seen || *p++ != ':') {
+      return -1;
+    }
+    field->seen = 1;
+    p = json_space(p);
+    if(field->string) {
+      if(drive_string(&p, field->string, field->capacity) != 0) {
+        return -1;
+      }
+    } else if(!strncmp(p, "true", 4)) {
+      *field->boolean = 1;
+      p += 4;
+    } else if(!strncmp(p, "false", 5)) {
+      *field->boolean = 0;
+      p += 5;
+    } else {
+      return -1;
+    }
+    p = json_space(p);
+    if(*p == '}') {
+      return *json_space(p + 1) == '\0' ? 0 : -1;
+    }
+  } while(*p++ == ',');
+  return -1;
+}
+
+typedef struct {
+  char source[PATH_MAX], device[64], guid[64], sha[65];
+  int  mode, verify, dry, fill, reserve, overwrite, uuid_mode, pc_recovery;
+} drive_options_t;
+
+static const char *
+parse_flash(const http_req_t *req, drive_options_t *o) {
+  char mode[16] = "auto", uuid[16] = "keep";
+  drive_field_t fields[] = {
+    DRIVE_TEXT("source", o->source), DRIVE_TEXT("device", o->device),
+    DRIVE_TEXT("guid", o->guid), DRIVE_TEXT("sha256", o->sha),
+    DRIVE_TEXT("mode", mode), DRIVE_TEXT("uuid", uuid),
+    DRIVE_BOOL("verify", o->verify), DRIVE_BOOL("dry", o->dry),
+    DRIVE_BOOL("fill", o->fill), DRIVE_BOOL("reserve", o->reserve),
+    DRIVE_BOOL("overwrite", o->overwrite), DRIVE_BOOL("pc_recovery", o->pc_recovery)
+  };
+  o->verify = 1;
+  if(drive_object(req, fields, sizeof(fields) / sizeof(fields[0])) != 0 ||
+     !o->source[0] || !o->device[0]) {
+    return "Invalid flash options: source and device are required; use JSON booleans";
   }
+  if(o->sha[0] && !sha256_is_hex64(o->sha)) {
+    return "sha256 must be 64 hex characters";
+  }
+  const char *ext = strrchr(o->source, '.');
+  int pup = ext && !strcasecmp(ext, ".pup");
+  if(!strcmp(mode, "auto")) {
+    o->mode = pup ? FJ_MODE_PUP : FJ_MODE_IMAGE;
+  } else if(!strcmp(mode, "image")) {
+    o->mode = FJ_MODE_IMAGE;
+  } else if(!strcmp(mode, "pup")) {
+    o->mode = FJ_MODE_PUP;
+  } else {
+    return "mode must be auto, image or pup";
+  }
+  if(!strcmp(uuid, "keep")) {
+    o->uuid_mode = IMAGE_UUID_KEEP;
+  } else if(!strcmp(uuid, "random")) {
+    o->uuid_mode = IMAGE_UUID_RANDOM;
+  } else if(!strcmp(uuid, "custom")) {
+    o->uuid_mode = IMAGE_UUID_CUSTOM;
+  } else {
+    return "uuid must be keep, random or custom";
+  }
+  if(o->pc_recovery) {
+    if(o->mode != FJ_MODE_IMAGE || pup) {
+      return "PC recovery requires a raw PC boot image, not a PS5 PUP";
+    }
+    if(!o->sha[0]) {
+      download_status_t saved;
+      download_status(&saved);
+      if(saved.sha_checked && !strcmp(o->source, saved.path)) {
+        snprintf(o->sha, sizeof(o->sha), "%s", saved.sha256);
+      }
+    }
+    if(!o->sha[0]) {
+      return "Enter the image publisher's SHA-256 to use Clean Linux recovery USB";
+    }
+    o->verify = 1;
+    o->fill = 0;
+    o->reserve = 0;
+    o->overwrite = 1;
+    o->uuid_mode = IMAGE_UUID_KEEP;
+  }
+  return NULL;
+}
 
-  int rc = flash_start(&g_job, job_mode, source, device, verify, dry, fill,
-                       reserve, overwrite, uuid_mode, guid, sha, confirm,
-                       err, sizeof(err));
+#define APPROVAL_SECONDS 30
 
+/* The listener dispatches requests serially. A new preview replaces any
+ * previous approval; only a fresh, matching token can be consumed. */
+static struct {
+  char token[65];
+  time_t expires;
+  int target_fd;
+  unsigned char inventory[32];
+  flash_binding_t binding;
+} g_approval = { .target_fd = -1 };
+
+static void
+approval_discard(void) {
+  g_approval.token[0] = '\0';
+  if(g_approval.target_fd >= 0) {
+    close(g_approval.target_fd);
+    g_approval.target_fd = -1;
+  }
+}
+
+static int
+approval_expired(void) {
+  struct timespec now;
+  return clock_gettime(CLOCK_MONOTONIC, &now) != 0 ||
+         now.tv_sec >= g_approval.expires;
+}
+
+static int
+same_approval_target(const platform_media_info_t *info,
+                     const flash_binding_t *binding) {
+  return platform_media_identity_equal(info, &binding->target) &&
+         info->size == binding->target.size &&
+         info->sector == binding->target.sector;
+}
+
+static int
+compare_disk_names(const void *a, const void *b) {
+  return strcmp(a, b);
+}
+
+static int
+approval_inventory(unsigned char digest[32]) {
+  char names[ETCHER_MAX_DRIVES + 1][16];
+  int nd = platform_list_disks(names, ETCHER_MAX_DRIVES + 1);
+  mount_info_t *mounts = malloc(APPROVAL_MOUNT_MAX * sizeof(*mounts));
+  if(nd <= 0 || nd > ETCHER_MAX_DRIVES || !mounts) {
+    free(mounts);
+    return -1;
+  }
+  int nm = platform_list_mounts(mounts, APPROVAL_MOUNT_MAX);
+  if(nm < 0) {
+    free(mounts);
+    return -1;
+  }
+  sha256_ctx_t hash;
+  sha256_init(&hash);
+  sha256_update(&hash, &nd, sizeof(nd));
+  qsort(names, (size_t)nd, sizeof(names[0]), compare_disk_names);
+  for(int i = 0; i < nd; i++) {
+    char path[64];
+    platform_media_info_t info = {0};
+    int fd = -1;
+    int rc = platform_disk_path(names[i], path, sizeof(path));
+    if(rc == 0) {
+      rc = platform_open_media(path, 0, &fd, &info);
+    }
+    sha256_update(&hash, names[i], strlen(names[i]) + 1);
+    sha256_update(&hash, &rc, sizeof(rc));
+    if(rc == 0) {
+      sha256_update(&hash, &info.device, sizeof(info.device));
+      sha256_update(&hash, &info.fsdev, sizeof(info.fsdev));
+      sha256_update(&hash, &info.inode, sizeof(info.inode));
+      sha256_update(&hash, &info.size, sizeof(info.size));
+      sha256_update(&hash, &info.sector, sizeof(info.sector));
+      sha256_update(&hash, info.provider_id, strlen(info.provider_id) + 1);
+      close(fd);
+    }
+  }
+  sha256_update(&hash, &nm, sizeof(nm));
+  for(int i = 0; i < nm; i++) {
+    const mount_info_t *m = &mounts[i];
+    sha256_update(&hash, m->source, strlen(m->source) + 1);
+    sha256_update(&hash, m->mountpoint, strlen(m->mountpoint) + 1);
+    sha256_update(&hash, m->fstype, strlen(m->fstype) + 1);
+  }
+  free(mounts);
+  sha256_final(&hash, digest);
+  return 0;
+}
+
+static int
+capture_drive(const drive_options_t *o, flash_binding_t *binding,
+              char *err, size_t errlen) {
+  int rc = flash_preview_capture(o->mode, o->source, o->device,
+                                 o->verify, o->dry, o->fill, o->reserve,
+                                 o->overwrite, o->uuid_mode, o->guid, o->sha,
+                                 binding, err, errlen);
   if(rc == 0) {
-    log_msg("flash accepted: %s -> %s", source, device);
+    binding->pc_recovery = o->pc_recovery;
   }
-  flash_result(req, rc, err);
+  return rc;
 }
 
 static void
-h_reset(http_req_t *req) {
-  char device[64], confirm[64], err[256];
-  int dry = 0;
-
+h_drive_preview(http_req_t *req, int operation, int inspect) {
+  drive_options_t o = {0};
+  flash_binding_t binding;
+  char err[256], confirm[64];
   if(updating(req)) {
     return;
   }
-  if(!req->body ||
-     json_get_str(req->body, "device", device, sizeof(device)) != 0 ||
-     json_get_str(req->body, "confirm", confirm, sizeof(confirm)) != 0 ||
-     (json_key_present(req->body, "dry") &&
-      json_get_bool(req->body, "dry", &dry) != 0)) {
-    flash_result(req, -1, "Device and confirmation are required; dry must be a boolean");
+  if(operation != FJ_MODE_IMAGE) {
+    drive_field_t fields[] = { DRIVE_TEXT("device", o.device) };
+    if(drive_object(req, fields, 1) != 0 || !o.device[0]) {
+      flash_result(req, -1, "Expected only a device string");
+      return;
+    }
+    o.mode = operation;
+    o.dry = inspect;
+    o.verify = 1;
+    o.overwrite = !inspect;
+    o.uuid_mode = IMAGE_UUID_KEEP;
+  } else {
+    const char *problem = parse_flash(req, &o);
+    if(problem) {
+      flash_result(req, -1, problem);
+      return;
+    }
+  }
+
+  if(capture_drive(&o, &binding, err, sizeof(err)) != 0) {
+    flash_result(req, -1, err);
+    return;
+  }
+  if(!o.dry) {
+    platform_media_probe_t probe;
+    if(platform_probe_media(binding.device, &probe) != 0 ||
+       !same_approval_target(&probe.info, &binding)) {
+      flash_result(req, -1, "Could not recheck the drive. Rescan and try again.");
+      return;
+    }
+    if(probe.write_state == PLATFORM_WRITE_READ_ONLY) {
+      flash_result(req, -1, "The drive reports write protection. Erase and flash are unavailable.");
+      return;
+    }
+  }
+  snprintf(confirm, sizeof(confirm), "%s %s", flash_confirm_verb(binding.mode),
+           binding.disk);
+  if(inspect) {
+    int rc = flash_start_bound(&g_job, &binding, confirm, err, sizeof(err));
+    flash_result(req, rc, err);
     return;
   }
 
-  int rc = flash_start(&g_job, FJ_MODE_RESET, "", device, 1, dry, 0, 0, 1,
-                       IMAGE_UUID_KEEP, "", "", confirm, err, sizeof(err));
+  approval_discard();
+  unsigned char raw[32];
+  struct timespec now;
+  platform_media_info_t held;
+  /* Keep the original node open through approval, so a stale devfs node
+   * or recycled inode cannot be accepted on the basis of its number. */
+  if(platform_open_media(binding.device, 0, &g_approval.target_fd, &held) != 0 ||
+     !same_approval_target(&held, &binding) ||
+     approval_inventory(g_approval.inventory) != 0 ||
+     csprng_fill(raw, sizeof(raw)) != 0 ||
+     clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+    approval_discard();
+    flash_result(req, -1, "Could not verify the drive inventory for approval");
+    return;
+  }
+  g_approval.binding = binding;
+  g_approval.expires = now.tv_sec + APPROVAL_SECONDS;
+  for(size_t i = 0; i < sizeof(raw); i++) {
+    snprintf(g_approval.token + 2 * i, 3, "%02x", raw[i]);
+  }
+
+  sbuf_t b;
+  sbuf_init(&b);
+  sbuf_puts(&b, "{\"token\":");
+  sbuf_json_string(&b, g_approval.token);
+  sbuf_puts(&b, ",\"confirm\":");
+  sbuf_json_string(&b, confirm);
+  sbuf_puts(&b, ",\"device\":");
+  sbuf_json_string(&b, binding.device);
+  sbuf_printf(&b, ",\"size\":%llu,\"sector\":%u,\"source_size\":%llu,"
+                  "\"expires_in\":%d}",
+              (unsigned long long)binding.target.size, binding.target.sector,
+              (unsigned long long)binding.source_id.size,
+              APPROVAL_SECONDS);
+  http_reply(req, 200, "application/json", b.data, b.len);
+  sbuf_free(&b);
+}
+
+static void
+h_drive_submit(http_req_t *req, int operation) {
+  char token[65] = "", confirm[64] = "", err[256];
+  drive_field_t fields[] = {
+    DRIVE_TEXT("token", token), DRIVE_TEXT("confirm", confirm)
+  };
+  if(drive_object(req, fields, 2) != 0 || !sha256_is_hex64(token) || !confirm[0]) {
+    flash_result(req, -1, "Expected a preview token and typed confirmation");
+    return;
+  }
+  if(!g_approval.token[0] || !key_equal(token, g_approval.token)) {
+    flash_result(req, -1, "Approval is missing or already used. Preview the drive again.");
+    return;
+  }
+  flash_binding_t *binding = &g_approval.binding;
+  int matches = operation == binding->mode ||
+                (operation == FJ_MODE_IMAGE && binding->mode == FJ_MODE_PUP);
+  if(approval_expired() || !matches) {
+    approval_discard();
+    flash_result(req, -1, "Approval expired or was for a different operation. Preview the drive again.");
+    return;
+  }
+  if(updating(req)) {
+    approval_discard();
+    return;
+  }
+  unsigned char inventory[32];
+  platform_media_info_t held;
+  if(platform_media_info_fd(g_approval.target_fd, &held) != 0 ||
+     !same_approval_target(&held, binding) ||
+     approval_inventory(inventory) != 0 ||
+     memcmp(inventory, g_approval.inventory, sizeof(inventory)) != 0) {
+    approval_discard();
+    flash_result(req, -1, "Drive inventory changed. Preview the drive again.");
+    return;
+  }
+  int rc = flash_start_bound(&g_job, binding, confirm, err, sizeof(err));
+  approval_discard();
   if(rc == 0) {
-    log_msg("USB reset accepted: %s", device);
+    log_msg("drive operation accepted: %s (%s)", binding->device,
+            binding->dry_run ? "inspect only" : "write");
   }
   flash_result(req, rc, err);
 }
@@ -704,7 +980,7 @@ h_status(http_req_t *req) {
   sbuf_t b;
 
   sbuf_init(&b);
-  status_json(&b);
+  status_json(&b, req->view_only);
   http_reply(req, 200, "application/json", b.data, b.len);
   sbuf_free(&b);
 }
@@ -824,15 +1100,10 @@ h_update_stop(http_req_t *req, int restart) {
 
 static void
 h_local_key(http_req_t *req) {
-  char loopback[64], localhost[64];
-  snprintf(loopback, sizeof(loopback), "127.0.0.1:%d", g_port);
-  snprintf(localhost, sizeof(localhost), "localhost:%d", g_port);
-
   /* The native browser opens a literal loopback address. The Host check
    * rules out a DNS name resolving to loopback; the non-simple header
    * keeps requests from other browser origins behind a denied preflight. */
-  if(!req->loopback_peer || !req->local_ui || !g_key[0] ||
-     (strcmp(req->host, loopback) && strcmp(req->host, localhost))) {
+  if(!control_peer(req) || !req->local_ui || !g_key[0]) {
     const char *msg = "{\"error\":\"Local browser required\"}";
     http_reply(req, 401, "application/json", msg, strlen(msg));
     return;
@@ -849,6 +1120,9 @@ h_local_key(http_req_t *req) {
 void
 api_handle(http_req_t *req) {
   const char *p = req->path;
+  if(g_approval.target_fd >= 0 && approval_expired()) {
+    approval_discard();
+  }
 
   if(strncmp(p, "/api/", 5) && !strcmp(req->method, "GET")) {
     /* static assets are served without the key */
@@ -897,12 +1171,37 @@ api_handle(http_req_t *req) {
     h_log(req);
     return;
   }
+  if(!strcmp(req->method, "POST") && !control_peer(req)) {
+    const char *msg = "{\"error\":\"Control is available only on the local control listener\"}";
+    http_reply(req, 403, "application/json", msg, strlen(msg));
+    return;
+  }
+  if(!strcmp(req->method, "POST") && !strcmp(p, "/api/flash/preview")) {
+    h_drive_preview(req, FJ_MODE_IMAGE, 0);
+    return;
+  }
+  if(!strcmp(req->method, "POST") && !strcmp(p, "/api/reset/preview")) {
+    h_drive_preview(req, FJ_MODE_RESET, 0);
+    return;
+  }
+  if(!strcmp(req->method, "POST") && !strcmp(p, "/api/reset/inspect")) {
+    h_drive_preview(req, FJ_MODE_RESET, 1);
+    return;
+  }
+  if(!strcmp(req->method, "POST") && !strcmp(p, "/api/restore/preview")) {
+    h_drive_preview(req, FJ_MODE_RESTORE, 0);
+    return;
+  }
   if(!strcmp(req->method, "POST") && !strcmp(p, "/api/flash")) {
-    h_flash(req);
+    h_drive_submit(req, FJ_MODE_IMAGE);
     return;
   }
   if(!strcmp(req->method, "POST") && !strcmp(p, "/api/reset")) {
-    h_reset(req);
+    h_drive_submit(req, FJ_MODE_RESET);
+    return;
+  }
+  if(!strcmp(req->method, "POST") && !strcmp(p, "/api/restore")) {
+    h_drive_submit(req, FJ_MODE_RESTORE);
     return;
   }
   if(!strcmp(req->method, "POST") && !strcmp(p, "/api/update")) {

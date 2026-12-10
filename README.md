@@ -39,12 +39,12 @@ read-back verification when *Verify after write* is on.
 - builds a minimal FAT32 recovery stick: MBR + FAT32 + `/PS5/UPDATE/`
   with long-file-name support, and with *Verify after write* on (default)
   verifies the PUP byte-for-byte through the filesystem
-- the partition is sized for the PUP only; with *Random-fill* on (default)
+- the partition is sized for the PUP only; with *Random-fill* enabled
   the FS slack **and** the remainder of the drive are overwritten with the
   filler stream, so there is no usable spare space and no stale data
   anywhere on the stick (with fill off, unused clusters may retain old data)
 
-**Reset USB (erase without an image)**
+**Recover a USB drive (erase without an image)**
 
 - overwrites every addressable sector with zeros, removing the old boot code,
   partition records, GPT backup, filesystem metadata and unused-space contents
@@ -57,7 +57,7 @@ read-back verification when *Verify after write* is on.
 ### One honest limitation
 
 No software can change the *physical* capacity a USB stick reports to the
-host. With *Random-fill* on (the default), USB ISO Manager overwrites the
+host. With *Random-fill* enabled, USB ISO Manager overwrites the
 leftover space with filler data and exposes it as nothing — no filesystem,
 no drive letter, no recoverable files. Anyone can repartition the stick;
 nothing can be *used* or *recovered* from it without doing so. (With fill
@@ -112,10 +112,8 @@ Once the server binds, the payload asks the PS5's native browser to open
 `http://127.0.0.1:<port>/` using the same system-browser call as the
 [SDK browser sample](https://github.com/ps5-payload-dev/sdk/tree/master/samples/browser).
 The console-local browser unlocks automatically. If the system browser
-doesn't open, use the URL and per-run **access key** in the PS5
-notification to connect from a phone on the same trusted network
-(unless you started the payload with `--bind localhost`). The key is
-never put in a URL or the diagnostic log.
+doesn't open, use the loopback URL shown in the notification in a browser
+on the console. The control key is never put in a URL or diagnostic log.
 
 **Option B — ps5-payload-websrv homebrew launcher**
 
@@ -140,26 +138,23 @@ loaders that pass arguments).
 CLI options:
 
 ```console
-ps5_iso_manager [--port N] [--key HEX] [--bind all|localhost] [--no-browser]
+ps5_iso_manager [--port N] [--key HEX] [--bind localhost] [--no-browser]
+                [--view-port N --view-key KEY]
 ```
 
 - `--key` sets a fixed access key instead of the random per-run one.
   Use a long, random value — anyone who learns the key can drive the API
   (including flashing) for as long as that payload run lasts.
-- `--bind localhost` listens on loopback only, i.e. reachable only from
-  the device running the payload (e.g. the console's own browser, or an
-  SSH tunnel that terminates on that same host); the default is `all`
-  (all interfaces) so a phone/PC on the LAN can reach the UI.
+- The control listener always binds to loopback. `--bind localhost` is
+  accepted for compatibility with existing launchers.
 - `--no-browser` leaves the server running without opening the native browser.
-
-> **Plain HTTP — trusted LAN or loopback only.** The server has no TLS:
-> the UI, the image/drive listings and the `X-UsbIsoKey` header all cross
-> the network unencrypted, so anyone able to observe LAN traffic can read
-> the key (and anyone with the key can flash/cancel). Only run with the
-> default `--bind all` on a trusted, isolated LAN, never port-forward it
-> or expose it to the internet, and prefer `--bind localhost` (plus a
-> tunnel ending on the payload host) whenever the browser is on the same
-> device as the payload.
+- `--view-port N --view-key KEY` optionally opens a separate, loopback-only
+  read-only listener with its own random key of at least 32 characters.
+  To view from a phone, point an HTTPS proxy or encrypted tunnel terminating
+  on the payload host at the **view port**. The payload provides no TLS
+  itself. Keep the control listener local and give remote viewers only the
+  view key. They can see status and diagnostics but cannot start, cancel,
+  or update anything.
 
 ## Using the UI
 
@@ -167,9 +162,13 @@ ps5_iso_manager [--port N] [--key HEX] [--bind all|localhost] [--no-browser]
 
 Open **Payload updates**. Get the new release tag and the
 `ps5_iso_manager.elf` SHA-256 from the official release notes. The updater
-fetches that tagged asset from this project's GitHub repository and checks
-it before replacing `/data/homebrew/PS5ISOManager/eboot.elf`. It does not
-replace the running process or interrupt another job.
+fetches that tagged asset from this project's GitHub repository and compares
+its size and SHA-256 with GitHub's release metadata and the supplied digest.
+This is an HTTPS metadata check; it does not verify an author signature.
+The updater keeps the previous payload recoverable during replacement of
+`/data/homebrew/PS5ISOManager/eboot.elf` and enables restart only after
+reopening and verifying the installed ELF. If GitHub rate-limits the metadata
+check, retry later or use the release's direct ELF in your sender.
 
 Once installed, use **Restart via elfldr** if the official loader is
 listening on the console's loopback port 9021. The current listener is
@@ -189,11 +188,13 @@ for a newer release, pick its USB installer from the
 [Bluefin Server guide](https://docs.projectbluefin.io/server) and use
 **Custom Linux image URL**. Each flash writes one installer per USB stick.
 
-Open **Publisher checksums** and paste either the matching SHA-256 or the
-whole checksum file. USB ISO Manager selects the line for the displayed filename
-and checks the image before adding it to the console library. Use
-**Checksum signature** and the publisher's guide to authenticate the
-manifest independently when needed; USB ISO Manager compares the hash you supply.
+Use **Publisher checksums**, **Checksum signature**, and the publisher's
+guide to verify the manifest independently. Paste the verified checksum
+file or the SHA-256 for the exact upstream artifact and confirm manual
+verification. The payload matches rows against the original artifact name
+even if you change **Save as**, and compares the downloaded bytes before
+adding the image to the library. The payload cannot verify Bluefin's
+signatures itself.
 
 In **Choose image**, open **Download an image on the PS5**. Paste a direct
 HTTP(S) link from a distribution's mirror, enter an image name such as
@@ -205,8 +206,8 @@ checksum mismatches are not added to the image list.
 
 Use a URL that serves the image itself, rather than a download page, and
 prefer HTTPS with the checksum from the publisher. Downloads need space on
-the console's internal storage. If the build includes the native torrent
-engine, the same form also accepts magnet links and HTTP(S) `.torrent` links.
+the console's internal storage. The PS5 build also accepts magnet links
+and HTTP(S) `.torrent` links in the same form.
 Use the torrent checkbox for a metadata link that doesn't end in `.torrent`.
 
 ### Flash an image
@@ -255,12 +256,12 @@ boot partitions, system image, startup scripts, or packages.
      byte-for-byte, and re-checks the filler stream; off means no
      read-back verification at all (the result then does not claim the
      write was verified)
-   - *Random-fill unused space* (on) — the anti-malware scrub; every byte
+   - *Random-fill unused space* (off) — when enabled, every byte
      outside the written structures is overwritten with the filler stream
      (and that fill is compared byte-for-byte only when *Verify* is also on)
    - *Mark leftover as hidden partition* (off)
    - *Wipe entire drive first* (off) — extra paranoia, doubles runtime
-   - *Randomize drive IDs* (on) — each stick gets unique IDs; a custom
+    - *Randomize drive IDs* (off) — each stick gets unique IDs; a custom
      GUID can be entered instead
    - *Dry run* (off) — analyses and reports without touching the drive
    - *Expected SHA-256* (optional) — paste the checksum from the image's
@@ -271,7 +272,8 @@ boot partitions, system image, startup scripts, or packages.
      is written as-is: its computed hash is still shown in the result,
      but that only identifies what was written — it does **not** verify
      authenticity against anything trusted.
-4. **Flash!** — the confirmation dialog makes you type `ERASE daN`.
+4. **Flash!** — check the fresh drive path, capacity and sector geometry,
+   then type `ERASE daN`. The approval expires after 30 seconds.
 
 Progress shows phase (erasing / writing / sealing / verifying), speed and
 ETA. Every detail (what IDs were changed, how the remainder was sealed) is
@@ -279,14 +281,31 @@ logged in the result card and in **Diagnostics**.
 
 ### Reset a USB stick
 
-Select the USB in **Select drive**, choose **Reset USB**, then type `RESET daN`
-as shown. You do not need to select or download an image. Wait for verification
-to finish before removing the drive. If you cancel after writing has begun,
-rerun the reset before reusing the stick. The fresh GPT has no partition or
-filesystem UUIDs; any created later will get their own IDs. A subsequent
-recovery-image flash replaces the empty GPT with the image's layout. This
-resets the drive contents visible to the PS5; it cannot change the USB
-hardware serial or reach areas hidden by the USB controller.
+Select the USB in **Select drive**, then choose an action:
+
+- **Inspect only** scans the drive without opening it for writing or unmounting it.
+- **Erase to empty GPT**, then type `RESET daN` to clear the entire drive
+  and build a fresh GPT with no partitions. Choose this if you want a
+  blank disk layout. Flashing a Linux installer later replaces that layout.
+- **Restore FAT32**, then type `FORMAT daN` to clear the entire drive and
+  build one blank MBR-partitioned FAT32 volume. Use this for ordinary USB
+  files; it does not create PlayStation USB extended storage. FAT32
+  supports files smaller than 4 GiB. Drive size and sector constraints
+  are checked in the preview.
+
+Both erase actions destroy all files and partitions. Wait for verification
+before removing the drive. The payload can only write the addressable
+sectors the PS5 exposes. It cannot repair a failed controller or bypass
+hardware write protection. A drive that never appears under **Select drive**
+cannot be restored by this payload.
+
+The drive list and **Diagnostics → Refresh** distinguish a protected mount,
+unknown mount inventory, busy media, unsupported geometry, read-only media,
+and corrupt or unreadable partition metadata. Check the listed action before
+retrying. Corrupt metadata alone does not block rebuilding the drive. A
+read-only probe does not establish writability; the erase job checks access
+again and only writes after verifying the drive is unmounted. If the job
+fails during writes or read-back, it reports the USB as possibly incomplete.
 
 ## Safety model
 
@@ -297,27 +316,24 @@ hardware serial or reach areas hidden by the USB controller.
   browser history or request logs
 - the per-run key is 256 bits from the OS CSPRNG (Linux `getrandom()`,
   PS5/FreeBSD `arc4random_buf()`, `/dev/urandom` fallback), shown only in
-  the on-screen startup notification for LAN clients (or set fixed
+  the on-screen startup notification (or set fixed
   with `--key`). The native browser can obtain it only on a loopback
   connection with the literal loopback Host and a same-origin request, and
   never written to the log/Diagnostics; if no CSPRNG entropy is
   available the payload fails closed and does not serve the API
-- transport is plain HTTP with no TLS, and the default bind is all
-  interfaces: the key header can be sniffed by anyone who can observe
-  the LAN, and anyone holding the key can flash/cancel. Treat the LAN
-  as the trust boundary — trusted, isolated LAN only, never
-  port-forwarded/exposed; use `--bind localhost` (loopback only, e.g.
-  the console's own browser or a tunnel ending on the payload host)
-  when the browser does not need LAN reachability
+- control requests require the loopback control listener. An optional
+  read-only listener uses a separate credential and is designed for an
+  encrypted proxy or tunnel.
 - the target must be a whole removable disk (`/dev/daN`); partitions and
   internal storage are refused
 - disks mounted anywhere other than `/mnt/usbN` (system, extended
   storage) are refused as targets; if the mount table cannot be read, the
   job refuses to run (fails closed)
 - the image may not live on the drive being flashed
-- the target's device identity, size and sector size are snapshotted when
-  the job is queued and re-checked before writing, so swapping the stick or
-  a stale device node aborts the job
+- a fresh read-only preview binds the target identity, geometry, operation
+  and options, plus the source identity when applicable. The one-use
+  approval expires after 30 seconds. The engine rechecks the pinned
+  identities before queuing and before writing.
 - only 512-byte logical sectors are accepted; the image's final partial
   sector is zero-padded so no stale bytes survive
 - the target filesystem is force-unmounted before writing, and the job
@@ -330,14 +346,15 @@ hardware serial or reach areas hidden by the USB controller.
   (`sha_checked` is only true after such a match — with no reference,
   the computed hash is reported for the record and authenticity is
   explicitly *not* verified)
-- the source is hashed again while it is read/written (image mode), and
-  the PUP source is re-hashed after the recovery filesystem is built and
-  compared against the first hash, so a file changed mid-job is detected
+- before writable access or unmount, an image or PUP is staged in private
+  storage and the staged bytes are verified. There must be enough internal
+  space for a full copy. The staged bytes are the bytes used for the job.
 - read-back verification only happens with *Verify after write* on: the
   patched image is compared byte-for-byte (PUP: through the FAT chain),
   and random fill is re-generated and compared byte-for-byte over the
   filled ranges; with verify off there is no read-back check and the
-  result does not claim one
+  result does not claim one. Read-back verifies bytes; PC firmware boot
+  is not tested.
 - oversize images and empty sources are rejected before any write
 - random fill (when enabled) starts at the image end, covers every
   remaining sector, and is re-generated and compared byte-for-byte
@@ -396,9 +413,8 @@ missing on the PS5, open **Diagnostics → Refresh** and check `disks` and
 
 - one download and one flash may run independently; a second request of the
   same kind while its job is running is refused with 409
-- plain HTTP, no TLS: trusted LAN or `--bind localhost` only (see
-  *Safety model*) — the access key is not confidentiality-protected in
-  transit on a LAN
+- the payload provides HTTP on loopback; off-device viewing needs a
+  separately configured encrypted transport to the view listener
 - the payload must keep running while a job flashes (do not let the
   console sleep; rest mode can panic with payloads running)
 - PS5 auto-mount may remount the stick after the flash — expected; the

@@ -23,8 +23,10 @@
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <dirent.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 #include "flash.h"
@@ -682,11 +684,444 @@ test_hermetic_empty_mock(flash_job_t *job) {
 }
 
 /* ------------------------------------------------------------------ */
+/* P0 preview binding + P1 private verified staging regressions       */
+/* ------------------------------------------------------------------ */
+
+static long
+dir_entry_count(const char *path) {
+  DIR           *d = opendir(path);
+  struct dirent *dp;
+  long           n = 0;
+
+  if(!d) {
+    return -1;
+  }
+  while((dp = readdir(d)) != NULL) {
+    if(strcmp(dp->d_name, ".") && strcmp(dp->d_name, "..")) {
+      n++;
+    }
+  }
+  closedir(d);
+  return n;
+}
+
+static int
+capture_ok(int mode, const char *source, const char *device, int dry,
+           const char *sha, flash_binding_t *b, char *err, size_t errlen) {
+  return flash_preview_capture(mode, source, device, 0 /*verify*/, dry,
+                               0 /*fill*/, 0 /*reserve*/, 0 /*overwrite*/,
+                               IMAGE_UUID_KEEP, NULL, sha, b, err, errlen);
+}
+
+/* P0 core: a same-name/same-size replacement between preview capture
+ * and bound submission is rejected synchronously by the descriptor
+ * comparison, with the replacement node byte-identical and no job
+ * queued.  This is the window the old flash_start() could not close. */
+static void
+test_preview_target_replacement(flash_job_t *job) {
+  flash_binding_t b;
+  flash_snapshot_t snap;
+  char            device[PATH_MAX], source[PATH_MAX], err[256] = "";
+  int             rc;
+
+  printf("preview->bound: same-size target replacement rejected\n");
+
+  set_fake_mounts("");
+  dev_path("da2", device, sizeof(device));
+  snprintf(source, sizeof(source), "%s/prev.img", imgdir);
+  check(write_file(device, 'A', 8 * 1024 * 1024) == 0, "da2 sentinel ready");
+  check(write_file(source, 'P', 1024 * 1024) == 0, "preview source ready");
+
+  rc = capture_ok(FJ_MODE_IMAGE, source, device, 0, NULL, &b, err,
+                  sizeof(err));
+  check(rc == 0 && b.valid && b.target.size == 8 * 1024 * 1024 &&
+            b.source_id.size == 1024 * 1024 && b.pc_recovery == 0,
+        "preview capture snapshots target geometry + source identity");
+  if(err[0]) {
+    printf("  (err: %s)\n", err);
+  }
+
+  unlink(device);
+  check(write_file(device, 'R', 8 * 1024 * 1024) == 0,
+        "replaced da2 with a same-size new node after preview");
+
+  err[0] = '\0';
+  rc = flash_start_bound(job, &b, "ERASE da2", err, sizeof(err));
+  check(rc != 0 && strstr(err, "changed since preview") != NULL,
+        "bound submission rejects the replaced target");
+  printf("  (err: %s)\n", err);
+  check(file_all_byte(device, 'R'),
+        "replacement target is byte-identical after rejection");
+  flash_snapshot(job, &snap);
+  check(!snap.busy, "no job was queued for the rejected submission");
+}
+
+/* P0/P1 happy path: capture -> bound (confirm=NULL, the server-token
+ * shape) stages a private copy, writes from it, and leaves no staging
+ * file behind. */
+static void
+test_preview_bound_staged_write(flash_job_t *job) {
+  flash_binding_t  b;
+  flash_snapshot_t snap;
+  char             device[PATH_MAX], source[PATH_MAX], stage[PATH_MAX];
+  char             err[256] = "";
+  int              fd;
+  char             first = 0;
+
+  printf("preview->bound: happy path writes from staged copy\n");
+
+  set_fake_mounts("");
+  snprintf(stage, sizeof(stage), "%s/stage", sb);
+  mkdir(stage, 0755);
+  setenv("ETCHER_STAGING_DIR", stage, 1);
+
+  dev_path("da3", device, sizeof(device));
+  snprintf(source, sizeof(source), "%s/prev.img", imgdir);
+  check(write_file(device, 'A', 8 * 1024 * 1024) == 0, "da3 sentinel ready");
+  check(write_file(source, 'P', 1024 * 1024) == 0, "bound source ready");
+
+  check(capture_ok(FJ_MODE_IMAGE, source, device, 0, NULL, &b, err,
+                   sizeof(err)) == 0,
+        "preview capture for staged write");
+  check(flash_start_bound(job, &b, NULL, err, sizeof(err)) == 0,
+        "bound submission accepted (NULL confirm = token consumed)");
+
+  flash_wait(job);
+  flash_snapshot(job, &snap);
+  check(snap.state == FJ_DONE, "staged job completed");
+  if(snap.state != FJ_DONE) {
+    printf("  (error: %s)\n", snap.error);
+  }
+  check(snap.source_staged == 1 && strlen(snap.sha_src) == 64,
+        "snapshot reports the staged, re-hashed source copy");
+  check(dir_entry_count(stage) == 0, "no staging file left behind");
+
+  fd = open(device, O_RDONLY);
+  check(fd >= 0 && pread(fd, &first, 1, 0) == 1 && first == 'P',
+        "device received the staged source bytes");
+  if(fd >= 0) {
+    close(fd);
+  }
+  unsetenv("ETCHER_STAGING_DIR");
+}
+
+/* Source snapshot binding: an in-place, same-size edit between preview
+ * and bound submission is rejected before queueing. */
+static void
+test_preview_source_changed(flash_job_t *job) {
+  flash_binding_t b;
+  char            device[PATH_MAX], source[PATH_MAX], err[256] = "";
+  int             fd;
+
+  printf("preview->bound: same-size source edit rejected\n");
+
+  set_fake_mounts("");
+  dev_path("da3", device, sizeof(device));
+  snprintf(source, sizeof(source), "%s/prev.img", imgdir);
+  check(write_file(device, 'A', 8 * 1024 * 1024) == 0, "da3 sentinel ready");
+  check(write_file(source, 'P', 1024 * 1024) == 0, "source ready");
+
+  check(capture_ok(FJ_MODE_IMAGE, source, device, 0, NULL, &b, err,
+                   sizeof(err)) == 0,
+        "preview capture before source edit");
+
+  fd = open(source, O_RDWR);
+  check(fd >= 0 && pwrite(fd, "Z", 1, 12345) == 1,
+        "edited source in place (same size) after preview");
+  if(fd >= 0) {
+    close(fd);
+  }
+
+  err[0] = '\0';
+  check(flash_start_bound(job, &b, "ERASE da3", err, sizeof(err)) != 0 &&
+            strstr(err, "source changed since preview") != NULL,
+        "bound submission rejects the edited source");
+  printf("  (err: %s)\n", err);
+  check(file_all_byte(device, 'A'), "device untouched after source rejection");
+}
+
+/* P1 core: source modified DURING staging (same size, in place) must
+ * discard the staged copy and refuse with the target untouched and
+ * still mounted (no unmount attempted).  Raw image path. */
+static void
+test_source_changed_during_staging(flash_job_t *job) {
+  flash_binding_t b;
+  flash_snapshot_t snap;
+  char            device[PATH_MAX], source[PATH_MAX], logpath[PATH_MAX];
+  char            err[256] = "";
+  struct stat     lst;
+  int             fd;
+
+  printf("staging: source edited during copy is discarded\n");
+
+  set_fake_mounts("");
+  dev_path("da4", device, sizeof(device));
+  snprintf(source, sizeof(source), "%s/big2.img", imgdir);
+  snprintf(logpath, sizeof(logpath), "%s/unmount.log", sb);
+  unlink(logpath);
+  setenv("ETCHER_UNMOUNT_LOG", logpath, 1);
+  setenv("ETCHER_STAGING_DIR", sb, 1);
+
+  check(make_sparse(source, (uint64_t)1024 * 1024 * 1024) == 0,
+        "1GiB sparse source ready (staging window)");
+  {
+    unsigned char blk[4096];
+    int           dfd;
+
+    memset(blk, 'A', sizeof(blk));
+    dfd = open(device, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    check(dfd >= 0 &&
+              ftruncate(dfd, (off_t)2 * 1024 * 1024 * 1024) == 0 &&
+              pwrite(dfd, blk, sizeof(blk), 0) == (ssize_t)sizeof(blk) &&
+              pwrite(dfd, blk, sizeof(blk),
+                     (off_t)2 * 1024 * 1024 * 1024 - (off_t)sizeof(blk)) ==
+                  (ssize_t)sizeof(blk),
+          "da4 ready: 2GiB sparse target with sentinel blocks");
+    if(dfd >= 0) {
+      close(dfd);
+    }
+  }
+
+  check(capture_ok(FJ_MODE_IMAGE, source, device, 0, NULL, &b, err,
+                   sizeof(err)) == 0,
+        "preview capture for staging-edit test");
+  check(flash_start_bound(job, &b, NULL, err, sizeof(err)) == 0,
+        "bound submission accepted");
+
+  sleep_ms(150); /* inside the staging copy of the 1GiB source */
+  fd = open(source, O_RDWR);
+  check(fd >= 0 &&
+            pwrite(fd, "Z", 1, (off_t)64 * 1024 * 1024) == 1,
+        "edited source in place while staging");
+  if(fd >= 0) {
+    close(fd);
+  }
+
+  flash_wait(job);
+  flash_snapshot(job, &snap);
+  check(snap.state == FJ_ERROR && strstr(snap.error, "changed") != NULL,
+        "job refused the torn staging copy");
+  printf("  (error: %s)\n", snap.error);
+  {
+    char c0 = 0, c1 = 0;
+    int  dfd = open(device, O_RDONLY);
+
+    check(dfd >= 0 && pread(dfd, &c0, 1, 0) == 1 && c0 == 'A' &&
+              pread(dfd, &c1, 1, (off_t)2 * 1024 * 1024 * 1024 - 1) == 1 &&
+              c1 == 'A',
+          "device was not written after staging-edit refusal");
+    if(dfd >= 0) {
+      close(dfd);
+    }
+  }
+  check(access(logpath, F_OK) != 0 ||
+            (stat(logpath, &lst) == 0 && lst.st_size == 0),
+        "no mount was unmounted before the staging refusal");
+
+  unsetenv("ETCHER_UNMOUNT_LOG");
+  unsetenv("ETCHER_STAGING_DIR");
+}
+
+/* P1: staged digest mismatch and insufficient staging space both
+ * refuse before any writable open/unmount. */
+static void
+test_staging_digest_and_space(flash_job_t *job) {
+  flash_binding_t  b;
+  flash_snapshot_t snap;
+  char             device[PATH_MAX], source[PATH_MAX], stage[PATH_MAX];
+  char             err[256] = "";
+  char             zeros[65];
+  struct statvfs   sv;
+  uint64_t         avail = 0, huge;
+
+  printf("staging: digest mismatch + insufficient space refuse\n");
+
+  set_fake_mounts("");
+  snprintf(stage, sizeof(stage), "%s/stage", sb);
+  mkdir(stage, 0755);
+  setenv("ETCHER_STAGING_DIR", stage, 1);
+  dev_path("da3", device, sizeof(device));
+  snprintf(source, sizeof(source), "%s/prev.img", imgdir);
+
+  memset(zeros, '0', 64);
+  zeros[64] = '\0';
+  check(write_file(device, 'A', 8 * 1024 * 1024) == 0, "da3 sentinel ready");
+  check(write_file(source, 'P', 1024 * 1024) == 0, "source ready");
+  check(capture_ok(FJ_MODE_IMAGE, source, device, 0, zeros, &b, err,
+                   sizeof(err)) == 0,
+        "preview capture with a (wrong) expected digest");
+  check(flash_start_bound(job, &b, NULL, err, sizeof(err)) == 0,
+        "bound submission accepted for digest test");
+  flash_wait(job);
+  flash_snapshot(job, &snap);
+  check(snap.state == FJ_ERROR &&
+            strstr(snap.error, "SHA-256 mismatch") != NULL &&
+            !snap.sha_checked,
+        "staged digest mismatch refuses the write");
+  printf("  (error: %s)\n", snap.error);
+  check(file_all_byte(device, 'A'),
+        "device untouched after staged digest mismatch");
+
+  /* Malformed digest is rejected at capture, before any open. */
+  err[0] = '\0';
+  check(capture_ok(FJ_MODE_IMAGE, source, device, 0, "xyz", &b, err,
+                   sizeof(err)) != 0 &&
+            strstr(err, "64 hex") != NULL,
+        "malformed expected digest rejected at preview capture");
+
+  /* Sparse source larger than the staging filesystem's free space:
+   * the statvfs preflight must refuse without copying or writing. */
+  check(statvfs(stage, &sv) == 0 && sv.f_frsize > 0,
+        "statvfs available for the staging directory");
+  avail = (uint64_t)sv.f_bavail * (uint64_t)sv.f_frsize;
+  huge  = avail + 64 * 1024 * 1024;
+  snprintf(source, sizeof(source), "%s/huge.img", imgdir);
+  check(make_sparse(source, huge) == 0,
+        "sparse oversize source ready (staging-space preflight)");
+  check(capture_ok(FJ_MODE_IMAGE, source, device, 0, NULL, &b, err,
+                   sizeof(err)) == 0,
+        "preview capture for oversize source");
+  check(flash_start_bound(job, &b, NULL, err, sizeof(err)) == 0,
+        "bound submission accepted for space test");
+  flash_wait(job);
+  flash_snapshot(job, &snap);
+  check(snap.state == FJ_ERROR &&
+            strstr(snap.error, "insufficient space to stage") != NULL,
+        "insufficient staging space refuses before copying");
+  printf("  (error: %s)\n", snap.error);
+  check(file_all_byte(device, 'A'),
+        "device untouched after staging-space refusal");
+  check(dir_entry_count(stage) == 0, "no staging file left after refusals");
+
+  unsetenv("ETCHER_STAGING_DIR");
+}
+
+/* pc_recovery plumbing: capture defaults to 0 (generic, unrestricted);
+ * the API sets 1 after capture; bound submission preserves it; the
+ * worker refuses a generic-garbage source in pc_recovery mode (staged
+ * and dry paths) before writable elevation, while the same source in
+ * generic dry mode passes validation untouched. */
+static void
+test_pc_recovery_flag(flash_job_t *job) {
+  flash_binding_t  b, bcopy;
+  flash_snapshot_t snap;
+  char             device[PATH_MAX], source[PATH_MAX], err[256] = "";
+
+  printf("pc_recovery: flag preserved, validates before elevation\n");
+
+  set_fake_mounts("");
+  dev_path("da3", device, sizeof(device));
+  snprintf(source, sizeof(source), "%s/prev.img", imgdir);
+  check(write_file(device, 'A', 8 * 1024 * 1024) == 0, "da3 sentinel ready");
+  check(write_file(source, 'P', 1024 * 1024) == 0, "garbage source ready");
+
+  /* Generic dry run: unrestricted, completes. */
+  check(capture_ok(FJ_MODE_IMAGE, source, device, 1, NULL, &b, err,
+                   sizeof(err)) == 0 && b.pc_recovery == 0,
+        "capture defaults pc_recovery=0 (generic)");
+  check(flash_start_bound(job, &b, NULL, err, sizeof(err)) == 0,
+        "generic dry submission accepted");
+  flash_wait(job);
+  flash_snapshot(job, &snap);
+  check(snap.state == FJ_DONE && snap.pc_recovery == 0,
+        "generic dry run completed unrestricted");
+
+  /* Same dry submission with the flag set after capture: refused by
+   * image_require_recovery_fd() (the garbage source has no recognized
+   * raw structure). */
+  check(capture_ok(FJ_MODE_IMAGE, source, device, 1, NULL, &b, err,
+                   sizeof(err)) == 0,
+        "preview capture for pc_recovery dry run");
+  b.pc_recovery = 1;
+  bcopy         = b;
+  check(!flash_binding_equal(&b, &bcopy) || bcopy.pc_recovery == 1,
+        "binding equality sees the pc_recovery flag");
+  bcopy.pc_recovery = 0;
+  check(!flash_binding_equal(&b, &bcopy),
+        "bindings differing only in pc_recovery are not equal");
+  check(flash_start_bound(job, &b, NULL, err, sizeof(err)) == 0,
+        "pc_recovery dry submission accepted (validates in worker)");
+  flash_wait(job);
+  flash_snapshot(job, &snap);
+  check(snap.state == FJ_ERROR && snap.pc_recovery == 1 &&
+            strstr(snap.error, "PC recovery source rejected") != NULL,
+        "pc_recovery dry run refused by the format gate");
+  printf("  (error: %s)\n", snap.error);
+  check(file_all_byte(device, 'A'), "device untouched by pc_recovery dry refusal");
+
+  /* Non-dry pc_recovery: staged garbage is refused before elevation. */
+  check(capture_ok(FJ_MODE_IMAGE, source, device, 0, NULL, &b, err,
+                   sizeof(err)) == 0,
+        "preview capture for pc_recovery write");
+  b.pc_recovery = 1;
+  check(flash_start_bound(job, &b, NULL, err, sizeof(err)) == 0,
+        "pc_recovery write submission accepted");
+  flash_wait(job);
+  flash_snapshot(job, &snap);
+  check(snap.state == FJ_ERROR && snap.source_staged == 1 &&
+            strstr(snap.error, "PC recovery source rejected") != NULL,
+        "pc_recovery staged source refused before writable open");
+  check(file_all_byte(device, 'A'),
+        "device untouched by pc_recovery staged refusal");
+}
+
+/* Reset completes the same preview->bound flow with no source, and a
+ * replacement between preview and bound is rejected there too. */
+static void
+test_preview_reset(flash_job_t *job) {
+  flash_binding_t b;
+  flash_snapshot_t snap;
+  char            device[PATH_MAX], err[256] = "";
+  int             fd;
+  unsigned char   tail[2] = {0, 0};
+
+  printf("preview->bound reset: replacement rejected, happy path resets\n");
+
+  set_fake_mounts("");
+  dev_path("da5", device, sizeof(device));
+  check(write_file(device, 'A', 1024 * 1024) == 0, "da5 sentinel ready");
+
+  check(capture_ok(FJ_MODE_RESET, "", device, 0, NULL, &b, err,
+                   sizeof(err)) == 0 && b.source_id.size == 0,
+        "reset preview capture (no source snapshot)");
+  unlink(device);
+  check(write_file(device, 'R', 1024 * 1024) == 0,
+        "replaced da5 same-size after reset preview");
+  err[0] = '\0';
+  check(flash_start_bound(job, &b, "RESET da5", err, sizeof(err)) != 0 &&
+            strstr(err, "changed since preview") != NULL,
+        "reset bound submission rejects the replacement");
+  check(file_all_byte(device, 'R'), "replacement untouched after rejection");
+
+  check(write_file(device, 'A', 1024 * 1024) == 0, "da5 sentinel ready again");
+  check(capture_ok(FJ_MODE_RESET, "", device, 0, NULL, &b, err,
+                   sizeof(err)) == 0,
+        "reset preview capture again");
+  check(flash_start_bound(job, &b, "RESET da5", err, sizeof(err)) == 0,
+        "reset bound submission accepted");
+  flash_wait(job);
+  flash_snapshot(job, &snap);
+  check(snap.state == FJ_DONE && snap.mode == FJ_MODE_RESET,
+        "reset job completed from the bound preview");
+  if(snap.state != FJ_DONE) {
+    printf("  (error: %s)\n", snap.error);
+  }
+  fd = open(device, O_RDONLY);
+  check(fd >= 0 && pread(fd, tail, 2, 510) == 2 && tail[0] == 0x55 &&
+            tail[1] == 0xAA,
+        "reset wrote a protective MBR (0x55AA)");
+  if(fd >= 0) {
+    close(fd);
+  }
+}
+
+/* ------------------------------------------------------------------ */
 
 static void
 cleanup_sandbox(void) {
-  static const char *devs[] = {"da0", "da1", "da9"};
-  static const char *imgs[] = {"small.img", "big.img", "PS5UPDATE.PUP"};
+  static const char *devs[] = {"da0", "da1", "da2", "da3", "da4", "da5", "da9"};
+  static const char *imgs[] = {"small.img", "big.img", "big2.img", "huge.img",
+                               "prev.img", "PS5UPDATE.PUP"};
   char               path[PATH_MAX];
 
   if(getenv("ETCHER_KEEP")) {
@@ -745,6 +1180,13 @@ main(void) {
   test_hash_cancellation(&job);
   test_pup_overwrite(&job);
   test_hermetic_empty_mock(&job);
+  test_preview_target_replacement(&job);
+  test_preview_bound_staged_write(&job);
+  test_preview_source_changed(&job);
+  test_source_changed_during_staging(&job);
+  test_staging_digest_and_space(&job);
+  test_pc_recovery_flag(&job);
+  test_preview_reset(&job);
 
   printf("\ntarget-safety: PASS=%d FAIL=%d\n", n_pass, n_fail);
   cleanup_sandbox();

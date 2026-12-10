@@ -1,12 +1,7 @@
 #   PS5 Etcher - torrent backend build/bootstrap
 #
-#   This file is torrent-specific and deliberately separate from the shared
-#   Makefiles (which this backend does not modify).
-#
-#   Integration into the payload build:
-#       CFLAGS += -DETCHER_TORRENT
-#       SRCS   += download_torrent.c
-#   (download.c already calls download_torrent() under ETCHER_TORRENT.)
+#   The standard PS5 payload includes this backend. This Makefile builds
+#   its standalone host test driver and cross-compilation check.
 #
 #   make -f Makefile.torrent            -> host test driver
 #   make -f Makefile.torrent check      -> end-to-end tracker/peer tests

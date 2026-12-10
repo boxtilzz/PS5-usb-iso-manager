@@ -2,7 +2,8 @@
  * Copyright (C) 2026
  * SPDX-License-Identifier: GPL-3.0-or-later
  *
- * Implements download_http() from download_transport.h.  The caller owns
+ * Implements download_http() and download_http_json() from
+ * download_transport.h.  The caller owns
  * out_fd (never closed, seeked or truncated here), must discard whatever
  * was written unless 0 is returned, and must fsync the file itself before
  * publishing it.  A 0 return means one complete response body: status
@@ -228,6 +229,36 @@ content_type_rejected(const char *value) {
     return 1;
   }
   return 0;
+}
+
+/* 1 when a Content-Type header value's base type (before any
+ * "; ..." parameters, case-insensitive) is exactly
+ * application/json.  Used only by the explicit JSON-purpose fetch
+ * (download_http_json), which requires this header to be present;
+ * the image-purpose filter above is unchanged. */
+static int
+content_type_is_json(const char *value) {
+  char   base[64];
+  size_t n = 0;
+
+  if(!value) {
+    return 0;
+  }
+  while(*value == ' ' || *value == '\t') {
+    value++;
+  }
+  while(value[n] && value[n] != ';' && value[n] != '\r' && value[n] != '\n' &&
+        n < sizeof(base) - 1) {
+    base[n] = (char)(value[n] >= 'A' && value[n] <= 'Z'
+                         ? value[n] - 'A' + 'a'
+                         : (unsigned char)value[n]);
+    n++;
+  }
+  while(n > 0 && (base[n - 1] == ' ' || base[n - 1] == '\t')) {
+    n--;
+  }
+  base[n] = '\0';
+  return !strcmp(base, "application/json");
 }
 #endif /* !DL_BACKEND_STUB */
 
@@ -525,15 +556,21 @@ resolve_redirect(const char *base, const char *loc) {
 /* ------------------------------------------------------------------ */
 #if DL_BACKEND_STUB
 
-int
-download_http(const char *url, int out_fd, download_progress_fn progress,
-              void *context, char *err, size_t errlen) {
+static int
+download_http_stub_impl(const char *url, int out_fd,
+                        download_progress_fn progress, void *context,
+                        char *err, size_t errlen, int json_mode,
+                        uint64_t max_bytes) {
+  int is_https = 0;
+
   (void)url;
   (void)out_fd;
   (void)progress;
   (void)context;
+  (void)max_bytes;
   set_err(err, errlen, "");
-  if(url_check(url, &(int){0}, NULL, NULL) != 0) {
+  if(url_check(url, &is_https, NULL, NULL) != 0 ||
+     (json_mode && (!is_https || max_bytes == 0))) {
     set_err(err, errlen, "http download: invalid URL");
     return -1;
   }
@@ -545,6 +582,21 @@ download_http(const char *url, int out_fd, download_progress_fn progress,
           "http download: libcurl backend not compiled in (host build "
           "without libcurl development files; see download_http.mk)");
   return -1;
+}
+
+int
+download_http(const char *url, int out_fd, download_progress_fn progress,
+              void *context, char *err, size_t errlen) {
+  return download_http_stub_impl(url, out_fd, progress, context, err, errlen,
+                                 0, 0);
+}
+
+int
+download_http_json(const char *url, int out_fd, uint64_t max_bytes,
+                   download_progress_fn progress, void *context, char *err,
+                   size_t errlen) {
+  return download_http_stub_impl(url, out_fd, progress, context, err, errlen,
+                                 1, max_bytes);
 }
 
 #endif /* DL_BACKEND_STUB */
@@ -704,9 +756,11 @@ native_note_ssl_error(int req_id, int is_https, char *err, size_t errlen,
   }
 }
 
-int
-download_http(const char *url, int out_fd, download_progress_fn progress,
-              void *context, char *err, size_t errlen) {
+static int
+native_download_http_impl(const char *url, int out_fd,
+                          download_progress_fn progress, void *context,
+                          char *err, size_t errlen, int json_mode,
+                          uint64_t max_bytes) {
   int           is_https = 0;
   int           net_mem = -1, ssl_ctx = -1, http_ctx = -1, tmpl = -1;
   int           conn = -1, req = -1;
@@ -730,6 +784,12 @@ download_http(const char *url, int out_fd, download_progress_fn progress,
   }
   if(out_fd < 0) {
     set_err(err, errlen, "http download: invalid output descriptor");
+    return -1;
+  }
+  if(json_mode && (!is_https || max_bytes == 0)) {
+    /* JSON purpose is HTTPS-only (redirects then cannot downgrade:
+     * the hop check below refuses https -> http) and always bounded. */
+    set_err(err, errlen, "http download: invalid URL");
     return -1;
   }
 
@@ -853,7 +913,15 @@ download_http(const char *url, int out_fd, download_progress_fn progress,
     if(rc == 0 && hdr) {
       ctype = header_value(hdr, hdr_len, "content-type");
     }
-    if(ctype && content_type_rejected((const char *)ctype)) {
+    if(json_mode) {
+      /* Explicit JSON purpose: the header must be present and be
+       * application/json, instead of the image-purpose rejection. */
+      if(!ctype || !content_type_is_json((const char *)ctype)) {
+        free(ctype);
+        set_err(err, errlen, "http download: unexpected content type");
+        goto req_out;
+      }
+    } else if(ctype && content_type_rejected((const char *)ctype)) {
       free(ctype);
       set_err(err, errlen, "http download: unexpected content type");
       goto req_out;
@@ -868,6 +936,10 @@ download_http(const char *url, int out_fd, download_progress_fn progress,
     total_known = (result == 0); /* 0 = exists, 1 = not found, 2 = chunked */
     if(!total_known) {
       total = 0;
+    }
+    if(json_mode && total_known && total > max_bytes) {
+      set_err(err, errlen, "http download: body exceeds size limit");
+      goto req_out;
     }
 
     if(call_progress(progress, context, bytes, total_known ? total : 0)) {
@@ -888,6 +960,10 @@ download_http(const char *url, int out_fd, download_progress_fn progress,
       }
       if(total_known && bytes + (uint64_t)n > total) {
         set_err(err, errlen, "http download: body exceeds content length");
+        goto req_out;
+      }
+      if(json_mode && bytes + (uint64_t)n > max_bytes) {
+        set_err(err, errlen, "http download: body exceeds size limit");
         goto req_out;
       }
       if(write_all(out_fd, buf, (size_t)n) != 0) {
@@ -945,6 +1021,21 @@ out:
   return ret;
 }
 
+int
+download_http(const char *url, int out_fd, download_progress_fn progress,
+              void *context, char *err, size_t errlen) {
+  return native_download_http_impl(url, out_fd, progress, context, err,
+                                   errlen, 0, 0);
+}
+
+int
+download_http_json(const char *url, int out_fd, uint64_t max_bytes,
+                   download_progress_fn progress, void *context, char *err,
+                   size_t errlen) {
+  return native_download_http_impl(url, out_fd, progress, context, err,
+                                   errlen, 1, max_bytes);
+}
+
 #endif /* DL_BACKEND_NATIVE */
 
 /* ------------------------------------------------------------------ */
@@ -972,6 +1063,8 @@ typedef struct {
   int                  write_failed;
   char                 content_type[128];
   int                  has_content_type;
+  int                  json_mode;
+  uint64_t             max_bytes;
 } dl_curl_ctx_t;
 
 static pthread_once_t dl_curl_once = PTHREAD_ONCE_INIT;
@@ -1045,8 +1138,21 @@ dl_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
     ctx->status_rejected = ctx->status;
     return 0;
   }
-  if(ctx->has_content_type &&
-     content_type_rejected(ctx->content_type)) {
+  if(ctx->json_mode) {
+    /* Explicit JSON purpose: header must be present and be
+     * application/json, instead of the image-purpose rejection. */
+    if(!ctx->has_content_type ||
+       !content_type_is_json(ctx->content_type)) {
+      ctx->ct_rejected = 1;
+      return 0;
+    }
+    if((ctx->total_known && ctx->total > ctx->max_bytes) ||
+       ctx->bytes + (uint64_t)chunk > ctx->max_bytes) {
+      ctx->write_failed = ENOSPC;
+      return 0;
+    }
+  } else if(ctx->has_content_type &&
+            content_type_rejected(ctx->content_type)) {
     ctx->ct_rejected = 1;
     return 0;
   }
@@ -1090,9 +1196,11 @@ dl_xfer_cb(void *clientp, curl_off_t dltotal, curl_off_t dlnow,
   return 0;
 }
 
-int
-download_http(const char *url, int out_fd, download_progress_fn progress,
-              void *context, char *err, size_t errlen) {
+static int
+curl_download_http_impl(const char *url, int out_fd,
+                        download_progress_fn progress, void *context,
+                        char *err, size_t errlen, int json_mode,
+                        uint64_t max_bytes) {
   dl_curl_ctx_t ctx;
   CURL         *curl = NULL;
   CURLcode      rc;
@@ -1111,11 +1219,19 @@ download_http(const char *url, int out_fd, download_progress_fn progress,
     set_err(err, errlen, "http download: invalid output descriptor");
     return -1;
   }
+  if(json_mode && (!is_https || max_bytes == 0)) {
+    /* JSON purpose is HTTPS-only (the redirect policy below then
+     * allows https hops only) and always bounded. */
+    set_err(err, errlen, "http download: invalid URL");
+    return -1;
+  }
 
   memset(&ctx, 0, sizeof(ctx));
   ctx.fd = out_fd;
   ctx.progress = progress;
   ctx.context = context;
+  ctx.json_mode = json_mode;
+  ctx.max_bytes = max_bytes;
 
   pthread_once(&dl_curl_once, dl_curl_global_init);
 
@@ -1183,8 +1299,12 @@ download_http(const char *url, int out_fd, download_progress_fn progress,
     return 1;
   }
   if(ctx.ct_rejected ||
-     (ctx.has_content_type &&
-      content_type_rejected(ctx.content_type))) {
+     (!ctx.json_mode && ctx.has_content_type &&
+      content_type_rejected(ctx.content_type)) ||
+     (ctx.json_mode && !ctx.has_content_type)) {
+    /* JSON mode: a missing Content-Type (e.g. an empty body, where
+     * the write callback never ran) is as unacceptable as a wrong
+     * one; image mode keeps its missing-is-accepted behaviour. */
     set_err(err, errlen, "http download: unexpected content type");
     return -1;
   }
@@ -1212,6 +1332,21 @@ download_http(const char *url, int out_fd, download_progress_fn progress,
     return -1;
   }
   return 0;
+}
+
+int
+download_http(const char *url, int out_fd, download_progress_fn progress,
+              void *context, char *err, size_t errlen) {
+  return curl_download_http_impl(url, out_fd, progress, context, err, errlen,
+                                 0, 0);
+}
+
+int
+download_http_json(const char *url, int out_fd, uint64_t max_bytes,
+                   download_progress_fn progress, void *context, char *err,
+                   size_t errlen) {
+  return curl_download_http_impl(url, out_fd, progress, context, err, errlen,
+                                 1, max_bytes);
 }
 
 #endif /* DL_BACKEND_CURL */

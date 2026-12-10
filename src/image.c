@@ -1044,6 +1044,576 @@ gpt_rewrite_ids_in_place(image_patchset_t *ps, const gpt_t *g, int uuid_mode,
 }
 
 /* ------------------------------------------------------------------ */
+/* source format recognition (read-only)                               */
+/* ------------------------------------------------------------------ */
+
+#define PROBE_HEAD 512
+
+static const unsigned char GPT_ESP_TYPE[16] = {
+    0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11,
+    0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B};
+
+static void
+probe_err(char *err, size_t errlen, const char *fmt, ...) {
+  va_list ap;
+
+  if(!err || !errlen) {
+    return;
+  }
+  va_start(ap, fmt);
+  vsnprintf(err, errlen, fmt, ap);
+  va_end(ap);
+}
+
+static int
+read_prefix(int fd, void *buf, size_t len, size_t *got) {
+  unsigned char *p = buf;
+  size_t         total = 0;
+
+  if(lseek(fd, 0, SEEK_SET) < 0) {
+    return -1;
+  }
+  while(total < len) {
+    ssize_t n = read(fd, p + total, len - total);
+    if(n < 0 && errno == EINTR) {
+      continue;
+    }
+    if(n < 0) {
+      return -1;
+    }
+    if(n == 0) {
+      break;
+    }
+    total += (size_t)n;
+  }
+  *got = total;
+  return 0;
+}
+
+static int
+has_magic(const unsigned char *h, size_t n, size_t off, const void *magic,
+          size_t mlen) {
+  return n >= off + mlen && !memcmp(h + off, magic, mlen);
+}
+
+/* Return a short format name for a known compressed/archive prefix, or
+ * NULL.  This is deliberately based on bytes, not the file name. */
+static const char *
+probe_compressed_prefix(const unsigned char *h, size_t n) {
+  static const unsigned char xz[6]   = {0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00};
+  static const unsigned char gz[2]   = {0x1F, 0x8B};
+  static const unsigned char lzw[2]  = {0x1F, 0x9D};
+  static const unsigned char zstd[4] = {0x28, 0xB5, 0x2F, 0xFD};
+  static const unsigned char lz4[4]  = {0x04, 0x22, 0x4D, 0x18};
+  static const unsigned char lzma[3] = {0x5D, 0x00, 0x00};
+  static const unsigned char sevenz[6] = {0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C};
+  static const unsigned char zip1[4] = {'P', 'K', 0x03, 0x04};
+  static const unsigned char zip2[4] = {'P', 'K', 0x05, 0x06};
+  static const unsigned char zip3[4] = {'P', 'K', 0x07, 0x08};
+  static const unsigned char rar[5]  = {'R', 'a', 'r', '!', 0x1A};
+  static const unsigned char cab[4]  = {'M', 'S', 'C', 'F'};
+  static const unsigned char ar[8]   = {'!', '<', 'a', 'r', 'c', 'h', '>', '\n'};
+  static const unsigned char lzop[9] = {0x89, 'L', 'Z', 'O', 0x00,
+                                        0x0D, 0x0A, 0x1A, 0x0A};
+
+  if(has_magic(h, n, 0, xz, sizeof(xz))) {
+    return "xz";
+  }
+  if(has_magic(h, n, 0, sevenz, sizeof(sevenz))) {
+    return "7z";
+  }
+  if(has_magic(h, n, 0, zstd, sizeof(zstd))) {
+    return "zstd";
+  }
+  if(has_magic(h, n, 0, lz4, sizeof(lz4))) {
+    return "lz4";
+  }
+  if(n >= 4 && h[0] >= 0x50 && h[0] <= 0x5F && h[1] == 0x2A && h[2] == 0x4D &&
+     h[3] == 0x18) {
+    return "lz4";
+  }
+  if(has_magic(h, n, 0, lzma, sizeof(lzma))) {
+    return "lzma";
+  }
+  if(has_magic(h, n, 0, lzop, sizeof(lzop))) {
+    return "lzop";
+  }
+  if(has_magic(h, n, 0, gz, sizeof(gz))) {
+    return "gzip";
+  }
+  if(has_magic(h, n, 0, lzw, sizeof(lzw))) {
+    return "compress";
+  }
+  if(n >= 4 && h[0] == 'B' && h[1] == 'z' && h[2] == 'h' && h[3] >= '1' &&
+     h[3] <= '9') {
+    return "bzip2";
+  }
+  if(has_magic(h, n, 0, zip1, sizeof(zip1)) ||
+     has_magic(h, n, 0, zip2, sizeof(zip2)) ||
+     has_magic(h, n, 0, zip3, sizeof(zip3))) {
+    return "zip";
+  }
+  if(has_magic(h, n, 0, rar, sizeof(rar))) {
+    return "rar";
+  }
+  if(has_magic(h, n, 0, cab, sizeof(cab))) {
+    return "cab";
+  }
+  if(has_magic(h, n, 0, ar, sizeof(ar))) {
+    return "ar/deb";
+  }
+  if(has_magic(h, n, 0, "070701", 6) || has_magic(h, n, 0, "070702", 6) ||
+     has_magic(h, n, 0, "070707", 6)) {
+    return "cpio";
+  }
+  if(has_magic(h, n, 257, "ustar", 5)) {
+    return "tar";
+  }
+  return NULL;
+}
+
+static void
+format_append(char *buf, size_t cap, const char *name) {
+  size_t n = strlen(buf);
+
+  if(n && n + 1 < cap) {
+    buf[n++] = '+';
+    buf[n]   = '\0';
+  }
+  if(n < cap - 1) {
+    snprintf(buf + n, cap - n, "%s", name);
+  }
+}
+
+static const char *
+probe_fs_name(int kind) {
+  if(kind & IMAGE_FS_FAT) {
+    return "fat";
+  }
+  if(kind & IMAGE_FS_EXFAT) {
+    return "exfat";
+  }
+  if(kind & IMAGE_FS_NTFS) {
+    return "ntfs";
+  }
+  if(kind & IMAGE_FS_EXT) {
+    return "ext";
+  }
+  if(kind & IMAGE_FS_ISO) {
+    return "iso9660";
+  }
+  return "filesystem";
+}
+
+static int
+probe_fat_boot(const unsigned char *bs, uint64_t size) {
+  uint32_t bps, spc, rsv, nf, t16, t32, f16, f32;
+  uint64_t total, fatsz;
+
+  if(bs[0] != 0xEB && bs[0] != 0xE9) {
+    return 0;
+  }
+  if(bs[510] != 0x55 || bs[511] != 0xAA) {
+    return 0;
+  }
+
+  bps = rd16(bs + 11);
+  spc = bs[13];
+  rsv = rd16(bs + 14);
+  nf  = bs[16];
+  t16 = rd16(bs + 19);
+  f16 = rd16(bs + 22);
+  t32 = rd32(bs + 32);
+  f32 = rd32(bs + 36);
+
+  if(bps != 512 && bps != 1024 && bps != 2048 && bps != 4096) {
+    return 0;
+  }
+  if(!is_pow2(spc) || spc > 128 || !rsv || nf < 1 || nf > 4) {
+    return 0;
+  }
+
+  total = t16 ? t16 : t32;
+  fatsz = f16 ? f16 : f32;
+  if(!total || !fatsz) {
+    return 0;
+  }
+  if(total > size / bps) {
+    return 0;
+  }
+  if((uint64_t)rsv + (uint64_t)nf * fatsz > total) {
+    return 0;
+  }
+  return 1;
+}
+
+static int
+probe_exfat_boot(const unsigned char *bs, uint64_t size) {
+  uint32_t shift, nf, fat_off, fat_len;
+  uint64_t vol;
+
+  if(memcmp(bs + 3, "EXFAT   ", 8) != 0 ||
+     bs[510] != 0x55 || bs[511] != 0xAA) {
+    return 0;
+  }
+
+  shift   = bs[108];
+  nf      = bs[110];
+  vol     = rd64(bs + 72);
+  fat_off = rd32(bs + 80);
+  fat_len = rd32(bs + 84);
+
+  if(shift < 9 || shift > 12 || nf != 1 || !vol) {
+    return 0;
+  }
+  if(vol > (size >> shift)) {
+    return 0;
+  }
+  if(!fat_off || !fat_len || (uint64_t)fat_off + fat_len > vol) {
+    return 0;
+  }
+  return 1;
+}
+
+static int
+probe_ntfs_boot(const unsigned char *bs, uint64_t size) {
+  uint32_t bps, spc;
+  uint64_t total;
+
+  if(memcmp(bs + 3, "NTFS    ", 8) != 0 ||
+     bs[510] != 0x55 || bs[511] != 0xAA) {
+    return 0;
+  }
+
+  bps   = rd16(bs + 11);
+  spc   = bs[13];
+  total = rd64(bs + 40);
+
+  if(bps != 512 && bps != 1024 && bps != 2048 && bps != 4096) {
+    return 0;
+  }
+  if(!is_pow2(spc) || spc > 128 || !total) {
+    return 0;
+  }
+  if(total > size / bps) {
+    return 0;
+  }
+  return 1;
+}
+
+static int
+probe_ext_boot(int fd, uint64_t size) {
+  unsigned char sb[1024];
+  uint32_t      log;
+  uint64_t      blocks, shift;
+
+  if(size < 2048 || read_at(fd, 1024, sb, sizeof(sb)) != 0) {
+    return 0;
+  }
+  if(sb[0x38] != 0xEF || sb[0x39] != 0x53) {
+    return 0;
+  }
+
+  log = rd32(sb + 0x18);
+  if(log > 6) {
+    return 0;
+  }
+  blocks = rd32(sb + 0x04) | ((uint64_t)rd32(sb + 0x84) << 32);
+  shift  = 10 + log;
+  if(!blocks || blocks > (size >> shift)) {
+    return 0;
+  }
+  return 1;
+}
+
+static int
+probe_superfloppy(int fd, const unsigned char *bs, uint64_t size) {
+  if(probe_fat_boot(bs, size)) {
+    return IMAGE_FS_FAT;
+  }
+  if(probe_exfat_boot(bs, size)) {
+    return IMAGE_FS_EXFAT;
+  }
+  if(probe_ntfs_boot(bs, size)) {
+    return IMAGE_FS_NTFS;
+  }
+  if(probe_ext_boot(fd, size)) {
+    return IMAGE_FS_EXT;
+  }
+  return IMAGE_FS_NONE;
+}
+
+static int
+probe_iso9660(int fd, uint64_t size, unsigned *boot_evidence) {
+  unsigned char pvd[2048];
+  uint32_t      vol_le, vol_be, lbs_le, lbs_be;
+
+  if(size < 17 * 2048ull || read_at(fd, 16 * 2048ull, pvd, sizeof(pvd)) != 0) {
+    return 0;
+  }
+  if(pvd[0] != 1 || memcmp(pvd + 1, "CD001", 5) != 0 || pvd[6] != 1) {
+    return 0;
+  }
+
+  vol_le = rd32(pvd + 80);
+  vol_be = rd32(pvd + 84);
+  lbs_le = rd32(pvd + 128);
+  lbs_be = rd32(pvd + 132);
+
+  if(!vol_le || vol_le != vol_be || vol_le < 17) {
+    return 0;
+  }
+  if(lbs_le != 2048 || lbs_be != 2048) {
+    return 0;
+  }
+  if((uint64_t)vol_le * 2048 > size) {
+    return 0;
+  }
+
+  /* El Torito is a hint, never a boot pass. */
+  if(size >= 18 * 2048ull) {
+    unsigned char br[2048];
+
+    if(read_at(fd, 17 * 2048ull, br, sizeof(br)) == 0 && br[0] == 0 &&
+       memcmp(br + 1, "CD001", 5) == 0 && br[6] == 1 &&
+       memcmp(br + 7, "EL TORITO SPECIFICATION", 23) == 0) {
+      uint32_t cat = rd32(br + 71);
+
+      if(cat && (uint64_t)cat * 2048 + 2048 <= size) {
+        unsigned char c[2048];
+
+        if(read_at(fd, (uint64_t)cat * 2048, c, sizeof(c)) == 0) {
+          uint32_t sum = 0;
+
+          for(int i = 0; i < 16; i++) {
+            sum += rd16(c + i * 2);
+          }
+          if(c[0] == 1 && c[30] == 0x55 && c[31] == 0xAA &&
+             (sum & 0xFFFFu) == 0) {
+            *boot_evidence |= IMAGE_BOOT_ISO_ELTORITO;
+          }
+        }
+      }
+    }
+  }
+  return 1;
+}
+
+static int
+probe_mbr_table(const unsigned char *h, uint64_t size, uint32_t *parts,
+                unsigned *boot_evidence) {
+  uint64_t sectors = (size + 511) / 512;
+  uint32_t used    = 0;
+
+  if(h[510] != 0x55 || h[511] != 0xAA) {
+    return 0;
+  }
+
+  for(int i = 0; i < 4; i++) {
+    const unsigned char *e = h + 446 + i * 16;
+    unsigned char        type = e[4];
+    uint32_t             start, len;
+
+    if(!type) {
+      continue;
+    }
+    if(type == 0xEE) {
+      /* Protective MBR for GPT, handled with the GPT probe. */
+      continue;
+    }
+    if(e[0] != 0 && e[0] != 0x80) {
+      return 0;
+    }
+
+    start = rd32(e + 8);
+    len   = rd32(e + 12);
+    if(!len || start == 0 || (uint64_t)start + len > sectors) {
+      return 0;
+    }
+    used++;
+    if(e[0] == 0x80) {
+      *boot_evidence |= IMAGE_BOOT_MBR_ACTIVE;
+    }
+  }
+
+  if(!used) {
+    return 0;
+  }
+  *parts = used;
+  return 1;
+}
+
+static int
+probe_protective_mbr(const unsigned char *h) {
+  const unsigned char *e = h + 446;
+
+  if(h[510] != 0x55 || h[511] != 0xAA || e[4] != 0xEE) {
+    return 0;
+  }
+  return rd32(e + 8) == 1 && rd32(e + 12) > 0;
+}
+
+static int
+probe_gpt(int fd, uint64_t size, const unsigned char *head, uint32_t *parts,
+          unsigned *boot_evidence) {
+  gpt_t    g;
+  uint32_t used = 0;
+  int      ok   = 0;
+
+  gpt_read(fd, size, &g);
+  if(g.valid && probe_protective_mbr(head)) {
+    for(uint32_t i = 0; i < g.num; i++) {
+      const unsigned char *e = g.entries + (size_t)i * g.esz;
+      int                  nz = 0;
+
+      for(int k = 0; k < 16; k++) {
+        if(e[k]) {
+          nz = 1;
+          break;
+        }
+      }
+      if(!nz) {
+        continue;
+      }
+      used++;
+      if(!memcmp(e, GPT_ESP_TYPE, 16)) {
+        *boot_evidence |= IMAGE_BOOT_GPT_ESP;
+      }
+    }
+    if(used) {
+      ok    = 1;
+      *parts = used;
+    }
+  }
+  gpt_free(&g);
+  return ok;
+}
+
+int
+image_probe_fd(int fd, uint64_t image_size, image_probe_t *out, char *err,
+               size_t errlen) {
+  unsigned char head[PROBE_HEAD];
+  size_t        want, got = 0;
+  const char   *compressed;
+  uint32_t      parts = 0;
+  unsigned      boot  = 0;
+  int           gpt, mbr, iso, fs;
+
+  probe_err(err, errlen, "");
+  if(!out) {
+    probe_err(err, errlen, "missing probe result");
+    return -1;
+  }
+  memset(out, 0, sizeof(*out));
+
+  want = image_size < sizeof(head) ? (size_t)image_size : sizeof(head);
+  memset(head, 0, sizeof(head));
+  if(read_prefix(fd, head, want, &got) != 0 || got != want) {
+    probe_err(err, errlen, "cannot read the start of the source");
+    return -1;
+  }
+
+  compressed = probe_compressed_prefix(head, got);
+  if(compressed) {
+    out->compressed     = 1;
+    out->boot_validated = 0;
+    snprintf(out->compression, sizeof(out->compression), "%s", compressed);
+    snprintf(out->format, sizeof(out->format), "compressed");
+    snprintf(out->detail, sizeof(out->detail),
+             "known %s-compressed/archive data at offset 0; not a raw disk image",
+             compressed);
+    return 0;
+  }
+
+  iso = probe_iso9660(fd, image_size, &boot);
+  fs  = (got >= 512) ? probe_superfloppy(fd, head, image_size) : IMAGE_FS_NONE;
+  mbr = (got >= 512) &&
+        probe_mbr_table(head, image_size, &parts, &boot);
+  gpt = (got >= 512) && probe_gpt(fd, image_size, head, &parts, &boot);
+
+  if(gpt) {
+    out->structures |= IMAGE_STRUCT_GPT;
+  }
+  if(mbr) {
+    out->structures |= IMAGE_STRUCT_MBR;
+  }
+  if(iso) {
+    out->structures |= IMAGE_STRUCT_ISO9660;
+  }
+  if(fs != IMAGE_FS_NONE) {
+    out->structures |= IMAGE_STRUCT_FS;
+  }
+
+  out->boot_evidence  = boot;
+  out->partitions     = (gpt || mbr) ? parts : 0;
+  out->fs_kind        = fs;
+  out->boot_validated = 0;
+
+  if(gpt) {
+    format_append(out->format, sizeof(out->format), "gpt");
+  }
+  if(mbr) {
+    format_append(out->format, sizeof(out->format), "mbr");
+  }
+  if(iso) {
+    format_append(out->format, sizeof(out->format), "iso9660");
+  }
+  if(fs != IMAGE_FS_NONE) {
+    format_append(out->format, sizeof(out->format), probe_fs_name(fs));
+  }
+
+  if(!out->structures) {
+    snprintf(out->format, sizeof(out->format), "unrecognized");
+    snprintf(out->detail, sizeof(out->detail),
+             "no recognized GPT/MBR partition table, ISO9660 volume, or "
+             "filesystem boot sector");
+  } else {
+    snprintf(out->detail, sizeof(out->detail),
+             "recognized %s structure (%u partition(s)); structure only, "
+             "bootability is not validated",
+             out->format, (unsigned)out->partitions);
+  }
+  return 0;
+}
+
+int
+image_require_recovery_fd(int fd, uint64_t image_size, image_probe_t *out,
+                          char *err, size_t errlen) {
+  image_probe_t local;
+  image_probe_t *p = out ? out : &local;
+  int            rc;
+
+  rc = image_probe_fd(fd, image_size, p, err, errlen);
+  if(rc != 0) {
+    return IMAGE_RECOVERY_IO;
+  }
+  if(p->compressed) {
+    probe_err(err, errlen,
+              "source is a %s-compressed/archive file, not a raw disk image; "
+              "rejecting it for PC recovery",
+              p->compression[0] ? p->compression : "known");
+    return IMAGE_RECOVERY_COMPRESSED;
+  }
+  if(!p->structures) {
+    probe_err(err, errlen,
+              "source has no recognized disk or ISO9660 structure; rejecting "
+              "it for PC recovery");
+    return IMAGE_RECOVERY_UNRECOGNIZED;
+  }
+  probe_err(err, errlen, "");
+  return IMAGE_RECOVERY_OK;
+}
+
+int
+image_validate_pc_recovery_source(int fd, uint64_t image_size, char *err,
+                                  size_t errlen) {
+  return image_require_recovery_fd(fd, image_size, NULL, err, errlen) ==
+                 IMAGE_RECOVERY_OK
+             ? 0
+             : -1;
+}
+
+/* ------------------------------------------------------------------ */
 /* main entry                                                          */
 /* ------------------------------------------------------------------ */
 

@@ -71,3 +71,59 @@ void image_patch_buffer(const image_patchset_t *ps, uint64_t pos,
 /* GUID <-> text helpers (public for the recovery builder). */
 int  image_guid_parse(const char *hex, unsigned char out[16]);
 void image_guid_text(const unsigned char g[16], char *out, size_t outsz);
+
+/* ------------------------------------------------------------------ */
+/* source format recognition (read-only)                               */
+/* ------------------------------------------------------------------ */
+
+/* Recognized structural evidence found in a source file.  A caller must
+ * not treat any of these as proof that firmware will boot the media. */
+#define IMAGE_STRUCT_NONE    0x0000u
+#define IMAGE_STRUCT_GPT     0x0001u
+#define IMAGE_STRUCT_MBR     0x0002u
+#define IMAGE_STRUCT_ISO9660 0x0004u
+#define IMAGE_STRUCT_FS      0x0008u
+
+/* Boot evidence is only a hint for display.  image_probe_* never proves
+ * that a target boots; boot_validated is always 0. */
+#define IMAGE_BOOT_MBR_ACTIVE   0x0001u
+#define IMAGE_BOOT_GPT_ESP      0x0002u
+#define IMAGE_BOOT_ISO_ELTORITO 0x0004u
+
+typedef struct {
+  unsigned structures;    /* IMAGE_STRUCT_* bits */
+  unsigned boot_evidence; /* IMAGE_BOOT_* hints, never a pass/fail result */
+  uint32_t partitions;    /* used GPT/MBR entries when a table is present */
+  int      fs_kind;       /* IMAGE_FS_* for a filesystem at offset 0 */
+  int      compressed;    /* known compressed/archive signature at offset 0 */
+  int      boot_validated;/* always 0: probing cannot validate bootability */
+  char     compression[24]; /* "xz", "gzip", "zip", ... when compressed */
+  char     format[64];      /* recognized structures, e.g. "gpt+iso9660" */
+  char     detail[192];     /* human-readable explanation */
+} image_probe_t;
+
+/* Probe a source from a pinned descriptor, read-only.  Returns 0 when the
+ * probe completed (inspect out->compressed and out->structures), or -1 on
+ * an I/O/short-read error.  This is the lower-level helper used by the
+ * recovery gate and by fixtures; it never modifies the descriptor. */
+int image_probe_fd(int fd, uint64_t image_size, image_probe_t *out,
+                   char *err, size_t errlen);
+
+/* Strict gate for clean PC-recovery mode only.  Rejects known compressed
+ * or archive inputs and sources with no recognized disk/ISO structure.
+ * Returns IMAGE_RECOVERY_* below; err is filled with a typed reason.
+ * Never call this for ordinary custom raw flashing. */
+#define IMAGE_RECOVERY_OK            0
+#define IMAGE_RECOVERY_IO           -1
+#define IMAGE_RECOVERY_COMPRESSED   -2
+#define IMAGE_RECOVERY_UNRECOGNIZED -3
+
+int image_require_recovery_fd(int fd, uint64_t image_size, image_probe_t *out,
+                              char *err, size_t errlen);
+
+/* Flash-worker entry point (see src/flash.c): returns 0 when the source is
+ * accepted, -1 otherwise with a typed reason in err.  Same policy as
+ * image_require_recovery_fd().  This is the only entry point the product
+ * needs; it is called with the pinned/staged source descriptor. */
+int image_validate_pc_recovery_source(int fd, uint64_t image_size, char *err,
+                                      size_t errlen);

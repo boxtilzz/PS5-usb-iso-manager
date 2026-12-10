@@ -9,11 +9,13 @@
 
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #define SCAN_MAX_DEPTH 3
 #define SCAN_MAX_FILES 4096
@@ -215,46 +217,465 @@ list_mounts_checked(int *n_out) {
   return mounts;
 }
 
+/* ------------------------------------------------------------------ */
+/* typed diagnosis                                                     */
+/* ------------------------------------------------------------------ */
+
+const char *
+drive_diag_name(int diag) {
+  switch(diag) {
+  case DRIVE_DIAG_OK: return "ok";
+  case DRIVE_DIAG_MOUNTED_USB: return "mounted_usb";
+  case DRIVE_DIAG_METADATA_CORRUPT: return "metadata_corrupt";
+  case DRIVE_DIAG_METADATA_UNREADABLE: return "metadata_unreadable";
+  case DRIVE_DIAG_BUSY: return "busy";
+  case DRIVE_DIAG_UNSUPPORTED_GEOMETRY: return "unsupported_geometry";
+  case DRIVE_DIAG_READ_ONLY: return "read_only";
+  case DRIVE_DIAG_ACCESS_DENIED: return "access_denied";
+  case DRIVE_DIAG_IO_ERROR: return "io_error";
+  case DRIVE_DIAG_UNKNOWN_IDENTITY: return "unknown_identity";
+  case DRIVE_DIAG_PROTECTED: return "protected";
+  case DRIVE_DIAG_MOUNTS_UNKNOWN: return "mounts_unknown";
+  default: return "unknown";
+  }
+}
+
+const char *
+drive_diag_label(int diag) {
+  switch(diag) {
+  case DRIVE_DIAG_OK: return "Ready to recover";
+  case DRIVE_DIAG_MOUNTED_USB: return "Mounted removable media";
+  case DRIVE_DIAG_METADATA_CORRUPT: return "Old metadata corrupt";
+  case DRIVE_DIAG_METADATA_UNREADABLE:
+    return "Old metadata unreadable (GUIDs can still be rebuilt)";
+  case DRIVE_DIAG_BUSY: return "Drive busy - rescan";
+  case DRIVE_DIAG_UNSUPPORTED_GEOMETRY: return "Unsupported geometry";
+  case DRIVE_DIAG_READ_ONLY: return "Write-protected media";
+  case DRIVE_DIAG_ACCESS_DENIED: return "Write access denied";
+  case DRIVE_DIAG_IO_ERROR: return "Media I/O failure";
+  case DRIVE_DIAG_UNKNOWN_IDENTITY: return "Unknown device identity";
+  case DRIVE_DIAG_PROTECTED: return "System/extended-storage disk";
+  case DRIVE_DIAG_MOUNTS_UNKNOWN: return "Mount state unknown";
+  default: return "Unknown state";
+  }
+}
+
+int
+drive_diag_allows_recover(int diag) {
+  return diag == DRIVE_DIAG_OK || diag == DRIVE_DIAG_MOUNTED_USB ||
+         diag == DRIVE_DIAG_METADATA_CORRUPT ||
+         diag == DRIVE_DIAG_METADATA_UNREADABLE;
+}
+
+int
+drive_diag_from_errno(int err) {
+  if(err < 0) {
+    err = -err;
+  }
+  switch(err) {
+  case EBUSY:
+  case EAGAIN:
+    return DRIVE_DIAG_BUSY;
+  case EROFS:
+    return DRIVE_DIAG_READ_ONLY;
+  case EACCES:
+  case EPERM:
+    return DRIVE_DIAG_ACCESS_DENIED;
+  case EINVAL:
+  case ENOTTY:
+  case ENODEV:
+  case ENXIO:
+  case EOVERFLOW:
+    return DRIVE_DIAG_UNSUPPORTED_GEOMETRY;
+  default:
+    return DRIVE_DIAG_IO_ERROR;
+  }
+}
+
+/* Classify the complete mount snapshot for one whole disk.  This is the
+ * single place that decides whether a mount is ordinary removable media
+ * (platform_usb_mountpoint) or a system/extended-storage mount, and it
+ * never treats an unknown/truncated snapshot as mount-free. */
+static int
+diag_mounts(const mount_info_t *mounts, int n, const char *disk,
+            int *mount_count_out, int *mounted_out,
+            char *reason, size_t reasonlen,
+            char *action, size_t actionlen) {
+  int  count = 0;
+  int  protected_ = 0;
+  char first_usb[256] = "";
+  char first_protected[256] = "";
+
+  if(reason && reasonlen) {
+    reason[0] = '\0';
+  }
+  if(action && actionlen) {
+    action[0] = '\0';
+  }
+  if(mount_count_out) {
+    *mount_count_out = 0;
+  }
+  if(mounted_out) {
+    *mounted_out = 0;
+  }
+
+  if(!mounts || n < 0) {
+    if(reason && reasonlen) {
+      snprintf(reason, reasonlen,
+               "mount inventory could not be read completely; the mount "
+               "state of %s is unknown", disk);
+    }
+    if(action && actionlen) {
+      snprintf(action, actionlen,
+               "Eject and reconnect the drive, then rescan. Recovery stays "
+               "blocked until the mount state can be verified.");
+    }
+    return DRIVE_DIAG_MOUNTS_UNKNOWN;
+  }
+
+  for(int i = 0; i < n; i++) {
+    char mdisk[16];
+
+    if(extract_disk(mounts[i].source, mdisk, sizeof(mdisk)) != 0 ||
+       strcmp(mdisk, disk)) {
+      continue;
+    }
+
+    count++;
+    if(!platform_usb_mountpoint(mounts[i].mountpoint)) {
+      if(!protected_ && reason && reasonlen) {
+        snprintf(first_protected, sizeof(first_protected),
+                 "%s has a system/extended-storage mount at %s (%s); "
+                 "recovery would destroy non-removable data", disk,
+                 mounts[i].mountpoint, mounts[i].fstype);
+      }
+      protected_ = 1;
+    } else if(!first_usb[0]) {
+      snprintf(first_usb, sizeof(first_usb), "%s", mounts[i].mountpoint);
+    }
+  }
+
+  if(mount_count_out) {
+    *mount_count_out = count;
+  }
+  if(mounted_out) {
+    *mounted_out = count > 0;
+  }
+
+  if(protected_) {
+    if(reason && reasonlen) {
+      snprintf(reason, reasonlen, "%s", first_protected);
+    }
+    if(action && actionlen) {
+      snprintf(action, actionlen,
+               "Use a different USB stick. Internal/extended-storage disks "
+               "stay blocked; this tool will not override that policy.");
+    }
+    return DRIVE_DIAG_PROTECTED;
+  }
+
+  if(count > 0) {
+    if(reason && reasonlen) {
+      snprintf(reason, reasonlen,
+               "%s has %d removable-media mount%s (first: %s); recovery "
+               "will unmount it%s before writing", disk, count,
+               count == 1 ? "" : "s", first_usb, count == 1 ? "" : "s");
+    }
+    if(action && actionlen) {
+      snprintf(action, actionlen,
+               "Keep the drive connected. Recover USB still verifies and "
+               "unmounts only /mnt/usb<digits> mounts before writing, then "
+               "rechecks that the disk is unmounted.");
+    }
+    return DRIVE_DIAG_MOUNTED_USB;
+  }
+
+  return DRIVE_DIAG_OK;
+}
+
+static uint32_t
+scan_rd32le(const unsigned char *p) {
+  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+         ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t
+scan_rd64le(const unsigned char *p) {
+  return (uint64_t)scan_rd32le(p) | ((uint64_t)scan_rd32le(p + 4) << 32);
+}
+
+static uint32_t
+scan_crc32(const unsigned char *buf, size_t len) {
+  uint32_t crc = 0xFFFFFFFFu;
+
+  for(size_t i = 0; i < len; i++) {
+    crc ^= buf[i];
+    for(int k = 0; k < 8; k++) {
+      crc = (crc >> 1) ^ (0xEDB88320u & (uint32_t)-(int32_t)(crc & 1u));
+    }
+  }
+  return ~crc;
+}
+
+/* Validate one GPT header without touching partition contents.  Used
+ * only to label old metadata as corrupt; recovery does not depend on
+ * this passing. */
+static int
+scan_gpt_header_ok(const unsigned char *h, uint64_t my_lba, uint64_t sectors,
+                   char *why, size_t whylen) {
+  unsigned char tmp[512];
+  uint32_t      hsz;
+  uint64_t      alt, entries_lba;
+  uint32_t      nentries, entry_size;
+  uint64_t      entries_bytes;
+
+  if(memcmp(h, "EFI PART", 8)) {
+    snprintf(why, whylen, "missing EFI PART signature");
+    return 0;
+  }
+  hsz = scan_rd32le(h + 12);
+  if(hsz < 92 || hsz > 512) {
+    snprintf(why, whylen, "invalid header size %u", hsz);
+    return 0;
+  }
+  memcpy(tmp, h, hsz);
+  memset(tmp + 16, 0, 4);
+  if(scan_crc32(tmp, hsz) != scan_rd32le(h + 16)) {
+    snprintf(why, whylen, "header CRC mismatch");
+    return 0;
+  }
+  if(scan_rd64le(h + 24) != my_lba) {
+    snprintf(why, whylen, "MyLBA %llu does not match LBA %llu",
+             (unsigned long long)scan_rd64le(h + 24),
+             (unsigned long long)my_lba);
+    return 0;
+  }
+  alt = scan_rd64le(h + 32);
+  if(alt >= sectors || alt == my_lba) {
+    snprintf(why, whylen, "AlternateLBA %llu is out of range",
+             (unsigned long long)alt);
+    return 0;
+  }
+  entries_lba = scan_rd64le(h + 72);
+  nentries    = scan_rd32le(h + 80);
+  entry_size  = scan_rd32le(h + 84);
+  entries_bytes = (uint64_t)nentries * entry_size;
+  if(nentries == 0 || entry_size == 0 ||
+     entries_lba >= sectors || entries_bytes > (sectors - entries_lba) * 512) {
+    snprintf(why, whylen, "partition entry array is out of range");
+    return 0;
+  }
+  return 1;
+}
+
+#define SCAN_MD_OK        0
+#define SCAN_MD_CORRUPT   1
+#define SCAN_MD_UNREADABLE 2
+
+/* Read-only look at the old MBR/GPT.  A blank or MBR-only drive is fine;
+ * a recognisable GPT that fails validation (or cannot be read) is
+ * reported, but is not itself a reason to refuse a full reset. */
+static int
+scan_probe_metadata(const char *path, uint64_t size, unsigned sector,
+                    char *reason, size_t reasonlen) {
+  unsigned char mbr[512];
+  unsigned char hdr[512];
+  unsigned char backup[512];
+  uint64_t      sectors, last_lba, last_off;
+  int           fd = -1;
+  int           rc;
+  int           primary_gpt, backup_gpt, protective_mbr = 0;
+  char          why[128];
+
+  if(reason && reasonlen) {
+    reason[0] = '\0';
+  }
+  if(sector != 512 || size < 512) {
+    return SCAN_MD_OK; /* geometry classification handles this */
+  }
+  sectors = size / 512;
+  last_lba = sectors - 1;
+  last_off = last_lba * 512;
+
+  rc = platform_open_media(path, 0, &fd, NULL);
+  if(rc != 0) {
+    if(reason && reasonlen) {
+      snprintf(reason, reasonlen,
+               "old metadata could not be opened read-only (errno %d)",
+               -rc);
+    }
+    return SCAN_MD_UNREADABLE;
+  }
+
+  if(pread(fd, mbr, sizeof(mbr), 0) != (ssize_t)sizeof(mbr)) {
+    int e = errno;
+    close(fd);
+    if(reason && reasonlen) {
+      snprintf(reason, reasonlen,
+               "old MBR at LBA 0 could not be read (errno %d)", e);
+    }
+    return SCAN_MD_UNREADABLE;
+  }
+  if(pread(fd, hdr, sizeof(hdr), 512) != (ssize_t)sizeof(hdr)) {
+    int e = errno;
+    close(fd);
+    if(reason && reasonlen) {
+      snprintf(reason, reasonlen,
+               "old primary GPT header at LBA 1 could not be read (errno %d)",
+               e);
+    }
+    return SCAN_MD_UNREADABLE;
+  }
+  if(last_off != 512) {
+    if(pread(fd, backup, sizeof(backup), (off_t)last_off) !=
+       (ssize_t)sizeof(backup)) {
+      int e = errno;
+      close(fd);
+      if(reason && reasonlen) {
+        snprintf(reason, reasonlen,
+                 "old backup GPT header at LBA %llu could not be read "
+                 "(errno %d)", (unsigned long long)last_lba, e);
+      }
+      return SCAN_MD_UNREADABLE;
+    }
+  } else {
+    memset(backup, 0, sizeof(backup));
+  }
+  close(fd);
+
+  primary_gpt = !memcmp(hdr, "EFI PART", 8);
+  backup_gpt  = !memcmp(backup, "EFI PART", 8);
+
+  /* Protective MBR is 0xEE in any of the four legacy entries. */
+  for(int k = 0; k < 4; k++) {
+    if(mbr[446 + 16 * k + 4] == 0xEE) {
+      protective_mbr = 1;
+      break;
+    }
+  }
+
+  if(!primary_gpt && !backup_gpt) {
+    if(protective_mbr) {
+      if(reason && reasonlen) {
+        snprintf(reason, reasonlen,
+                 "protective MBR is present but the primary GPT header is "
+                 "missing");
+      }
+      return SCAN_MD_CORRUPT;
+    }
+    return SCAN_MD_OK; /* blank, MBR-only or unrecognised: no promise made */
+  }
+
+  if(primary_gpt &&
+     !scan_gpt_header_ok(hdr, 1, sectors, why, sizeof(why))) {
+    if(reason && reasonlen) {
+      snprintf(reason, reasonlen, "old primary GPT header is invalid: %s",
+               why);
+    }
+    return SCAN_MD_CORRUPT;
+  }
+  if(primary_gpt && !backup_gpt) {
+    if(reason && reasonlen) {
+      snprintf(reason, reasonlen,
+               "old primary GPT header exists but the backup header at LBA "
+               "%llu is missing", (unsigned long long)last_lba);
+    }
+    return SCAN_MD_CORRUPT;
+  }
+  if(backup_gpt &&
+     !scan_gpt_header_ok(backup, last_lba, sectors, why, sizeof(why))) {
+    if(reason && reasonlen) {
+      snprintf(reason, reasonlen, "old backup GPT header is invalid: %s", why);
+    }
+    return SCAN_MD_CORRUPT;
+  }
+  return SCAN_MD_OK;
+}
+
+/* Fill typed fields for a media probe errno.  The error is described as
+ * what it actually is; only mount-policy failures are called protected.
+ * This is a read-only probe failure, not a writability verdict. */
+static void
+diag_media_errno(drive_info_t *d, int e) {
+  int diag;
+
+  if(e <= 0) {
+    e = EIO;
+  }
+  diag = drive_diag_from_errno(e);
+  d->diag = diag;
+  snprintf(d->diag_reason, sizeof(d->diag_reason), "%s: read-only probe "
+           "failed with errno %d", d->path, e);
+
+  switch(diag) {
+  case DRIVE_DIAG_BUSY:
+    snprintf(d->diag_action, sizeof(d->diag_action),
+             "The drive is busy or being rescanned. Wait a moment, then "
+             "rescan; do not retry a write until it settles.");
+    break;
+  case DRIVE_DIAG_READ_ONLY:
+    snprintf(d->diag_action, sizeof(d->diag_action),
+             "The platform reports write protection. Remove the physical "
+             "lock or use a writable stick; this tool does not bypass it.");
+    break;
+  case DRIVE_DIAG_ACCESS_DENIED:
+    snprintf(d->diag_action, sizeof(d->diag_action),
+             "The OS denied access. Fix permissions/privileges outside this "
+             "tool; it never bypasses them.");
+    break;
+  case DRIVE_DIAG_UNSUPPORTED_GEOMETRY:
+    snprintf(d->diag_action, sizeof(d->diag_action),
+             "Use a USB stick with 512-byte logical sectors and enough "
+             "capacity; no write was attempted.");
+    break;
+  default:
+    if(e == ENOENT) {
+      snprintf(d->diag_action, sizeof(d->diag_action),
+               "The device disappeared during the scan. Reconnect it and "
+               "rescan; no write was attempted.");
+    } else {
+      snprintf(d->diag_action, sizeof(d->diag_action),
+               "Rescan or replace the media. Do not retry a write until the "
+               "I/O error clears.");
+    }
+    break;
+  }
+}
+
 int
 device_protected(const char *disk, char *why, size_t whylen) {
   mount_info_t *mounts;
   int           n;
-  int           protected_ = 0;
-  char          mdisk[16];
+  int           verdict;
+  int           count, mounted;
+  char          reason[192];
+  char          action[192];
 
-  if(whylen) {
+  if(why && whylen) {
     why[0] = '\0';
   }
 
   mounts = list_mounts_checked(&n);
   if(!mounts) {
-    snprintf(why, whylen, "cannot enumerate mounts: refusing to touch %s",
-             disk);
+    if(why && whylen) {
+      snprintf(why, whylen, "cannot enumerate mounts: refusing to touch %s",
+               disk);
+    }
     return 1;
   }
 
-  for(int i = 0; i < n; i++) {
-    if(extract_disk(mounts[i].source, mdisk, sizeof(mdisk)) != 0) {
-      continue;
-    }
-    if(strcmp(mdisk, disk)) {
-      continue;
-    }
-
-    const char *mp = mounts[i].mountpoint;
-
-    if(platform_usb_mountpoint(mp)) {
-      continue;
-    }
-
-    snprintf(why, whylen, "%s is a system/extended-storage disk (%s on %s)",
-             disk, mounts[i].fstype, mp);
-    protected_ = 1;
-    break;
-  }
-
+  verdict = diag_mounts(mounts, n, disk, &count, &mounted, reason,
+                        sizeof(reason), action, sizeof(action));
   free(mounts);
-  return protected_;
+
+  if(verdict == DRIVE_DIAG_PROTECTED ||
+     verdict == DRIVE_DIAG_MOUNTS_UNKNOWN) {
+    if(why && whylen) {
+      snprintf(why, whylen, "%s", reason);
+    }
+    return 1;
+  }
+  return 0;
 }
 
 int
@@ -301,35 +722,169 @@ scan_drives(drive_info_t *out, int max) {
       continue;
     }
 
-    for(int m = 0; m < nmounts && d->mount_count < 4; m++) {
-      char mdisk[16];
-      if(extract_disk(mounts[m].source, mdisk, sizeof(mdisk)) == 0 &&
-         !strcmp(mdisk, disks[i])) {
-        snprintf(d->mounts[d->mount_count], sizeof(d->mounts[0]), "%s",
-                 mounts[m].mountpoint);
-        d->mount_count++;
+    /* Mount state first: the same complete snapshot is used for every
+     * drive, so a drive cannot be shown mount-free just because a later
+     * enumeration failed. */
+    char mount_reason[256];
+    char mount_action[256];
+    int  mount_total = 0;
+    int  mount_diag = diag_mounts(mounts, mounts ? nmounts : -1, disks[i],
+                                  &mount_total, &d->mounted, mount_reason,
+                                  sizeof(mount_reason), mount_action,
+                                  sizeof(mount_action));
+    d->mounts_known = mounts != NULL;
+    if(mount_diag == DRIVE_DIAG_MOUNTS_UNKNOWN ||
+       mount_diag == DRIVE_DIAG_PROTECTED) {
+      d->protected_ = 1;
+    }
+
+    /* Only the first four mountpoints fit in drive_info_t; the count in
+     * the typed reason above still reflects the complete snapshot. */
+    if(mounts) {
+      for(int m = 0; m < nmounts && d->mount_count < 4; m++) {
+        char mdisk[16];
+        if(extract_disk(mounts[m].source, mdisk, sizeof(mdisk)) == 0 &&
+           !strcmp(mdisk, disks[i])) {
+          snprintf(d->mounts[d->mount_count], sizeof(d->mounts[0]), "%s",
+                   mounts[m].mountpoint);
+          d->mount_count++;
+        }
+      }
+    }
+    (void)mount_total;
+
+    /* Strictly read-only geometry/identity probe.  Writability is not
+     * tested here; Inspect must never request write access. */
+    platform_media_probe_t probe;
+    int                    rc = platform_probe_media(d->path, &probe);
+    int                    media_diag = DRIVE_DIAG_OK;
+
+    if(rc != 0) {
+      d->accessible     = 0;
+      d->size_known     = 0;
+      d->identity_known = 0;
+      snprintf(d->access_error, sizeof(d->access_error), "errno %d", -rc);
+      diag_media_errno(d, -rc);
+      media_diag = d->diag;
+    } else {
+      d->accessible     = 1;
+      d->size_known     = 1;
+      d->identity_known = probe.identity_known;
+      d->size           = probe.info.size;
+      d->sector         = probe.info.sector;
+      d->write_state    = probe.write_state;
+
+      if(!probe.identity_known) {
+        media_diag = DRIVE_DIAG_UNKNOWN_IDENTITY;
+        snprintf(d->diag_reason, sizeof(d->diag_reason),
+                 "%s: device identity could not be established", d->path);
+        snprintf(d->diag_action, sizeof(d->diag_action),
+                 "Eject and reconnect the drive, then rescan. No write is "
+                 "allowed without a verified identity.");
+      } else if(probe.info.sector != 512) {
+        media_diag = DRIVE_DIAG_UNSUPPORTED_GEOMETRY;
+        snprintf(d->diag_reason, sizeof(d->diag_reason),
+                 "%s reports %u-byte logical sectors; recovery requires 512",
+                 d->path, probe.info.sector);
+        snprintf(d->diag_action, sizeof(d->diag_action),
+                 "Use a USB stick with 512-byte logical sectors; no write was "
+                 "attempted.");
+      } else if(probe.info.size == 0 || probe.info.size % 512) {
+        media_diag = DRIVE_DIAG_UNSUPPORTED_GEOMETRY;
+        snprintf(d->diag_reason, sizeof(d->diag_reason),
+                 "%s reports %llu bytes, not a whole number of 512-byte "
+                 "sectors", d->path, (unsigned long long)probe.info.size);
+        snprintf(d->diag_action, sizeof(d->diag_action),
+                 "Use a USB stick whose size is a multiple of 512 bytes; no "
+                 "write was attempted.");
+      } else if(probe.info.size / 512 < SCAN_RECOVER_MIN_SECTORS) {
+        media_diag = DRIVE_DIAG_UNSUPPORTED_GEOMETRY;
+        snprintf(d->diag_reason, sizeof(d->diag_reason),
+                 "%s is too small for an empty GPT: %llu sectors, needs at "
+                 "least %u", d->path,
+                 (unsigned long long)(probe.info.size / 512),
+                 SCAN_RECOVER_MIN_SECTORS);
+        snprintf(d->diag_action, sizeof(d->diag_action),
+                 "Use a larger USB stick; no write was attempted.");
+      } else {
+        d->geometry_ok = 1;
+      }
+
+      if(media_diag == DRIVE_DIAG_OK &&
+         probe.write_state == PLATFORM_WRITE_READ_ONLY) {
+        media_diag = DRIVE_DIAG_READ_ONLY;
+        snprintf(d->diag_reason, sizeof(d->diag_reason),
+                 "%s: the platform reports the media is write-protected",
+                 d->path);
+        snprintf(d->diag_action, sizeof(d->diag_action),
+                 "Remove the physical write-protection lock or use a "
+                 "writable stick. The tool does not bypass it.");
+      }
+
+      if(media_diag == DRIVE_DIAG_OK) {
+        char md_reason[192];
+        int  md = scan_probe_metadata(d->path, probe.info.size,
+                                      probe.info.sector, md_reason,
+                                      sizeof(md_reason));
+        if(md == SCAN_MD_OK) {
+          d->metadata_ok = 1;
+        } else {
+          d->metadata_ok = 0;
+          if(md == SCAN_MD_UNREADABLE) {
+            media_diag = DRIVE_DIAG_METADATA_UNREADABLE;
+            snprintf(d->diag_reason, sizeof(d->diag_reason), "%s: %s",
+                     d->path, md_reason);
+            snprintf(d->diag_action, sizeof(d->diag_action),
+                     "Recover USB can rebuild the drive, but it cannot "
+                     "compare the new GUID against the old one. Rescan if the "
+                     "read error was transient.");
+          } else {
+            media_diag = DRIVE_DIAG_METADATA_CORRUPT;
+            snprintf(d->diag_reason, sizeof(d->diag_reason), "%s: %s",
+                     d->path, md_reason);
+            snprintf(d->diag_action, sizeof(d->diag_action),
+                     "Recover USB can rebuild the partition table, but old "
+                     "GUIDs cannot be trusted or compared. Back up anything "
+                     "still readable first.");
+          }
+        }
       }
     }
 
-    if(!mounts) {
-      /* Mount enumeration failed or was truncated: show the drive as
-       * protected rather than mount-free. */
-      d->protected_ = 1;
-      snprintf(d->protect_reason, sizeof(d->protect_reason),
-               "cannot enumerate mounts: refusing to touch %s", d->name);
-    } else if(device_protected(d->name, d->protect_reason,
-                               sizeof(d->protect_reason))) {
-      d->protected_ = 1;
+    /* Hard mount-policy failures win; otherwise use the actual media
+     * diagnosis (so a failed geometry check is never mislabelled as
+     * "protected"). */
+    if(mount_diag == DRIVE_DIAG_MOUNTS_UNKNOWN ||
+       mount_diag == DRIVE_DIAG_PROTECTED) {
+      d->diag = mount_diag;
+      snprintf(d->protect_reason, sizeof(d->protect_reason), "%s",
+               mount_reason);
+      snprintf(d->diag_reason, sizeof(d->diag_reason), "%s", mount_reason);
+      snprintf(d->diag_action, sizeof(d->diag_action), "%s", mount_action);
+    } else if(media_diag != DRIVE_DIAG_OK) {
+      d->diag = media_diag;
+    } else if(mount_diag == DRIVE_DIAG_MOUNTED_USB) {
+      d->diag = DRIVE_DIAG_MOUNTED_USB;
+      snprintf(d->diag_reason, sizeof(d->diag_reason), "%s", mount_reason);
+      snprintf(d->diag_action, sizeof(d->diag_action), "%s", mount_action);
+    } else {
+      d->diag = DRIVE_DIAG_OK;
+      snprintf(d->diag_reason, sizeof(d->diag_reason),
+               "%s is unmounted with known 512-byte geometry; writability "
+               "has not been tested by this read-only scan", d->path);
+      snprintf(d->diag_action, sizeof(d->diag_action),
+               "Recover USB is available for preview. The reset worker tests "
+               "O_RDWR access and rechecks confirmation, identity and unmount "
+               "state before writing.");
     }
 
-    int rc = platform_media_size(d->path, &d->size, NULL);
-    if(rc == 0) {
-      d->accessible = 1;
-      d->size_known = 1;
-    } else {
-      d->accessible = 0;
-      snprintf(d->access_error, sizeof(d->access_error), "errno %d", -rc);
-    }
+    /* Preview eligibility only: writability is deliberately not required
+     * (and never guessed).  The destructive worker's O_RDWR open is the
+     * authoritative writable check; a known read-only answer blocks now. */
+    d->recoverable =
+        drive_diag_allows_recover(d->diag) && d->identity_known &&
+        d->geometry_ok && d->write_state != DRIVE_WRITE_READ_ONLY &&
+        d->mounts_known && !d->protected_;
 
     count++;
   }

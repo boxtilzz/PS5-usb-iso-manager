@@ -7,6 +7,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* Minimum cluster count for a volume to be FAT32 (Microsoft FAT spec). */
+#define FAT32_MIN_CLUSTERS 65525u
+
 typedef struct {
   uint64_t part_start_lba;
   uint64_t part_sectors;
@@ -19,19 +22,22 @@ typedef struct {
   uint32_t total_clusters;
   uint32_t free_clusters;
   uint32_t root_cluster;      /* 2 */
-  uint32_t ps5_cluster;       /* 3 */
-  uint32_t upd_cluster;       /* 4 */
-  uint32_t pup_start_cluster; /* 5 */
+  uint32_t ps5_cluster;       /* 3 (0 for empty layouts) */
+  uint32_t upd_cluster;       /* 4 (0 for empty layouts) */
+  uint32_t pup_start_cluster; /* 5 (0 for empty layouts) */
   uint32_t pup_clusters;
   uint64_t data_start;   /* first data sector (absolute LBA) */
-  uint64_t pup_off;      /* byte offset of PUP payload on device */
-  uint64_t fs_end_off;   /* last byte offset touched by the builder */
+  uint64_t pup_off;      /* PUP payload offset on device (0 for empty) */
+  uint64_t fs_end_off;   /* first byte offset past the last byte touched by
+                            the builder (for empty layouts: end of the root
+                            cluster; see fat32_compute_empty_layout) */
   uint64_t part_bytes;   /* partition size in bytes */
   unsigned char volume_serial[4];
   char label[12];        /* e.g. "PS5" */
   char short_name[12];   /* 8.3 name of the PUP, e.g. "PS5UPD~1PUP" */
   char long_name[64];    /* "PS5UPDATE.PUP" */
   uint64_t pup_size;
+  int empty; /* 1 only for layouts from fat32_compute_empty_layout */
 } fat32_t;
 
 typedef void (*fat32_progress_cb)(void *ctx, uint64_t done, uint64_t total);
@@ -74,3 +80,41 @@ int fat32_build_recovery(int devfd, const fat32_t *L, int pup_fd,
  * Returns 0 on success, -1 on error, 1 when cancelled. */
 int fat32_verify_recovery(int devfd, const fat32_t *L, int pup_fd,
                           const fat32_io_t *io, char *err, size_t errlen);
+
+/* ---- empty whole-volume FAT32: an ordinary empty USB stick ---- */
+/* Layout for fat32_build_empty/fat32_verify_empty. This is the ONLY entry
+ * point that accepts an empty payload: fat32_compute_layout still rejects
+ * pup_size == 0, so an accidental zero-length PUP cannot silently produce
+ * a blank stick. Geometry: 512-byte sectors only (device_sectors is in
+ * 512-byte units), partition starts at LBA 2048 (1 MiB alignment) and runs
+ * to the end of the device, total_clusters in [FAT32_MIN_CLUSTERS, 2^28),
+ * part_sectors <= 0xFFFFFFFF (MBR limit, i.e. device <= 2 TiB). No
+ * PS5/UPDATE dirs and no PUP: ps5/upd/pup_start clusters, pup_size,
+ * pup_clusters and pup_off are 0, free_clusters = total_clusters - 1 (only
+ * the root cluster, 2, is used). Set L->volume_serial before building
+ * (same contract as the recovery builder). Returns 0 on success. */
+int fat32_compute_empty_layout(uint64_t device_sectors, const char *label,
+                               fat32_t *L, char *err, size_t errlen);
+
+/* Write the empty volume: boot sector + FSInfo (+ backups), both FATs in
+ * full (FAT[0..2] used, rest zero) and the root cluster (volume label
+ * only). Like fat32_build_recovery this does NOT write sector 0 (call
+ * fat32_write_mbr) and does NOT fsync. It writes only inside
+ * [part_start_lba*512, fs_end_off); every other byte (pre-partition gap,
+ * unused reserved sectors 2..5 and 8..31 relative to the partition, all
+ * free data clusters and trailing sectors) is left untouched and must
+ * already be zero (e.g. the caller's whole-disk wipe) -- fs_end_off is
+ * the span boundary the caller needs for its own zero-leftover readback
+ * of [fs_end_off, (part_start_lba+part_sectors)*512) and the gap/reserved
+ * ranges above. Returns 0 on success, -1 on error, 1 when cancelled. */
+int fat32_build_empty(int devfd, const fat32_t *L, const fat32_io_t *io,
+                      char *err, size_t errlen);
+
+/* Verify exactly what fat32_build_empty wrote: boot sector, FSInfo,
+ * backup boot/FSInfo, both FATs in full (used prefix + zero remainder)
+ * and the root cluster. Sector 0 is checked separately by
+ * fat32_verify_mbr; the untouched zero areas are the caller's whole-disk
+ * wipe readback (see the fs_end_off span in fat32_build_empty).
+ * Returns 0 on success, -1 on error, 1 when cancelled. */
+int fat32_verify_empty(int devfd, const fat32_t *L, const fat32_io_t *io,
+                       char *err, size_t errlen);

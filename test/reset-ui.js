@@ -29,22 +29,45 @@ page.updateActions();
 assert.equal(element("btn-flash").disabled, true);
 assert.equal(element("btn-reset").disabled, false);
 
-const calls = [];
-page.submitDriveJob = (route, body) => calls.push([route, body.device, body.confirm]);
-page.openResetModal();
-assert.equal(element("m-code").textContent, "RESET da3");
-assert.equal(element("m-go").textContent, "Reset USB");
-assert.match(element("m-text").textContent, /new disk GUID, protective MBR, and empty primary and backup GPT/);
-element("m-input").value = "ERASE da3";
-page.startFlash();
-assert.equal(calls.length, 0);
-element("m-input").value = "RESET da3";
-page.startFlash();
-assert.deepEqual(calls, [["/api/reset", "/dev/da3", "RESET da3"]]);
+async function checkReset() {
+  const calls = [];
+  page.submitDriveJob = (route, body) => calls.push([route, body.device, body.token, body.confirm]);
+  page.inspectReset();
+  assert.deepEqual(calls.pop(), ["/api/reset/inspect", "/dev/da3", undefined, undefined]);
 
-drive.protected = true;
-page.updateActions();
-assert.equal(element("btn-reset").disabled, true);
-page.openResetModal();
-assert.equal(page.S.resetDevice, null);
-console.log("USB reset UI: 9 passed");
+  page.api = async (route, body) => {
+    assert.equal(route, "/api/reset/preview");
+    assert.equal(body.device, drive.path);
+    return { status: 200, json: { device: drive.path, size: drive.size,
+                                sector: 512, confirm: "RESET da3", token: "approval" } };
+  };
+  page.openResetModal();
+  await new Promise(setImmediate);
+  assert.equal(element("m-code").textContent, "RESET da3");
+  assert.equal(element("m-go").textContent, "Erase USB");
+  assert.match(element("m-text").textContent, /new disk GUID and an empty GPT/);
+  element("m-input").value = "ERASE da3";
+  page.startFlash();
+  assert.equal(calls.length, 0);
+
+  page.S.drive = "/dev/da7";
+  element("m-input").value = "RESET da3";
+  page.startFlash();
+  assert.deepEqual(calls, [["/api/reset", undefined, "approval", "RESET da3"]]);
+  page.startFlash();
+  assert.equal(calls.length, 1);
+
+  page.S.drive = drive.path;
+  drive.protected = true;
+  page.updateActions();
+  assert.equal(element("btn-reset").disabled, true);
+  assert.equal(element("btn-inspect").disabled, true);
+  page.openResetModal();
+  assert.equal(page.S.driveApproval, null);
+  console.log("USB reset UI: passed");
+}
+
+checkReset().catch((err) => {
+  console.error(err);
+  process.exitCode = 1;
+});

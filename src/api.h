@@ -18,3 +18,4 @@ int api_gen_key(void);
 /* Header-only auth: the X-UsbIsoKey header is the sole credential.
  * URL query and request-body credentials are deliberately not accepted. */
 int api_authorized(const http_req_t *req);
+int api_set_view_key(const char *key);

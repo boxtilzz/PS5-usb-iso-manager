@@ -4,9 +4,16 @@
 
 Contract under test (no image/source involved):
 
-    POST /api/reset  {"device": <absolute mock daN path>,
-                      "confirm": "RESET daN", "dry": <optional bool>}
-        -> 202 {"ok":true} when accepted, 400 {"error": ...} when refused
+    POST /api/reset/preview  {"device": <absolute mock daN path>}
+        -> 200 {token, device, size, sector, ...} bound to that target
+    POST /api/reset  {"token": ..., "confirm": "RESET daN"}
+        -> 202 {"ok":true} when accepted, 400 {"error": ...} when
+           refused (a wrong confirm is refused here, at the final
+           stage; a bad/protected/geometry-invalid target may already
+           refuse at preview)
+    POST /api/reset/inspect  {"device": <absolute mock daN path>}
+        -> 202, a read-only inspect job independent of erase (this
+           replaces the old reset "dry" run: inspect writes nothing)
     GET  /api/status -> .job.mode == "reset" for the reset job
 
 A completed actual reset must leave an EMPTY GPT on the whole mock
@@ -17,9 +24,9 @@ valid primary AND backup GPT headers and entry arrays (both CRCs,
 actual LBAs), every GPT partition entry zero, and every other byte
 zero. The finished job must report verified completion.
 
-Refusals must write nothing: a wrong confirmation, a dry run (accepted,
-but every byte unchanged), and a protected (system/extended-storage)
-drive.
+Refusals must write nothing: a wrong confirmation, an inspect job
+(accepted, but every byte unchanged), and a protected
+(system/extended-storage) drive.
 
 Hermetic by construction: the host binary binds loopback only, a free
 port is used, proxy env vars are stripped, ETCHER_DEV_DIR points only
@@ -405,6 +412,39 @@ def err_text(js, raw):
     return js.get("error", "") if isinstance(js, dict) else raw
 
 
+def preview_token(endpoint, body):
+    """POST a preview body (no confirm); return (code, js, raw, token)."""
+    code, js, raw = api("POST", endpoint, body=body)
+    token = js.get("token") if isinstance(js, dict) else None
+    return code, js, raw, token
+
+
+def check_reset_preview(label, code, js, raw, device_path):
+    """Assert the reset-preview shape; return the token (or None)."""
+    token = js.get("token") if isinstance(js, dict) else None
+    check(label + ": preview -> 200 {token,device,size,sector,...}",
+          code == 200 and isinstance(token, str) and bool(token) and
+          device_path.name in str(js.get("device", "")) and
+          js.get("size") in (BYTES, BYTES // SECTOR) and
+          js.get("sector") == SECTOR,
+          "code=%s body=%s" % (code, raw[:400]))
+    return token
+
+
+def reset_start(device_path_str, confirm):
+    """Preview {device}, then final {token, confirm} only.
+
+    Returns the final (code, js, raw), or the preview result verbatim
+    if preview itself rejects (protected/bad-geometry targets may now
+    reject at preview instead of at start)."""
+    code, js, raw, token = preview_token(
+        "/api/reset/preview", {"device": device_path_str})
+    if code != 200 or not token:
+        return code, js, raw
+    return api("POST", "/api/reset",
+               body={"token": token, "confirm": confirm})
+
+
 def status():
     code, js, raw = api("GET", "/api/status")
     check("GET /api/status -> 200", code == 200 and isinstance(js, dict),
@@ -470,7 +510,7 @@ def main():
     images_dir = sb / "images"          # deliberately left empty
     dev_dir.mkdir(parents=True)
     images_dir.mkdir(parents=True)
-    da0, da1, da2, da3, da4 = (dev_dir / f"da{i}" for i in range(5))
+    da0, da1, da2, da3, da4, da5, da6 = (dev_dir / f"da{i}" for i in range(7))
     da0.write_bytes(expected0)
     da1.write_bytes(expected1)
     too_small = b"\xa5" * (67 * SECTOR)
@@ -478,7 +518,15 @@ def main():
     da2.write_bytes(too_small)
     da3.write_bytes(b"\xa5" * (68 * SECTOR))
     da4.write_bytes(unaligned)
-    targets = (da0, da1, da2, da3, da4)
+    corrupt = bytearray(expected0)
+    corrupt[SECTOR + 16] ^= 0x01  # primary GPT header CRC
+    corrupt[-SECTOR + 16] ^= 0x01  # backup GPT header CRC
+    da5.write_bytes(corrupt)
+    fat_target_size = 48 * 1024 * 1024
+    with da6.open("wb") as target:
+        for _ in range(48):
+            target.write(b"\xa7" * (1024 * 1024))
+    targets = (da0, da1, da2, da3, da4, da5, da6)
     fake_mounts = sb / "fake-mounts"
     # da1 is a system/extended-storage disk: mounted outside /mnt/usbN.
     fake_mounts.write_text("/dev/da1s1 /data ext4 rw 0 0\n")
@@ -552,12 +600,18 @@ def main():
                 d1 and d1.get("protected") is True):
             raise AbortSuite()
 
-        print("=== wrong confirmation: rejected, no writes, no job ===")
+        print("=== wrong confirmation: rejected at final, no writes, no job ===")
         before_job = status().get("job") or {}
+        # Preview takes only {device}; confirm is typed only at final.
+        pcode, pjs, praw, token = preview_token(
+            "/api/reset/preview", {"device": str(da0)})
+        token = check_reset_preview("reset da0", pcode, pjs, praw, da0)
+        if pcode != 200 or not token:
+            raise AbortSuite()
         code, js, raw = api("POST", "/api/reset", body={
-            "device": str(da0), "confirm": "RESET wrong0"})
+            "token": token, "confirm": "RESET wrong0"})
         err = err_text(js, raw)
-        check("wrong confirm -> 400 confirmation mismatch (RESET da0)",
+        check("wrong confirm at final -> 400 confirmation mismatch (RESET da0)",
               code == 400 and "confirmation mismatch" in err and
               "RESET da0" in err, "code=%s body=%s" % (code, raw[:400]))
         check("wrong confirm wrote nothing (every byte unchanged)",
@@ -569,32 +623,44 @@ def main():
               "before=%s after=%s" % (before_job.get("state"),
                                        after_job.get("state")))
 
-        print("=== dry run: completed reset job, every byte unchanged ===")
-        code, js, raw = api("POST", "/api/reset", body={
-            "device": str(da0), "confirm": "RESET da0", "dry": True})
-        check("dry reset -> 202 {ok:true}",
-              code == 202 and isinstance(js, dict) and js.get("ok") is True,
-              "code=%s body=%s" % (code, raw[:400]))
+        print("=== inspect: read-only job independent of erase, bytes unchanged ===")
+        # Inspect replaces the old reset "dry" run: it takes only
+        # {device}, needs no preview token/confirm, starts a 202 job,
+        # and must never turn into a write.
+        code, js, raw = api("POST", "/api/reset/inspect",
+                            body={"device": str(da0)})
+        check("inspect -> 202",
+              code == 202, "code=%s body=%s" % (code, raw[:400]))
         if code != 202:
             raise AbortSuite()
         job = wait_job()
-        check("dry job done / not busy / no error / mode reset / dry_run",
+        inspect_text = job_text(job).lower()
+        check("inspect job done / not busy / no error, read-only (inspect or dry)",
               job.get("state") == "done" and job.get("busy") is False and
               job.get("error") in ("", None) and
-              job.get("mode") == "reset" and job.get("dry_run") is True,
+              (job.get("mode") == "inspect" or job.get("dry_run") is True or
+               "inspect" in inspect_text),
               "job=%s" % (job,))
-        check("dry job targets da0",
+        check("inspect job targets da0",
               job.get("device") in (str(da0), "da0"), "job=%s" % (job,))
-        check("dry run left every byte unchanged",
+        check("inspect left every byte unchanged",
               da0.read_bytes() == expected0,
               "first_diff=%s" % first_diff(da0.read_bytes(), expected0))
 
-        print("=== protected drive: rejected, no writes ===")
-        code, js, raw = api("POST", "/api/reset", body={
-            "device": str(da1), "confirm": "RESET da1"})
+        print("=== protected drive: rejected (preview or final), no writes ===")
+        # A protected target may now refuse at preview; if preview
+        # issues a token anyway, the final call must refuse instead.
+        pcode, pjs, praw, ptoken = preview_token(
+            "/api/reset/preview", {"device": str(da1)})
+        if pcode == 200 and ptoken:
+            code, js, raw = api("POST", "/api/reset", body={
+                "token": ptoken, "confirm": "RESET da1"})
+            stage = "final"
+        else:
+            code, js, raw, stage = pcode, pjs, praw, "preview"
         err = err_text(js, raw)
         low = err.lower()
-        check("protected da1 -> 400 naming the protection",
+        check("protected da1 -> 400 at %s naming the protection" % stage,
               code == 400 and "da1" in err and
               any(t in low for t in ("system/extended", "extended-storage",
                                      "protected", "/data")),
@@ -605,8 +671,7 @@ def main():
               da0.read_bytes() == expected0, "")
 
         print("=== actual reset: no image/source, fresh empty GPT ===")
-        code, js, raw = api("POST", "/api/reset", body={
-            "device": str(da0), "confirm": "RESET da0"})
+        code, js, raw = reset_start(str(da0), "RESET da0")
         check("actual reset -> 202 {ok:true}",
               code == 202 and isinstance(js, dict) and js.get("ok") is True,
               "code=%s body=%s" % (code, raw[:400]))
@@ -633,9 +698,8 @@ def main():
         check("reset wrote only to da0 (protected da1 byte-identical)",
               da1.read_bytes() == expected1, "")
 
-        code, js, raw = api("POST", "/api/reset", body={
-            "device": str(da0), "confirm": "RESET da0"})
-        check("second reset -> 202", code == 202, raw[:400])
+        code, js, raw = reset_start(str(da0), "RESET da0")
+        check("second reset (fresh preview/token) -> 202", code == 202, raw[:400])
         if code == 202:
             job = wait_job()
             new_disk = da0.read_bytes()
@@ -643,18 +707,112 @@ def main():
             check("reset rotates the disk GUID on each run",
                   job.get("state") == "done" and new_guid.version == 4 and new_guid != reset_guid)
 
+        print("=== corrupt partition metadata: diagnose and recover ===")
+        code, diag, raw = api("GET", "/api/diag")
+        d5 = by_name(diag.get("disks") if diag else [], "da5")
+        check("corrupt GPT is diagnosed separately and eligible for recovery",
+              code == 200 and d5 and d5.get("diagnosis") == "metadata_corrupt"
+              and d5.get("protected") is False and d5.get("recoverable") is True,
+              repr(d5))
+        check("diagnosis did not modify the corrupt drive", da5.read_bytes() == corrupt)
+        code, js, raw = reset_start(str(da5), "RESET da5")
+        check("recover corrupt GPT -> 202", code == 202, raw[:400])
+        if code == 202:
+            job = wait_job()
+            check("corrupt fixture recovered with full verification",
+                  job.get("state") == "done" and job.get("verify") is True
+                  and job.get("target_may_be_modified") is True, repr(job))
+            verify_reset_bytes(da5.read_bytes(), OLD_SIG_DA0, "da5 after recovery")
+
+        print("=== restore an unsupported USB as ordinary FAT32 storage ===")
+        code, js, raw = api("POST", "/api/restore/preview",
+                            body={"device": str(da1)})
+        check("protected drive cannot be previewed for FAT32 restore",
+              code == 400 and da1.read_bytes() == expected1, raw[:400])
+        small_before = da0.read_bytes()
+        code, js, raw = api("POST", "/api/restore/preview",
+                            body={"device": str(da0)})
+        check("drive too small for FAT32 is refused before erase",
+              code == 400 and da0.read_bytes() == small_before, raw[:400])
+        code, js, raw = api("POST", "/api/restore/preview",
+                            body={"device": str(da6)})
+        check("FAT32 preview shows size and distinct typed confirmation",
+              code == 200 and js.get("size") == fat_target_size
+              and js.get("confirm") == "FORMAT da6", raw[:400])
+        if code != 200:
+            raise AbortSuite()
+        token = js["token"]
+        code, js, raw = api("POST", "/api/reset",
+                            body={"token": token, "confirm": "FORMAT da6"})
+        check("restore token cannot authorize an empty GPT reset",
+              code == 400 and da6.read_bytes().count(b"\xa7") == fat_target_size, raw[:400])
+        code, js, raw = api("POST", "/api/restore/preview",
+                            body={"device": str(da6)})
+        if code != 200:
+            raise AbortSuite()
+        code, js, raw = api("POST", "/api/restore",
+                            body={"token": js["token"], "confirm": "FORMAT da6"})
+        check("confirmed restore -> 202", code == 202, raw[:400])
+        if code != 202:
+            raise AbortSuite()
+        job = wait_job()
+        check("restore verifies full erase and the new FAT32 filesystem",
+              job.get("state") == "done" and job.get("mode") == "restore"
+              and job.get("verify") is True, repr(job))
+        restored = da6.read_bytes()
+        start, length = struct.unpack_from("<II", restored, 454)
+        check("MBR holds exactly one aligned FAT32 LBA partition",
+              restored[510:512] == b"\x55\xaa" and restored[450] == 0x0c
+              and restored[462:510] == bytes(48) and start == 2048
+              and length == fat_target_size // SECTOR - start, (start, length))
+        boot = restored[start * SECTOR:(start + 1) * SECTOR]
+        if len(boot) != SECTOR:
+            raise AbortSuite()
+        spc = boot[13]
+        reserved, = struct.unpack_from("<H", boot, 14)
+        fat_sectors, = struct.unpack_from("<I", boot, 36)
+        check("boot sector and its backup match, and FAT32 has valid geometry",
+              boot[82:90] == b"FAT32   " and boot[16] == 2 and spc > 0
+              and (length - reserved - 2 * fat_sectors) // spc >= 65525
+              and boot == restored[(start + 6) * SECTOR:(start + 7) * SECTOR])
+        fat1 = (start + reserved) * SECTOR
+        fat2 = fat1 + fat_sectors * SECTOR
+        root = fat2 + fat_sectors * SECTOR
+        check("both FATs match and only the root is allocated",
+              restored[fat1:fat2] == restored[fat2:root]
+              and struct.unpack_from("<I", restored, fat1 + 8)[0] >= 0x0ffffff8
+              and restored[fat1 + 12:fat2].count(0) == fat2 - fat1 - 12)
+        check("root is empty except for its volume label; gaps and data zeroed",
+              restored[root + 11] == 0x08
+              and restored[root + 32:].count(0) == len(restored) - root - 32
+              and restored[SECTOR:start * SECTOR].count(0) == (start - 1) * SECTOR)
+        fsck = shutil.which("fsck.fat")
+        if fsck:
+            volume = sb / "restored-fat32.img"
+            volume.write_bytes(restored[start * SECTOR:(start + length) * SECTOR])
+            result = subprocess.run([fsck, "-vn", str(volume)], text=True,
+                                    capture_output=True, timeout=12)
+            check("independent fsck.fat accepts the restored filesystem",
+                  result.returncode == 0, result.stdout + result.stderr)
+
         print("=== GPT geometry edge cases ===")
         for path, before in ((da2, too_small), (da4, unaligned)):
-            code, js, raw = api("POST", "/api/reset", body={
-                "device": str(path), "confirm": f"RESET {path.name}"})
-            check(f"invalid geometry ({len(before)} bytes) refused with 400",
-                  code == 400, raw[:400])
+            # Bad geometry may now refuse at preview (reset_start
+            # returns the preview result) or at final; a 202 would
+            # have to surface as a job error instead. All must leave
+            # the fixture untouched.
+            code, js, raw = reset_start(str(path), f"RESET {path.name}")
             if code == 202:
-                wait_job()
+                job = wait_job()
+                check(f"invalid geometry ({len(before)} bytes) job-errored",
+                      job.get("state") == "error", "job=%s" % (job,))
+            else:
+                check(f"invalid geometry ({len(before)} bytes) refused "
+                      f"at preview/final with 4xx",
+                      code in (400, 403, 409, 410, 413, 422), raw[:400])
             check(f"invalid geometry left {path.name} untouched",
                   path.read_bytes() == before)
-        code, js, raw = api("POST", "/api/reset", body={
-            "device": str(da3), "confirm": "RESET da3"})
+        code, js, raw = reset_start(str(da3), "RESET da3")
         check("68 sectors accepted for minimal empty GPT", code == 202, raw[:400])
         if code == 202:
             job = wait_job()

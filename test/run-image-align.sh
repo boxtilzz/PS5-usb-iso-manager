@@ -74,12 +74,23 @@ fi
 python3 - "$SB" "$PORT" "$KEY" <<'EOF'
 import json, sys, urllib.request
 sb, port, key = sys.argv[1], sys.argv[2], sys.argv[3]
-body = {"source": sb + "/images/part.img", "device": sb + "/dev/da0",
-        "confirm": "ERASE da0", "verify": True, "fill": True,
-        "uuid": "keep"}
+headers = {"Content-Type": "application/json", "X-UsbIsoKey": key}
+# Preview carries every flash option except confirm and returns the
+# bound token; the final call takes only {token, confirm}.
+preview_body = {"source": sb + "/images/part.img", "device": sb + "/dev/da0",
+                "verify": True, "fill": True, "uuid": "keep"}
+req = urllib.request.Request("http://127.0.0.1:%s/api/flash/preview" % port,
+    data=json.dumps(preview_body).encode(), headers=headers)
+with urllib.request.urlopen(req) as r:
+    assert r.status == 200, r.status
+    preview = json.loads(r.read().decode())
+token = preview.get("token")
+assert isinstance(token, str) and token, preview
+assert "da0" in str(preview.get("device")), preview
+assert preview.get("size") and preview.get("sector"), preview
+body = {"token": token, "confirm": "ERASE da0"}
 req = urllib.request.Request("http://127.0.0.1:%s/api/flash" % port,
-    data=json.dumps(body).encode(),
-    headers={"Content-Type": "application/json", "X-UsbIsoKey": key})
+    data=json.dumps(body).encode(), headers=headers)
 print(urllib.request.urlopen(req).status)
 EOF
 [ $? -eq 0 ] && ok "flash accepted" || { bad "flash request"; exit 1; }

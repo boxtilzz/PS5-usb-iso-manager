@@ -21,9 +21,12 @@ ELF   := ps5_iso_manager.elf
 
 SRCS := main.c api.c http.c flash.c image.c fat32.c scan.c log.c util.c sha256.c \
         platform_ps5.c download.c download_http.c update.c
-OBJS := $(addprefix $(BUILD)/,$(SRCS:.c=.o)) $(BUILD)/web_assets.o
 
 CFLAGS := -O2 -g -Wall -Wextra -Isrc -I$(BUILD)
+SRCS += download_torrent.c
+CFLAGS += -DETCHER_TORRENT
+OBJS := $(addprefix $(BUILD)/,$(SRCS:.c=.o)) $(BUILD)/web_assets.o
+
 include download_http.mk
 LDLIBS += -lSceSystemService -lSceUserService
 ifeq ($(DOWNLOAD_HTTP_BACKEND),curl)

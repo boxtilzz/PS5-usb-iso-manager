@@ -247,6 +247,38 @@ platform_media_size(const char *path, uint64_t *size, unsigned *sector) {
 }
 
 int
+platform_probe_media(const char *path, platform_media_probe_t *out) {
+  platform_media_info_t info;
+  const char           *ro;
+  int                   fd;
+  int                   rc;
+
+  if(!path || !out) {
+    return -EINVAL;
+  }
+  memset(out, 0, sizeof(*out));
+
+  /* Strictly O_RDONLY: scanning/inspection must never request write
+   * access or alter device state. */
+  rc = platform_open_media(path, 0, &fd, &info);
+  if(rc != 0) {
+    return rc;
+  }
+  close(fd);
+
+  out->info           = info;
+  out->identity_known = 1;
+  /* Test seam (host build only): simulate a platform's positive,
+   * read-only write-protection query.  Ordinary host files have no such
+   * query, so write_state stays UNKNOWN rather than claiming writable. */
+  ro = getenv("ETCHER_MEDIA_READ_ONLY");
+  out->write_state = (ro && *ro && strcmp(ro, "0"))
+                         ? PLATFORM_WRITE_READ_ONLY
+                         : PLATFORM_WRITE_UNKNOWN;
+  return 0;
+}
+
+int
 platform_unmount(const char *mountpoint) {
   const char *fail;
   const char *logp;
