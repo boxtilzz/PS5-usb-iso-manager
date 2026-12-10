@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>PS5 Etcher</title>
+<title>PS5 USB ISO Manager</title>
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -14,7 +14,7 @@
       <circle cx="8.5" cy="4.6" r="1" fill="currentColor"/>
       <circle cx="11.5" cy="4.6" r="1" fill="currentColor"/>
     </svg>
-    <span>PS5 <b>Etcher</b></span>
+    <span>PS5 <b>USB ISO Manager</b></span>
   </div>
   <div class="conn" id="conn"><span class="dot"></span><span id="conn-text">Connecting…</span></div>
 </header>
@@ -165,6 +165,31 @@
     <pre id="diag-out">Loading…</pre>
   </details>
 
+  <details class="card download">
+    <summary>Payload updates</summary>
+    <p id="update-current" class="hint"></p>
+    <p class="hint">Open the <a href="https://github.com/boxtilzz/PS5-usb-iso-manager/releases"
+      target="_blank" rel="noopener noreferrer">official GitHub releases</a> and copy the
+      new tag and the published <code>ps5_iso_manager.elf</code> SHA-256.</p>
+    <form id="update-form">
+      <label>Release tag
+        <input id="update-version" type="text" required maxlength="23"
+               placeholder="v0.2.1" spellcheck="false" autocomplete="off">
+      </label>
+      <label>ELF SHA-256
+        <input id="update-sha" type="text" required maxlength="64"
+               pattern="[0-9a-fA-F]{64}" spellcheck="false" autocomplete="off">
+      </label>
+      <div class="diag-actions">
+        <button id="update-install" class="btn small" disabled>Install update</button>
+        <button id="update-restart" type="button" class="btn small" hidden>Restart via elfldr</button>
+        <button id="update-stop" type="button" class="btn small" hidden>Stop for manual relaunch</button>
+      </div>
+    </form>
+    <p id="update-status" class="hint" role="status"></p>
+    <p id="update-error" class="hint" role="alert"></p>
+  </details>
+
   <p class="foot">A raw write destroys all data on the target drive. After
   flashing, the console may ask to reformat the USB drive - that is expected.
   The UI is served over plain HTTP with no TLS: only use it on a trusted
@@ -192,7 +217,7 @@
     (or the fixed key supplied with <span class="mono">--key</span>). It is
     not written to the log or Diagnostics, and it is different for every
     run unless <span class="mono">--key</span> is used. It is sent only in
-    the <span class="mono">X-Etcher-Key</span> header, over plain HTTP -
+    the <span class="mono">X-UsbIsoKey</span> header, over plain HTTP -
     so only unlock on a trusted LAN or loopback.</p>
     <input id="k-input" autocomplete="off" spellcheck="false">
     <div class="modal-actions">

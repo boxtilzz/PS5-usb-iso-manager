@@ -1,0 +1,46 @@
+#   PS5 Etcher - torrent backend build/bootstrap
+#
+#   This file is torrent-specific and deliberately separate from the shared
+#   Makefiles (which this backend does not modify).
+#
+#   Integration into the payload build:
+#       CFLAGS += -DETCHER_TORRENT
+#       SRCS   += download_torrent.c
+#   (download.c already calls download_torrent() under ETCHER_TORRENT.)
+#
+#   make -f Makefile.torrent            -> host test driver
+#   make -f Makefile.torrent check      -> end-to-end tracker/peer tests
+#   make -f Makefile.torrent ps5        -> cross-compile the backend object
+#   make -f Makefile.torrent clean
+#
+#   Copyright (C) 2026
+#   SPDX-License-Identifier: GPL-3.0-or-later
+
+HOST_CC ?= cc
+PS5_SDK ?= /opt/ps5-payload-sdk
+PS5_CC  := $(PS5_SDK)/bin/prospero-clang
+BUILD   := build-torrent
+
+HOST_CFLAGS := -O2 -g -Wall -Wextra -Wno-unused-parameter -D_GNU_SOURCE -Isrc
+PS5_CFLAGS  := -O2 -g -Wall -Wextra -Wno-unused-parameter -Isrc
+
+.PHONY: all check ps5 clean
+
+all: $(BUILD)/torrent-test
+
+$(BUILD):
+	mkdir -p $(BUILD)
+
+$(BUILD)/torrent-test: src/download_torrent.c test/torrent/torrent_test.c | $(BUILD)
+	$(HOST_CC) $(HOST_CFLAGS) -o $@ $^
+
+ps5: $(BUILD)/download_torrent.ps5.o
+
+$(BUILD)/download_torrent.ps5.o: src/download_torrent.c | $(BUILD)
+	$(PS5_CC) $(PS5_CFLAGS) -c -o $@ $<
+
+check: $(BUILD)/torrent-test
+	python3 test/torrent/run_torrent_test.py $(BUILD)/torrent-test
+
+clean:
+	rm -rf $(BUILD)

@@ -384,7 +384,7 @@ def api(method, path, body=None, timeout=15):
     if body is not None:
         data = json.dumps(body).encode()
         headers["Content-Type"] = "application/json"
-    headers["X-Etcher-Key"] = KEY
+    headers["X-UsbIsoKey"] = KEY
     req = urllib.request.Request(API_BASE + path, data=data,
                                  headers=headers, method=method)
     try:

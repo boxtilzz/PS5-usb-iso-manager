@@ -1,7 +1,7 @@
 #   PS5 Etcher - build for a jailbroken PS5
 #
 #   export PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk
-#   make                     -> ps5_etcher.elf
+#   make                     -> ps5_iso_manager.elf
 #   make test                -> send to the console via an ELF loader
 #
 #   Copyright (C) 2026
@@ -17,14 +17,15 @@ $(error PS5_PAYLOAD_SDK is undefined (export PS5_PAYLOAD_SDK=/opt/ps5-payload-sd
 endif
 
 BUILD := build
-ELF   := ps5_etcher.elf
+ELF   := ps5_iso_manager.elf
 
 SRCS := main.c api.c http.c flash.c image.c fat32.c scan.c log.c util.c sha256.c \
-        platform_ps5.c download.c download_http.c
+        platform_ps5.c download.c download_http.c update.c
 OBJS := $(addprefix $(BUILD)/,$(SRCS:.c=.o)) $(BUILD)/web_assets.o
 
 CFLAGS := -O2 -g -Wall -Wextra -Isrc -I$(BUILD)
 include download_http.mk
+LDLIBS += -lSceSystemService -lSceUserService
 ifeq ($(DOWNLOAD_HTTP_BACKEND),curl)
 CFLAGS += $(DOWNLOAD_HTTP_PS5_CURL_CFLAGS)
 LDLIBS += $(DOWNLOAD_HTTP_PS5_CURL_LDLIBS)

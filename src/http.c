@@ -148,6 +148,9 @@ find_header_ci(const char *buf, const char *name, const char **out) {
 
   while((p = strstr(p, "\r\n"))) {
     p += 2;
+    if(p[0] == '\r' && p[1] == '\n') {
+      break;
+    }
     size_t i;
     for(i = 0; i < nl; i++) {
       char a = name[i];
@@ -168,7 +171,24 @@ find_header_ci(const char *buf, const char *name, const char **out) {
 }
 
 static void
-handle_conn(int cfd, http_handler_t h) {
+copy_header(const char *buf, const char *name, char *out, size_t cap) {
+  const char *p;
+  if(find_header_ci(buf, name, &p) != 0) {
+    return;
+  }
+  p += strspn(p, " \t");
+  size_t n = strcspn(p, "\r\n");
+  while(n && (p[n - 1] == ' ' || p[n - 1] == '\t')) {
+    n--;
+  }
+  if(n < cap) {
+    memcpy(out, p, n);
+    out[n] = '\0';
+  }
+}
+
+static void
+handle_conn(int cfd, int loopback_peer, http_handler_t h) {
   char          buf[HDR_LIMIT];
   size_t        len = 0;
   http_req_t    req;
@@ -177,6 +197,7 @@ handle_conn(int cfd, http_handler_t h) {
 
   memset(&req, 0, sizeof(req));
   req.fd = cfd;
+  req.loopback_peer = loopback_peer;
 
   struct timeval tv = {5, 0};
   setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -220,21 +241,12 @@ handle_conn(int cfd, http_handler_t h) {
   {
     const char *p = NULL;
     size_t      cl = 0;
-    const char *kp = NULL;
-
-    if(find_header_ci(buf, "x-etcher-key:", &kp) == 0) {
-      while(*kp == ' ') {
-        kp++;
-      }
-      size_t kl = strcspn(kp, "\r\n");
-      while(kl > 0 && (kp[kl - 1] == ' ' || kp[kl - 1] == '\t')) {
-        kl--;
-      }
-      if(kl >= sizeof(req.key)) {
-        kl = sizeof(req.key) - 1;
-      }
-      memcpy(req.key, kp, kl);
-      req.key[kl] = '\0';
+    copy_header(buf, "x-usbisokey:", req.key, sizeof(req.key));
+    if(loopback_peer) {
+      char local[8] = "";
+      copy_header(buf, "host:", req.host, sizeof(req.host));
+      copy_header(buf, "x-usbiso-local:", local, sizeof(local));
+      req.local_ui = !strcmp(local, "1");
     }
 
     if(find_header_ci(buf, "content-length:", &p) == 0) {
@@ -287,7 +299,9 @@ http_serve_forever(int lfd, http_handler_t h) {
   setsockopt(lfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
   while(!http_should_stop()) {
-    int cfd = accept(lfd, NULL, NULL);
+    struct sockaddr_in peer = {0};
+    socklen_t peer_len = sizeof(peer);
+    int cfd = accept(lfd, (struct sockaddr *)&peer, &peer_len);
 
     if(cfd < 0) {
       if(errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
@@ -296,7 +310,8 @@ http_serve_forever(int lfd, http_handler_t h) {
       break;
     }
 
-    handle_conn(cfd, h);
+    handle_conn(cfd, peer.sin_family == AF_INET &&
+                     peer.sin_addr.s_addr == htonl(INADDR_LOOPBACK), h);
     close(cfd);
   }
 

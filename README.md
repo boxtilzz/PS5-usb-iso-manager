@@ -1,6 +1,6 @@
-# PS5 Etcher
+# PS5 USB ISO Manager
 
-An Etcher-style drive flashing tool for jailbroken PlayStation 5 consoles,
+A USB-drive flashing tool for jailbroken PlayStation 5 consoles,
 built as a payload with the [ps5-payload-sdk](https://github.com/ps5-payload-dev/sdk).
 
 It turns a PS5 into a recovery-media writer: open its web UI from any browser
@@ -13,7 +13,7 @@ read-back verification when *Verify after write* is on.
 
 ## What it does
 
-**Image mode (raw flash, like balenaEtcher)**
+**Image mode (raw flash)**
 
 - scans USB sticks and `/data` for `.iso`, `.img`, `.dmg`, `.raw` files
 - raw-writes the image sector-by-sector to a whole USB disk (`/dev/daN`)
@@ -57,7 +57,7 @@ read-back verification when *Verify after write* is on.
 ### One honest limitation
 
 No software can change the *physical* capacity a USB stick reports to the
-host. With *Random-fill* on (the default), PS5 Etcher overwrites the
+host. With *Random-fill* on (the default), USB ISO Manager overwrites the
 leftover space with filler data and exposes it as nothing — no filesystem,
 no drive letter, no recoverable files. Anyone can repartition the stick;
 nothing can be *used* or *recovered* from it without doing so. (With fill
@@ -82,7 +82,7 @@ $ sudo apt-get install clang-18 lld-18 wget python3
 $ wget https://github.com/ps5-payload-dev/sdk/releases/latest/download/ps5-payload-sdk.zip
 $ sudo unzip -d /opt ps5-payload-sdk.zip
 $ export PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk
-$ make                      # -> ps5_etcher.elf
+$ make                      # -> ps5_iso_manager.elf
 ```
 
 The default PS5 download transport uses the SDK's native networking and
@@ -99,31 +99,40 @@ build host; it does not require any additional app on the console.
 
 **Option A — ELF loader (elfldr on port 9021)**
 
+In a compatible sender, use the direct `ps5_iso_manager.elf` asset from the
+[GitHub release](https://github.com/boxtilzz/PS5-usb-iso-manager/releases/latest).
+You do not need the ZIP or a PC to use a phone sender.
+
 ```console
 $ export PS5_HOST=<ps5-ip>; export PS5_PORT=9021
-$ make test                 # sends ps5_etcher.elf to the console
+$ make test                 # sends ps5_iso_manager.elf to the console
 ```
 
-A toast appears on the PS5 with the URL and a per-run **access key**
-(64 hex characters), e.g. `http://192.168.1.50:50000/` + `key: 9f2c…`.
-That on-screen notification is the only place the per-run key is shown —
-it is deliberately not written to the log ring / Diagnostics. The UI asks
-for that key on first use and stores it in the browser (`localStorage` for
-that origin on that device), then sends it only in the `X-Etcher-Key`
-header (never in the URL or request body).
+Once the server binds, the payload asks the PS5's native browser to open
+`http://127.0.0.1:<port>/` using the same system-browser call as the
+[SDK browser sample](https://github.com/ps5-payload-dev/sdk/tree/master/samples/browser).
+The console-local browser unlocks automatically. If the system browser
+doesn't open, use the URL and per-run **access key** in the PS5
+notification to connect from a phone on the same trusted network
+(unless you started the payload with `--bind localhost`). The key is
+never put in a URL or the diagnostic log.
 
 **Option B — ps5-payload-websrv homebrew launcher**
 
+Extract the contents of `PS5ISOManager.zip` into `/data/homebrew`. It contains
+the documented launcher layout:
+
 ```console
-$ ftp> put ps5_etcher.elf  /data/homebrew/PS5Etcher/eboot.elf
-$ ftp> put homebrew.js     /data/homebrew/PS5Etcher/homebrew.js
-$ ftp> put icon0.png       /data/homebrew/PS5Etcher/sce_sys/icon0.png
+$ ftp> put ps5_iso_manager.elf  /data/homebrew/PS5ISOManager/eboot.elf
+$ ftp> put homebrew.js     /data/homebrew/PS5ISOManager/homebrew.js
+$ ftp> put icon0.png       /data/homebrew/PS5ISOManager/sce_sys/icon0.png
 ```
 
-Launch "PS5 Etcher" from the websrv UI; it opens the flashing page.
+Select **PS5 USB ISO Manager** in websrv. Its `homebrew.js` launches `eboot.elf`
+as a daemon; the ELF opens the PS5 browser after binding.
 
-**Option C — any payload manager** that can POST ELF files to an
-`/elfldr` endpoint.
+**Option C — another payload manager:** use `ps5_iso_manager.elf` as a raw ELF
+with any manager that supports your installed loader and SDK payloads.
 
 Port defaults to **50000**; change with `--port N` (argv is honoured by
 loaders that pass arguments).
@@ -131,7 +140,7 @@ loaders that pass arguments).
 CLI options:
 
 ```console
-ps5_etcher [--port N] [--key HEX] [--bind all|localhost]
+ps5_iso_manager [--port N] [--key HEX] [--bind all|localhost] [--no-browser]
 ```
 
 - `--key` sets a fixed access key instead of the random per-run one.
@@ -141,9 +150,10 @@ ps5_etcher [--port N] [--key HEX] [--bind all|localhost]
   the device running the payload (e.g. the console's own browser, or an
   SSH tunnel that terminates on that same host); the default is `all`
   (all interfaces) so a phone/PC on the LAN can reach the UI.
+- `--no-browser` leaves the server running without opening the native browser.
 
 > **Plain HTTP — trusted LAN or loopback only.** The server has no TLS:
-> the UI, the image/drive listings and the `X-Etcher-Key` header all cross
+> the UI, the image/drive listings and the `X-UsbIsoKey` header all cross
 > the network unencrypted, so anyone able to observe LAN traffic can read
 > the key (and anyone with the key can flash/cancel). Only run with the
 > default `--bind all` on a trusted, isolated LAN, never port-forward it
@@ -152,6 +162,22 @@ ps5_etcher [--port N] [--key HEX] [--bind all|localhost]
 > device as the payload.
 
 ## Using the UI
+
+### Update the payload
+
+Open **Payload updates**. Get the new release tag and the
+`ps5_iso_manager.elf` SHA-256 from the official release notes. The updater
+fetches that tagged asset from this project's GitHub repository and checks
+it before replacing `/data/homebrew/PS5ISOManager/eboot.elf`. It does not
+replace the running process or interrupt another job.
+
+Once installed, use **Restart via elfldr** if the official loader is
+listening on the console's loopback port 9021. The current listener is
+closed before handing the local file to elfldr. If you use another
+loader, choose **Stop for manual relaunch**, then load that file with a
+compatible manager or send the new release's direct ELF again. A websrv
+installation keeps its icon and launcher script; the updater replaces
+only `eboot.elf`.
 
 ### Download an image on the console
 
@@ -164,15 +190,15 @@ for a newer release, pick its USB installer from the
 **Custom Linux image URL**. Each flash writes one installer per USB stick.
 
 Open **Publisher checksums** and paste either the matching SHA-256 or the
-whole checksum file. Etcher selects the line for the displayed filename
+whole checksum file. USB ISO Manager selects the line for the displayed filename
 and checks the image before adding it to the console library. Use
 **Checksum signature** and the publisher's guide to authenticate the
-manifest independently when needed; Etcher compares the hash you supply.
+manifest independently when needed; USB ISO Manager compares the hash you supply.
 
 In **Choose image**, open **Download an image on the PS5**. Paste a direct
 HTTP(S) link from a distribution's mirror, enter an image name such as
 `debian.iso`, and optionally enter the publisher's SHA-256. The payload
-downloads the file into `/data/PS5EtcherDownloads`; the browser only controls
+downloads the file into `/data/PS5ISOManagerDownloads`; the browser only controls
 the job. A completed file appears in **Choose image**, ready to select for a
 separate flash job. You can cancel an active download. Failed downloads and
 checksum mismatches are not added to the image list.
@@ -189,7 +215,7 @@ For **PC recovery**, use a Linux live/rescue image the publisher marks as
 USB-bootable when written raw (for example, an ISOHybrid image compatible with
 the PC's architecture and boot mode). Verify the image against the
 publisher's independently obtained signed checksums. Select **Clean Linux
-recovery USB**: Etcher overwrites every addressable sector of the USB
+recovery USB**: USB ISO Manager overwrites every addressable sector of the USB
 first, writes the image with its layout and IDs intact, and reads back
 both the image and the unused-space filler. This preset requires an
 expected SHA-256; it reuses the reference already matched for the most
@@ -264,14 +290,16 @@ hardware serial or reach areas hidden by the USB controller.
 
 ## Safety model
 
-- every `/api/*` call requires the per-run access key, accepted **only**
-  in the `X-Etcher-Key` header; static UI assets are public. URL
+- drive, download, and update API calls require the per-run access key, accepted **only**
+  in the `X-UsbIsoKey` header; static UI assets are public. URL
   credentials (`?key=…`) and request-body credentials (`"key": …`) are
   retired and rejected with 401, so the key does not end up in URLs,
   browser history or request logs
 - the per-run key is 256 bits from the OS CSPRNG (Linux `getrandom()`,
   PS5/FreeBSD `arc4random_buf()`, `/dev/urandom` fallback), shown only in
-  the on-screen startup notification (or set fixed with `--key`), and
+  the on-screen startup notification for LAN clients (or set fixed
+  with `--key`). The native browser can obtain it only on a loopback
+  connection with the literal loopback Host and a same-origin request, and
   never written to the log/Diagnostics; if no CSPRNG entropy is
   available the payload fails closed and does not serve the API
 - transport is plain HTTP with no TLS, and the default bind is all
@@ -332,7 +360,7 @@ hardware serial or reach areas hidden by the USB controller.
 - `src/flash.c` — job engine: unmount → random fill → patched write →
   seal → verify, with progress/speed/ETA and cancellation
 - `src/http.c`, `src/api.c`, `web/` — the built-in HTTP server and
-  single-page Etcher UI (embedded into the ELF at build time)
+  single-page web UI (embedded into the ELF at build time)
 
 ## Tests
 
@@ -354,7 +382,7 @@ zero-filled PUP cluster tail, exact random-fill verification, SHA-256
 mismatch refusal with an untouched drive, malformed optional SHA-256
 rejected upfront (HTTP 400, no job started, drive untouched), `fill=off`
 leaving unused space alone, and the safety refusals — including that the
-access key is accepted only via the `X-Etcher-Key` header (URL and
+access key is accepted only via the `X-UsbIsoKey` header (URL and
 request-body credentials get 401) and that a wrong `ERASE …` confirmation
 is refused with an untouched drive while the correct one is accepted.
 The suite also runs under AddressSanitizer (`test/run-asan.sh`).

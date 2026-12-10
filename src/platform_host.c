@@ -1,4 +1,4 @@
-/* PS5 Etcher - host platform implementation for tests/demo
+/* PS5 USB ISO Manager - host platform implementation for tests/demo
  * Copyright (C) 2026
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
@@ -9,13 +9,19 @@
 #include "log.h"
 #include "util.h"
 
+#include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 static const char *
@@ -274,6 +280,229 @@ platform_sync(void) {
 void
 platform_notify(const char *msg) {
   fprintf(stderr, "[notify] %s\n", msg);
+}
+
+int
+platform_open_browser(const char *url) {
+  /* Headless host build: never spawn a browser (no xdg-open etc.).
+   * main() only calls this on PS5 anyway; report unsupported. */
+  (void)url;
+  return -1;
+}
+
+int
+platform_prepare_update_restart(char *err, size_t errlen) {
+  /* Host stub: refuse without connecting anywhere.  A restart via
+   * elfldr is PS5-only; the caller keeps serving when this fails. */
+  if(err && errlen) {
+    snprintf(err, errlen,
+             "elfldr restart is available only on PS5 (host build)");
+  }
+  return -1;
+}
+
+/* Bounded loopback connect (5s), shared shape with platform_ps5.c.
+ * Returns a blocking socket or -1 with errno preserved from the
+ * connect/poll failure. */
+static int
+elfldr_connect(int loader_port) {
+  struct sockaddr_in addr;
+  struct pollfd      pfd;
+  int                fd;
+  int                flags;
+  int                rc;
+
+  fd = socket(AF_INET, SOCK_STREAM, 0);
+  if(fd < 0) {
+    return -1;
+  }
+
+  memset(&addr, 0, sizeof(addr));
+  addr.sin_family      = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port        = htons((uint16_t)loader_port);
+
+  flags = fcntl(fd, F_GETFL, 0);
+  if(flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+    int e = errno;
+    close(fd);
+    errno = e;
+    return -1;
+  }
+
+  rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+  if(rc != 0 && errno == EINPROGRESS) {
+    pfd.fd      = fd;
+    pfd.events  = POLLOUT;
+    pfd.revents = 0;
+    rc          = poll(&pfd, 1, 5000);
+    if(rc == 0) {
+      close(fd);
+      errno = ETIMEDOUT;
+      return -1;
+    }
+    if(rc < 0) {
+      int e = errno;
+      close(fd);
+      errno = e;
+      return -1;
+    }
+    {
+      int soerr = 0;
+      socklen_t sl = sizeof(soerr);
+
+      if(getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &sl) != 0 ||
+         soerr != 0) {
+        int e = soerr ? soerr : errno;
+        close(fd);
+        errno = e;
+        return -1;
+      }
+    }
+    rc = 0;
+  }
+  if(rc != 0) {
+    int e = errno;
+    close(fd);
+    errno = e;
+    return -1;
+  }
+
+  if(fcntl(fd, F_SETFL, flags) < 0) {
+    int e = errno;
+    close(fd);
+    errno = e;
+    return -1;
+  }
+  return fd;
+}
+
+static int
+elfldr_send_all(int fd, const char *buf, size_t len) {
+  size_t off = 0;
+
+  while(off < len) {
+#ifdef MSG_NOSIGNAL
+    ssize_t n = send(fd, buf + off, len - off, MSG_NOSIGNAL);
+#else
+    ssize_t n = send(fd, buf + off, len - off, 0);
+#endif
+    if(n < 0) {
+      if(errno == EINTR) {
+        continue;
+      }
+      return -1;
+    }
+    if(n == 0) {
+      return -1;
+    }
+    off += (size_t)n;
+  }
+  return 0;
+}
+
+/* Wait for elfldr to close after a successful submit.  Returns 0 only
+ * on a clean EOF with no bytes received (elfldr sends nothing on
+ * success); any error text, socket error or the absolute 5s deadline
+ * is -1.  A poll deadline is used rather than relying on SO_RCVTIMEO
+ * alone, so EINTR retries cannot stretch the wait. */
+static int
+elfldr_wait_eof(int fd) {
+  struct timespec deadline;
+
+  if(clock_gettime(CLOCK_MONOTONIC, &deadline) != 0) {
+    return -1;
+  }
+  deadline.tv_sec += 5;
+
+  for(;;) {
+    struct timespec now;
+    struct pollfd   pfd;
+    long            remaining_ms;
+    char            resp[64];
+    ssize_t         n;
+    int             rc;
+
+    if(clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+      return -1;
+    }
+    remaining_ms = (long)(deadline.tv_sec - now.tv_sec) * 1000 +
+                   (deadline.tv_nsec - now.tv_nsec) / 1000000;
+    if(remaining_ms <= 0) {
+      return -1;
+    }
+
+    pfd.fd      = fd;
+    pfd.events  = POLLIN;
+    pfd.revents = 0;
+    rc          = poll(&pfd, 1, (int)remaining_ms);
+    if(rc == 0) {
+      return -1;
+    }
+    if(rc < 0) {
+      if(errno == EINTR) {
+        continue;
+      }
+      return -1;
+    }
+    if(pfd.revents & POLLNVAL) {
+      return -1;
+    }
+    if(pfd.revents & (POLLIN | POLLHUP | POLLERR)) {
+      n = recv(fd, resp, sizeof(resp), 0);
+      if(n > 0) {
+        return -1; /* elfldr error text */
+      }
+      if(n == 0) {
+        return 0;
+      }
+      if(errno == EINTR) {
+        continue;
+      }
+      return -1;
+    }
+  }
+}
+
+int
+platform_submit_elfldr_restart(int loader_port, int port, int loopback,
+                               int no_browser) {
+  /* No prepared socket exists on the host (prepare always refuses), so
+   * this always makes a fresh connection.  It is exercised directly by
+   * host tests against a fake elfldr; main() never calls it off-PS5. */
+  char           uri[512];
+  struct timeval tv = {5, 0};
+  int            fd;
+
+  if(loader_port <= 0 || loader_port > 65535 ||
+     platform_build_elfldr_restart_uri(uri, sizeof(uri), port, loopback,
+                                       no_browser) != 0) {
+    return -1;
+  }
+
+  fd = elfldr_connect(loader_port);
+  if(fd < 0) {
+    return -1;
+  }
+  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+  if(elfldr_send_all(fd, uri, strlen(uri)) != 0 ||
+     elfldr_send_all(fd, "\n", 1) != 0) {
+    close(fd);
+    return -1;
+  }
+  shutdown(fd, SHUT_WR);
+
+  /* elfldr sends nothing on success and closes; error text means the
+   * URI/file could not be read.  Wait bounded for that EOF. */
+  if(elfldr_wait_eof(fd) != 0) {
+    close(fd);
+    return -1;
+  }
+
+  close(fd);
+  return 0;
 }
 
 void

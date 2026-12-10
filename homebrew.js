@@ -1,8 +1,16 @@
-/* PS5 Etcher - websrv homebrew launcher integration.
- * When launched from ps5-payload-websrv, jump straight to the UI. */
-(function () {
-  "use strict";
-  var port = 50000;
-  var host = window.location.hostname || "localhost";
-  window.location.href = "http://" + host + ":" + port + "/";
-})();
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* ps5-payload-websrv loads this extension and calls main(). */
+async function main() {
+  return {
+    mainText: "PS5 USB ISO Manager",
+    secondaryText: "Open the USB and Linux recovery manager",
+    onclick: async function () {
+      return {
+        path: window.workingDir + "/eboot.elf",
+        cwd: window.workingDir,
+        args: ["eboot.elf"],
+        daemon: true
+      };
+    }
+  };
+}

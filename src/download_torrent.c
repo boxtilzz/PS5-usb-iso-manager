@@ -12,10 +12,14 @@
  *     SRCS   += download_torrent.c
  * Nothing else is required; this file does not call download_http().
  *
- * Supported: local .torrent, plain-HTTP .torrent URL, magnet links with
- * trackers (HTTP), metadata exchange (BEP 9), and the peer wire protocol.
- * HTTPS trackers / web seeds are skipped because the payload SDK has no
- * TLS library (only the unheadered proprietary libSceSsl.so).
+ * Supported: local .torrent, plain-HTTP .torrent URL, HTTP trackers,
+ * mainline DHT peer discovery (BEP 5), magnet links with metadata
+ * exchange (BEP 9), multi-file image selection, and the peer wire
+ * protocol with per-piece SHA-1 validation.
+ * Not supported: HTTPS trackers/web seeds (the SDK has no TLS headers,
+ * only the unheadered proprietary libSceSsl.so), UDP trackers, and
+ * BitTorrent v2-only metadata.
+ * Tests: make -f Makefile.torrent check
  */
 
 #include "download_transport.h"
@@ -59,13 +63,19 @@
 #define TOR_MAX_MSG           (4u * 1024 * 1024)
 #define TOR_BLOCK             16384
 #define TOR_MAX_PENDING       16
-#define TOR_CONNECT_TIMEOUT   15000
-#define TOR_IO_TIMEOUT        30000
-#define TOR_META_TIMEOUT     60000
-#define TOR_HANDSHAKE_TIMEOUT 15000
+#define TOR_CONNECT_TIMEOUT   10000
+#define TOR_IO_TIMEOUT        20000
+#define TOR_META_TIMEOUT     30000
+#define TOR_HANDSHAKE_TIMEOUT 5000
 
 #define TOR_EXT_HANDSHAKE 0
 #define TOR_OUR_UT_METADATA 1
+
+#ifdef TORRENT_DEBUG
+#define TDBG(...)   do {     fprintf(stderr, "[torrent] " __VA_ARGS__);     fputc('\n', stderr);   } while(0)
+#else
+#define TDBG(...) do { } while(0)
+#endif
 
 /* ------------------------------------------------------------------ */
 /* small helpers                                                       */
@@ -879,8 +889,11 @@ meta_parse_info(tor_meta *m, bnode *info, char *err, size_t errlen) {
       }
       f->length = (uint64_t)flen->ival;
       f->offset = offset;
+      /* BEP 47 padding ("p") and symlink ("l") entries are never image
+       * candidates. */
       f->is_pad = attr && attr->type == BN_STR &&
-                  memchr(attr->s, 'p', attr->slen) != NULL;
+                  (memchr(attr->s, 'p', attr->slen) != NULL ||
+                   memchr(attr->s, 'l', attr->slen) != NULL);
       if(offset + f->length < offset) {
         set_err(err, errlen, "Torrent file sizes overflow");
         return -1;
@@ -1010,7 +1023,7 @@ magnet_parse(const char *uri, magnet_info *out, char *err, size_t errlen) {
       size_t klen = (size_t)(eq - p);
       const char *val = eq + 1;
       size_t vlen = part - klen - 1;
-      char dec[2048];
+      char dec[2048] = "";
 
       if(klen == 2 && !strncmp(p, "xt", 2)) {
         percent_decode(val, vlen, dec, sizeof(dec));
@@ -1027,7 +1040,7 @@ magnet_parse(const char *uri, magnet_info *out, char *err, size_t errlen) {
         percent_decode(val, vlen, dec, sizeof(dec));
         safe_display_name((const unsigned char *)dec, strlen(dec),
                           out->display_name, sizeof(out->display_name));
-      } else if(klen == 2 && !strncmp(p, "tr", 2)) {
+      } else if(klen >= 2 && !strncmp(p, "tr", 2)) {
         if(out->ntrackers < TOR_MAX_TRACKERS) {
           percent_decode(val, vlen, out->trackers[out->ntrackers],
                          TOR_MAX_TRACKER_URL);
@@ -1400,25 +1413,55 @@ url_parse(const char *url, parsed_url *u, char *err, size_t errlen) {
     set_err(err, errlen, "Invalid URL host");
     return -1;
   }
-  const char *colon = memchr(host, ':', hostlen);
-  if(colon) {
-    size_t hl = (size_t)(colon - host);
+  if(memchr(host, '@', hostlen)) {
+    set_err(err, errlen, "URL credentials are not supported");
+    return -1;
+  }
+  const char *portstr = NULL;
+  size_t portlen = 0;
+  if(host[0] == '[') {
+    const char *close = memchr(host, ']', hostlen);
+    if(!close) {
+      set_err(err, errlen, "Invalid IPv6 URL host");
+      return -1;
+    }
+    size_t hl = (size_t)(close - host - 1);
+    if(hl == 0 || hl >= sizeof(u->host)) {
+      set_err(err, errlen, "Invalid URL host");
+      return -1;
+    }
+    memcpy(u->host, host + 1, hl);
+    u->host[hl] = '\0';
+    if(close + 1 < host + hostlen) {
+      if(close[1] != ':') {
+        set_err(err, errlen, "Invalid URL port");
+        return -1;
+      }
+      portstr = close + 2;
+      portlen = hostlen - (size_t)(portstr - host);
+    }
+  } else {
+    const char *colon = memchr(host, ':', hostlen);
+    size_t hl = colon ? (size_t)(colon - host) : hostlen;
     if(hl == 0 || hl >= sizeof(u->host)) {
       set_err(err, errlen, "Invalid URL host");
       return -1;
     }
     memcpy(u->host, host, hl);
     u->host[hl] = '\0';
-    size_t pl = hostlen - hl - 1;
-    if(pl == 0 || pl >= sizeof(u->port)) {
+    if(colon) {
+      portstr = colon + 1;
+      portlen = hostlen - hl - 1;
+    }
+  }
+  if(portstr) {
+    if(portlen == 0 || portlen >= sizeof(u->port)) {
       set_err(err, errlen, "Invalid URL port");
       return -1;
     }
-    memcpy(u->port, colon + 1, pl);
-    u->port[pl] = '\0';
+    memcpy(u->port, portstr, portlen);
+    u->port[portlen] = '\0';
   } else {
-    memcpy(u->host, host, hostlen);
-    u->host[hostlen] = '\0';
     snprintf(u->port, sizeof(u->port), "%d",
              !strcmp(u->scheme, "https") ? 443 : 80);
   }
@@ -1471,7 +1514,7 @@ http_get(dl_ctx *c, const char *url, size_t max, membuf *out, char *err,
   int n = snprintf(req, sizeof(req),
                    "GET %s HTTP/1.1\r\n"
                    "Host: %s%s%s\r\n"
-                   "User-Agent: PS5Etcher/0.1\r\n"
+                   "User-Agent: PS5ISOManager/0.2\r\n"
                    "Accept: */*\r\n"
                    "Connection: close\r\n"
                    "\r\n",
@@ -1525,7 +1568,7 @@ http_get(dl_ctx *c, const char *url, size_t max, membuf *out, char *err,
 
   if(status == 301 || status == 302 || status == 303 || status == 307 ||
      status == 308) {
-    char next[2048];
+    char next[4096];
     if(!location[0]) {
       set_err(err, errlen, "HTTP redirect without Location");
       goto done;
@@ -1602,6 +1645,10 @@ http_get(dl_ctx *c, const char *url, size_t max, membuf *out, char *err,
   } else {
     for(;;) {
       if(rb_fill(&r, deadline, c) != 0) {
+        if(c->cancelled) {
+          set_err(err, errlen, "Download cancelled");
+          goto done;
+        }
         break;
       }
       size_t avail = r.len - r.pos;
@@ -1754,6 +1801,381 @@ peer_format(const peer_addr *p, char *out, size_t outsz) {
     port = ntohs(a->sin6_port);
   }
   snprintf(out, outsz, "%s:%u", host, port);
+}
+
+/* ------------------------------------------------------------------ */
+/* minimal mainline DHT (BEP 5) - IPv4, get_peers only                  */
+/* ------------------------------------------------------------------ */
+
+#define DHT_MAX_NODES 256
+#define DHT_MAX_QUERIES 40
+#define DHT_QUERY_TIMEOUT 1200
+#define DHT_MAX_CONSEC_TIMEOUT 6
+#define DHT_DEFAULT_BOOTSTRAP \
+  "router.bittorrent.com:6881,dht.transmissionbt.com:6881," \
+  "router.utorrent.com:6881"
+
+typedef struct {
+  struct sockaddr_in addr;
+  unsigned char id[20];
+  int have_id;
+  int queried;
+} dht_node;
+
+typedef struct {
+  int fd;
+  unsigned char id[20];
+  dht_node nodes[DHT_MAX_NODES];
+  int count;
+  unsigned short tx;
+  dl_ctx *dl;
+} dht_ctx;
+
+static int
+bn_str_eq(const bnode *n, const char *s) {
+  size_t l = strlen(s);
+  return n && n->type == BN_STR && n->slen == l && memcmp(n->s, s, l) == 0;
+}
+
+static int
+dht_dist_cmp(const unsigned char *a, const unsigned char *b,
+             const unsigned char *target) {
+  for(int i = 0; i < 20; i++) {
+    unsigned char x = a[i] ^ target[i];
+    unsigned char y = b[i] ^ target[i];
+    if(x != y) {
+      return x < y ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
+static int
+dht_same_addr(const struct sockaddr_in *a, const struct sockaddr_in *b) {
+  return a->sin_addr.s_addr == b->sin_addr.s_addr &&
+         a->sin_port == b->sin_port;
+}
+
+static void
+dht_add_node(dht_ctx *d, const unsigned char *id,
+             const struct sockaddr_in *addr, const unsigned char *target) {
+  for(int i = 0; i < d->count; i++) {
+    if(dht_same_addr(&d->nodes[i].addr, addr)) {
+      if(!d->nodes[i].have_id && id) {
+        memcpy(d->nodes[i].id, id, 20);
+        d->nodes[i].have_id = 1;
+      }
+      return;
+    }
+  }
+  if(d->count < DHT_MAX_NODES) {
+    dht_node *n = &d->nodes[d->count++];
+    memset(n, 0, sizeof(*n));
+    n->addr = *addr;
+    if(id) {
+      memcpy(n->id, id, 20);
+      n->have_id = 1;
+    }
+    return;
+  }
+  if(!id) {
+    return;
+  }
+  /* Full: replace the farthest already-queried node if the new one is
+   * closer to the target. */
+  int worst = -1;
+  for(int i = 0; i < d->count; i++) {
+    if(!d->nodes[i].queried || !d->nodes[i].have_id) {
+      continue;
+    }
+    if(worst < 0 ||
+       dht_dist_cmp(d->nodes[i].id, d->nodes[worst].id, target) > 0) {
+      worst = i;
+    }
+  }
+  if(worst >= 0 && dht_dist_cmp(id, d->nodes[worst].id, target) < 0) {
+    memset(&d->nodes[worst], 0, sizeof(d->nodes[worst]));
+    d->nodes[worst].addr = *addr;
+    memcpy(d->nodes[worst].id, id, 20);
+    d->nodes[worst].have_id = 1;
+  }
+}
+
+static int
+dht_add_bootstrap(dht_ctx *d, const char *spec) {
+  char host[256];
+  char port[16];
+  const char *colon = strrchr(spec, ':');
+
+  if(!colon || (size_t)(colon - spec) >= sizeof(host)) {
+    return -1;
+  }
+  memcpy(host, spec, (size_t)(colon - spec));
+  host[colon - spec] = '\0';
+  snprintf(port, sizeof(port), "%s", colon + 1);
+
+  struct addrinfo hints;
+  struct addrinfo *res = NULL;
+  memset(&hints, 0, sizeof(hints));
+  hints.ai_family = AF_INET;
+  hints.ai_socktype = SOCK_DGRAM;
+  if(getaddrinfo(host, port, &hints, &res) != 0) {
+    return -1;
+  }
+  int added = 0;
+  for(struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+    if(ai->ai_addrlen >= sizeof(struct sockaddr_in)) {
+      dht_add_node(d, NULL, (const struct sockaddr_in *)ai->ai_addr, NULL);
+      added++;
+    }
+  }
+  freeaddrinfo(res);
+  return added ? 0 : -1;
+}
+
+static int
+dht_send_query(dht_ctx *d, dht_node *n, const char *q,
+               const unsigned char *target, unsigned short tx,
+               dl_ctx *c) {
+  wbuf w = {0};
+  unsigned char txb[2] = {(unsigned char)(tx >> 8), (unsigned char)tx};
+  int rc = -1;
+
+  static const char head[] = "d1:ad2:id20:";
+  static const char info_key[] = "9:info_hash20:";
+  static const char target_key[] = "6:target20:";
+  static const char tail[] = "1:y1:qe";
+
+  if(wb_put(&w, head, strlen(head)) != 0 ||
+     wb_put(&w, d->id, 20) != 0) {
+    goto done;
+  }
+  if(!strcmp(q, "get_peers")) {
+    if(wb_put(&w, info_key, strlen(info_key)) != 0 ||
+       wb_put(&w, target, 20) != 0) {
+      goto done;
+    }
+  } else if(!strcmp(q, "find_node")) {
+    if(wb_put(&w, target_key, strlen(target_key)) != 0 ||
+       wb_put(&w, target, 20) != 0) {
+      goto done;
+    }
+  }
+  if(wb_printf(&w, "e1:q%zu:%s1:t2:", strlen(q), q) != 0 ||
+     wb_put(&w, txb, 2) != 0 || wb_put(&w, tail, strlen(tail)) != 0) {
+    goto done;
+  }
+  for(;;) {
+    ssize_t s = sendto(d->fd, w.data, w.len, MSG_NOSIGNAL,
+                      (struct sockaddr *)&n->addr, sizeof(n->addr));
+    if(s == (ssize_t)w.len) {
+      rc = 0;
+      break;
+    }
+    if(s < 0 && errno == EINTR) {
+      continue;
+    }
+    if(s < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      if(fd_wait(d->fd, POLLOUT, deadline_in(1000), c) != 0) {
+        break;
+      }
+      continue;
+    }
+    break;
+  }
+done:
+  wb_free(&w);
+  return rc;
+}
+
+static int
+dht_wait_response(dht_ctx *d, unsigned short tx, int node_idx,
+                  const unsigned char *target, peer_list *peers,
+                  uint64_t deadline) {
+  unsigned char buf[4096];
+
+  for(;;) {
+    if(dl_check(d->dl, 0)) {
+      return 1;
+    }
+    int timeout = 500;
+    uint64_t now = now_ms();
+    if(now >= deadline) {
+      return -1;
+    }
+    if(deadline - now < (uint64_t)timeout) {
+      timeout = (int)(deadline - now);
+    }
+    struct pollfd p;
+    p.fd = d->fd;
+    p.events = POLLIN;
+    p.revents = 0;
+    int r = poll(&p, 1, timeout);
+    if(r == 0) {
+      continue;
+    }
+    if(r < 0) {
+      if(errno == EINTR) {
+        continue;
+      }
+      return -1;
+    }
+    struct sockaddr_in from;
+    socklen_t fromlen = sizeof(from);
+    ssize_t n = recvfrom(d->fd, buf, sizeof(buf), 0,
+                         (struct sockaddr *)&from, &fromlen);
+    if(n <= 0) {
+      continue;
+    }
+    bpool pool = {0};
+    bnode *root = bdecode_prefix(buf, (size_t)n, &pool, NULL);
+    if(!root) {
+      bpool_free(&pool);
+      continue;
+    }
+    bnode *y = bdict_get(root, "y");
+    bnode *t = bdict_get(root, "t");
+    if(!t || t->type != BN_STR || t->slen != 2 ||
+       t->s[0] != (unsigned char)(tx >> 8) ||
+       t->s[1] != (unsigned char)tx) {
+      bpool_free(&pool);
+      continue;
+    }
+    int ret = -1;
+    if(y && bn_str_eq(y, "r")) {
+      bnode *r = bdict_get(root, "r");
+      bnode *id = bdict_get(r, "id");
+      if(id && id->type == BN_STR && id->slen == 20 &&
+         node_idx >= 0 && node_idx < d->count) {
+        memcpy(d->nodes[node_idx].id, id->s, 20);
+        d->nodes[node_idx].have_id = 1;
+      }
+      bnode *values = bdict_get(r, "values");
+      if(values && values->type == BN_LIST) {
+        for(bnode *v = values->head; v; v = v->next) {
+          if(v->type == BN_STR) {
+            peer_add_compact4(peers, v->s, v->slen);
+          }
+        }
+      } else if(values && values->type == BN_STR) {
+        peer_add_compact4(peers, values->s, values->slen);
+      }
+      bnode *nodes = bdict_get(r, "nodes");
+      if(nodes && nodes->type == BN_STR) {
+        for(size_t i = 0; i + 26 <= nodes->slen; i += 26) {
+          struct sockaddr_in a;
+          memset(&a, 0, sizeof(a));
+          a.sin_family = AF_INET;
+          memcpy(&a.sin_addr, nodes->s + i + 20, 4);
+          memcpy(&a.sin_port, nodes->s + i + 24, 2);
+          dht_add_node(d, nodes->s + i, &a, target);
+        }
+      }
+      ret = 0;
+    } else if(y && bn_str_eq(y, "e")) {
+      ret = -2;
+    }
+    bpool_free(&pool);
+    return ret;
+  }
+}
+
+/* Iteratively ask the DHT for peers of info_hash.  Returns 0 if at least
+ * one peer was added, 1 on cancellation, -1 on failure. */
+static int
+dht_find_peers(dl_ctx *c, const unsigned char info_hash[20], peer_list *peers,
+               char *err, size_t errlen) {
+  dht_ctx d;
+  int rc = -1;
+  int queries = 0;
+  int consec_timeout = 0;
+
+  memset(&d, 0, sizeof(d));
+  d.dl = c;
+  d.fd = -1;
+  random_bytes(d.id, sizeof(d.id));
+
+  const char *boot = getenv("ETCHER_DHT_BOOTSTRAP");
+  if(!boot || !*boot) {
+    boot = DHT_DEFAULT_BOOTSTRAP;
+  }
+  char spec[1024];
+  snprintf(spec, sizeof(spec), "%s", boot);
+  for(char *p = spec; p && *p;) {
+    char *comma = strchr(p, ',');
+    if(comma) {
+      *comma = '\0';
+    }
+    dht_add_bootstrap(&d, p);
+    if(!comma) {
+      break;
+    }
+    p = comma + 1;
+  }
+  if(d.count == 0) {
+    set_err(err, errlen, "Cannot resolve any DHT bootstrap node");
+    return -1;
+  }
+
+  d.fd = socket(AF_INET, SOCK_DGRAM, 0);
+  if(d.fd < 0 || sock_setup(d.fd) != 0) {
+    set_err(err, errlen, "Cannot create DHT socket: %s", strerror(errno));
+    if(d.fd >= 0) {
+      close(d.fd);
+    }
+    return -1;
+  }
+
+  while(queries < DHT_MAX_QUERIES && peers->count < 50) {
+    int best = -1;
+    for(int i = 0; i < d.count; i++) {
+      if(d.nodes[i].queried) {
+        continue;
+      }
+      if(best < 0) {
+        best = i;
+      } else if(!d.nodes[i].have_id) {
+        best = i;
+      } else if(d.nodes[best].have_id &&
+                dht_dist_cmp(d.nodes[i].id, d.nodes[best].id, info_hash) < 0) {
+        best = i;
+      }
+    }
+    if(best < 0) {
+      break;
+    }
+    d.nodes[best].queried = 1;
+    unsigned short tx = ++d.tx;
+    if(dht_send_query(&d, &d.nodes[best], "get_peers", info_hash, tx, c) != 0) {
+      continue;
+    }
+    int r = dht_wait_response(&d, tx, best, info_hash, peers,
+                             deadline_in(DHT_QUERY_TIMEOUT));
+    queries++;
+    if(r == 1) {
+      rc = 1;
+      goto done;
+    }
+    if(r == -1) {
+      consec_timeout++;
+      if(consec_timeout >= DHT_MAX_CONSEC_TIMEOUT) {
+        break;
+      }
+    } else {
+      consec_timeout = 0;
+    }
+  }
+  if(peers->count > 0) {
+    rc = 0;
+  } else {
+    set_err(err, errlen, "DHT lookup found no peers");
+  }
+
+done:
+  if(d.fd >= 0) {
+    close(d.fd);
+  }
+  return rc;
 }
 
 /* Announce to one HTTP tracker.  Returns 0 if the tracker answered (even
@@ -1946,11 +2368,11 @@ static int
 peer_send_msg(peer_conn *pc, int id, const void *payload, size_t len,
               uint64_t deadline, dl_ctx *c) {
   unsigned char hdr[5];
-  uint32_t total = (uint32_t)(len + 1);
 
-  if(total > TOR_MAX_MSG) {
+  if(len + 1 > TOR_MAX_MSG) {
     return -1;
   }
+  uint32_t total = (uint32_t)(len + 1);
   hdr[0] = (unsigned char)(total >> 24);
   hdr[1] = (unsigned char)(total >> 16);
   hdr[2] = (unsigned char)(total >> 8);
@@ -2185,14 +2607,17 @@ fetch_metadata_from_peer(const peer_addr *addr,
   }
   pc.fd = fd;
   if(peer_handshake(&pc, info_hash, peer_id, 1, 0, c, err, errlen) != 0) {
-    set_err(err, errlen, "Metadata peer %s: handshake failed", where);
+    char why[256];
+    snprintf(why, sizeof(why), "%s", err);
+    set_err(err, errlen, "Metadata peer %s: %s", where,
+            why[0] ? why : "handshake failed");
     goto done;
   }
   if(!pc.supports_ext) {
     set_err(err, errlen, "Metadata peer %s does not support extensions", where);
     goto done;
   }
-  if(peer_send_ext_handshake(&pc, c, "PS5Etcher/0.1") != 0) {
+  if(peer_send_ext_handshake(&pc, c, "PS5ISOManager/0.2") != 0) {
     set_err(err, errlen, "Metadata peer %s: cannot send extension handshake",
             where);
     goto done;
@@ -2343,6 +2768,7 @@ typedef struct {
   tor_meta meta;
   int dir_fd;
   int stage_fd;
+  int stage_file;
   int out_fd;
   tor_file *sel;
   uint64_t sel_len;
@@ -2359,6 +2785,8 @@ typedef struct {
   peer_list peers;
   int interval;
   int started_announced;
+  int dht_used;
+  int dht_tries;
 } tor_ctx;
 
 static uint64_t
@@ -2403,12 +2831,16 @@ path_base(const char *p) {
 static int
 select_file(tor_meta *m, const char *requested, tor_file **out, char *err,
             size_t errlen) {
+  static const char *const image_exts[] = {".iso", ".img", ".raw", ".dmg",
+                                           ".pup", NULL};
   tor_file *only = NULL;
   tor_file *exact = NULL;
   tor_file *extmatch = NULL;
+  tor_file *imagematch = NULL;
   int nonpad = 0;
   int nexact = 0;
   int next = 0;
+  int nimage = 0;
   const char *rext = strrchr(requested, '.');
 
   for(int i = 0; i < m->nfiles; i++) {
@@ -2442,6 +2874,15 @@ select_file(tor_meta *m, const char *requested, tor_file **out, char *err,
       next++;
       extmatch = f;
     }
+    if(fe) {
+      for(int e = 0; image_exts[e]; e++) {
+        if(!strcasecmp(fe, image_exts[e])) {
+          nimage++;
+          imagematch = f;
+          break;
+        }
+      }
+    }
   }
   if(nexact == 1) {
     *out = exact;
@@ -2461,6 +2902,16 @@ select_file(tor_meta *m, const char *requested, tor_file **out, char *err,
     set_err(err, errlen,
            "Torrent has multiple image candidates; requested name does not "
            "match exactly one");
+    return -1;
+  }
+  if(nimage == 1) {
+    *out = imagematch;
+    return 0;
+  }
+  if(nimage > 1) {
+    set_err(err, errlen,
+           "Torrent has multiple image files; requested name does not match "
+           "exactly one");
     return -1;
   }
   set_err(err, errlen,
@@ -2483,6 +2934,7 @@ stage_open(tor_ctx *t, const char *directory, char *err, size_t errlen) {
             strerror(errno));
     return -1;
   }
+  t->stage_file = 1;
   if(ftruncate(t->stage_fd, (off_t)t->sel_len) != 0) {
     set_err(err, errlen, "Cannot size torrent staging file: %s",
             strerror(errno));
@@ -2498,10 +2950,13 @@ stage_close(tor_ctx *t) {
     t->stage_fd = -1;
   }
   if(t->dir_fd >= 0) {
-    unlinkat(t->dir_fd, "payload.part", 0);
+    if(t->stage_file) {
+      unlinkat(t->dir_fd, "payload.part", 0);
+    }
     close(t->dir_fd);
     t->dir_fd = -1;
   }
+  t->stage_file = 0;
 }
 
 static int
@@ -2779,19 +3234,27 @@ peer_run(tor_ctx *t, const peer_addr *addr, int *progressed, char *perr,
 
   peer_format(addr, where, sizeof(where));
   perr[0] = '\0';
+  TDBG("peer_run %s: connecting", where);
   int fd = tcp_connect_addr((const struct sockaddr *)&addr->addr, addr->addrlen,
                            deadline_in(TOR_CONNECT_TIMEOUT), c, perr, perrlen);
   if(fd < 0) {
+    TDBG("peer_run %s: connect failed: %s", where, perr);
     return fd == 1 ? 1 : 0;
   }
+  TDBG("peer_run %s: connected", where);
   pc.fd = fd;
   if(peer_handshake(&pc, t->meta.info_hash, t->peer_id, 0, t->npieces, c, perr,
                     perrlen) != 0) {
-    set_err(perr, perrlen, "Peer %s: handshake failed", where);
+    char why[256];
+    snprintf(why, sizeof(why), "%s", perr);
+    set_err(perr, perrlen, "Peer %s: %s", where,
+            why[0] ? why : "handshake failed");
+    TDBG("peer_run %s: %s", where, perr);
     peer_close(&pc);
     return 0;
   }
   if(peer_prime(&pc, &mb, c, perr, perrlen) != 0) {
+    TDBG("peer_run %s: prime failed: %s", where, perr);
     if(c->cancelled) {
       rc = 1;
     }
@@ -2818,6 +3281,8 @@ peer_run(tor_ctx *t, const peer_addr *addr, int *progressed, char *perr,
     }
     uint64_t plen64 = torrent_piece_len(&t->meta, idx);
     uint32_t plen = (uint32_t)plen64;
+    TDBG("peer_run %s: downloading piece %llu (%u bytes)", where,
+         (unsigned long long)idx, plen);
     int r = peer_download_piece(&pc, idx, plen, t->piece_buf, &mb, c, perr,
                                 perrlen);
     if(r == 1) {
@@ -2825,6 +3290,8 @@ peer_run(tor_ctx *t, const peer_addr *addr, int *progressed, char *perr,
       break;
     }
     if(r < 0) {
+      TDBG("peer_run %s: piece %llu failed: %s", where,
+           (unsigned long long)idx, perr);
       break;
     }
     unsigned char hash[20];
@@ -2843,6 +3310,9 @@ peer_run(tor_ctx *t, const peer_addr *addr, int *progressed, char *perr,
       break;
     }
     *progressed = 1;
+    TDBG("peer_run %s: piece %llu committed (%llu/%llu)", where,
+         (unsigned long long)idx, (unsigned long long)t->done,
+         (unsigned long long)t->total);
   }
   peer_close(&pc);
   msg_buf_free(&mb);
@@ -2875,6 +3345,8 @@ torrent_fetch_pieces(tor_ctx *t, char *err, size_t errlen) {
     if(dl_check(&t->dl, 0)) {
       return 1;
     }
+    TDBG("round %d: %d peer(s), %llu/%llu", rounds, t->peers.count,
+         (unsigned long long)t->done, (unsigned long long)t->total);
     for(int i = 0; i < t->peers.count && t->done < t->total; i++) {
       char perr[256] = "";
       int rc = peer_run(t, &t->peers.items[i], &progressed, perr,
@@ -2901,15 +3373,29 @@ torrent_fetch_pieces(tor_ctx *t, char *err, size_t errlen) {
       }
       return -1;
     }
-    int interval = t->interval;
-    int ar = announce_all(&t->dl, &t->meta, t->peer_id, t->port,
-                          t->meta.total_length - t->done, 0, &t->peers,
-                          &interval, err, errlen);
-    if(ar == 1) {
-      return 1;
-    }
-    t->interval = interval;
     if(!progressed) {
+      int interval = t->interval;
+      if(t->meta.ntrackers > 0) {
+        int ar = announce_all(&t->dl, &t->meta, t->peer_id, t->port,
+                              t->meta.total_length - t->done, 0, &t->peers,
+                              &interval, err, errlen);
+        if(ar == 1) {
+          return 1;
+        }
+        t->interval = interval;
+      }
+      if(!t->meta.is_private && t->peers.count < 8 && t->dht_tries < 6) {
+        char derr[256] = "";
+        int dr = dht_find_peers(&t->dl, t->meta.info_hash, &t->peers, derr,
+                               sizeof(derr));
+        if(dr == 1) {
+          return 1;
+        }
+        t->dht_tries++;
+        if(dr == 0) {
+          t->dht_used = 1;
+        }
+      }
       if(cancel_sleep(&t->dl, 1000)) {
         return 1;
       }
@@ -2977,20 +3463,39 @@ magnet_metadata(tor_ctx *t, const magnet_info *mi, char *err,
     return 0;
   }
 
-  if(t->meta.ntrackers == 0) {
-    set_err(err, errlen,
-           "Magnet link has no HTTP tracker (DHT is not available in this "
-           "backend)");
+  int have_peers = 0;
+  if(t->meta.ntrackers > 0) {
+    int interval = 1800;
+    int arc = announce_all(&t->dl, &t->meta, t->peer_id, t->port, 1, 1,
+                           &t->peers, &interval, err, errlen);
+    if(arc == 1) {
+      return 1;
+    }
+    if(arc == 0) {
+      t->interval = interval;
+      t->started_announced = 1;
+      have_peers = t->peers.count > 0;
+    }
+  }
+  if(!have_peers) {
+    char derr[256] = "";
+    int dr = dht_find_peers(&t->dl, mi->hash, &t->peers, derr, sizeof(derr));
+    if(dr == 1) {
+      set_err(err, errlen, "Download cancelled");
+      return 1;
+    }
+    if(dr == 0) {
+      t->dht_used = 1;
+      have_peers = t->peers.count > 0;
+    } else if(t->peers.count == 0) {
+      set_err(err, errlen, "%s", derr);
+      return -1;
+    }
+  }
+  if(!have_peers) {
+    set_err(err, errlen, "No peers available for magnet metadata");
     return -1;
   }
-  int interval = 1800;
-  int arc = announce_all(&t->dl, &t->meta, t->peer_id, t->port, 1, 1,
-                         &t->peers, &interval, err, errlen);
-  if(arc != 0) {
-    return arc;
-  }
-  t->interval = interval;
-  t->started_announced = 1;
 
   unsigned char *info = NULL;
   size_t info_len = 0;
@@ -3138,13 +3643,25 @@ download_torrent(const char *source, const char *directory, const char *name,
       set_err(err, errlen, "Download cancelled");
       goto out;
     }
-    if(arc < 0 && t.peers.count == 0) {
-      rc = -1;
+  }
+  if(t.peers.count == 0 && !t.meta.is_private) {
+    char derr[256] = "";
+    int dr = dht_find_peers(&t.dl, t.meta.info_hash, &t.peers, derr,
+                           sizeof(derr));
+    if(dr == 1) {
+      rc = 1;
+      set_err(err, errlen, "Download cancelled");
       goto out;
+    }
+    if(dr == 0) {
+      t.dht_used = 1;
+      if(errlen) {
+        err[0] = '\0';
+      }
     }
   }
   if(t.peers.count == 0) {
-    set_err(err, errlen, "Torrent has no reachable peers (no HTTP tracker)");
+    set_err(err, errlen, "Torrent has no reachable peers (trackers and DHT)");
     rc = -1;
     goto out;
   }

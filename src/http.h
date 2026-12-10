@@ -12,8 +12,11 @@ typedef struct {
   char   path[600];
   /* Query strings are discarded by the server: credentials must never
    * travel in the URL (it ends up in logs, history and Referer headers).
-   * The X-Etcher-Key header below is the only accepted credential. */
-  char   key[128];   /* X-Etcher-Key header, if sent */
+   * The X-UsbIsoKey header below is the only accepted credential. */
+  char   key[128];   /* X-UsbIsoKey header, if sent */
+  char   host[128];
+  int    loopback_peer;
+  int    local_ui;
   char  *body;
   size_t body_len;
 } http_req_t;

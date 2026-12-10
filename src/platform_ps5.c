@@ -1,4 +1,4 @@
-/* PS5 Etcher - PS5 payload platform implementation
+/* PS5 USB ISO Manager - PS5 payload platform implementation
  * Copyright (C) 2026
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
@@ -13,6 +13,7 @@
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <stdio.h>
 #include <string.h>
@@ -20,6 +21,8 @@
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <ps5/kernel.h>
@@ -31,6 +34,16 @@ typedef struct notify_request {
 } notify_request_t;
 
 extern int sceKernelSendNotificationRequest(int, notify_request_t *, size_t, int);
+
+/* Official SDK browser-sample prototypes (no SDK header declares these).
+ * Link with -lSceSystemService -lSceUserService. */
+int sceUserServiceInitialize(void *);
+int sceUserServiceTerminate(void);
+int sceSystemServiceLaunchWebBrowser(const char *uri, void *);
+
+/* Socket kept by platform_prepare_update_restart() for the later
+ * post-listener-close handoff in platform_submit_elfldr_restart(). */
+static int g_elfldr_fd = -1;
 
 int
 platform_switch_root(char *msg, size_t msglen) {
@@ -277,9 +290,274 @@ platform_notify(const char *msg) {
   sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
 }
 
+int
+platform_open_browser(const char *url) {
+  int rc;
+
+  if(!url || !*url) {
+    return -1;
+  }
+  if(sceUserServiceInitialize(0) != 0) {
+    return -1;
+  }
+  /* Only asks the shell to open the browser; does not wait for a
+   * renderer.  The caller is main() before the serve loop, and the
+   * listen backlog queues the browser's first connection meanwhile. */
+  rc = sceSystemServiceLaunchWebBrowser(url, 0);
+  sceUserServiceTerminate();
+  return rc == 0 ? 0 : -1;
+}
+
+/* Bounded loopback connect (5s).  Returns a blocking socket or -1 with
+ * errno preserved from the connect/poll failure.  Same shape as the
+ * host test implementation; the URI encoding itself is shared in
+ * platform.h so the protocol string cannot drift. */
+static int
+elfldr_connect(int loader_port) {
+  struct sockaddr_in addr;
+  struct pollfd      pfd;
+  int                fd;
+  int                flags;
+  int                rc;
+
+  fd = socket(AF_INET, SOCK_STREAM, 0);
+  if(fd < 0) {
+    return -1;
+  }
+
+  memset(&addr, 0, sizeof(addr));
+  addr.sin_family      = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port        = htons((uint16_t)loader_port);
+
+  flags = fcntl(fd, F_GETFL, 0);
+  if(flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+    int e = errno;
+    close(fd);
+    errno = e;
+    return -1;
+  }
+
+  rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+  if(rc != 0 && errno == EINPROGRESS) {
+    pfd.fd      = fd;
+    pfd.events  = POLLOUT;
+    pfd.revents = 0;
+    rc          = poll(&pfd, 1, 5000);
+    if(rc == 0) {
+      close(fd);
+      errno = ETIMEDOUT;
+      return -1;
+    }
+    if(rc < 0) {
+      int e = errno;
+      close(fd);
+      errno = e;
+      return -1;
+    }
+    {
+      int       soerr = 0;
+      socklen_t sl    = sizeof(soerr);
+
+      if(getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &sl) != 0 ||
+         soerr != 0) {
+        int e = soerr ? soerr : errno;
+        close(fd);
+        errno = e;
+        return -1;
+      }
+    }
+    rc = 0;
+  }
+  if(rc != 0) {
+    int e = errno;
+    close(fd);
+    errno = e;
+    return -1;
+  }
+
+  if(fcntl(fd, F_SETFL, flags) < 0) {
+    int e = errno;
+    close(fd);
+    errno = e;
+    return -1;
+  }
+  return fd;
+}
+
+static int
+elfldr_send_all(int fd, const char *buf, size_t len) {
+  size_t off = 0;
+
+  while(off < len) {
+#ifdef MSG_NOSIGNAL
+    ssize_t n = send(fd, buf + off, len - off, MSG_NOSIGNAL);
+#else
+    ssize_t n = send(fd, buf + off, len - off, 0);
+#endif
+    if(n < 0) {
+      if(errno == EINTR) {
+        continue;
+      }
+      return -1;
+    }
+    if(n == 0) {
+      return -1;
+    }
+    off += (size_t)n;
+  }
+  return 0;
+}
+
+/* Wait for elfldr to close after a successful submit.  Returns 0 only
+ * on a clean EOF with no bytes received (elfldr sends nothing on
+ * success); any error text, socket error or the absolute 5s deadline
+ * is -1.  A poll deadline is used rather than relying on SO_RCVTIMEO
+ * alone, so EINTR retries cannot stretch the wait. */
+static int
+elfldr_wait_eof(int fd) {
+  struct timespec deadline;
+
+  if(clock_gettime(CLOCK_MONOTONIC, &deadline) != 0) {
+    return -1;
+  }
+  deadline.tv_sec += 5;
+
+  for(;;) {
+    struct timespec now;
+    struct pollfd   pfd;
+    long            remaining_ms;
+    char            resp[64];
+    ssize_t         n;
+    int             rc;
+
+    if(clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+      return -1;
+    }
+    remaining_ms = (long)(deadline.tv_sec - now.tv_sec) * 1000 +
+                   (deadline.tv_nsec - now.tv_nsec) / 1000000;
+    if(remaining_ms <= 0) {
+      return -1;
+    }
+
+    pfd.fd      = fd;
+    pfd.events  = POLLIN;
+    pfd.revents = 0;
+    rc          = poll(&pfd, 1, (int)remaining_ms);
+    if(rc == 0) {
+      return -1;
+    }
+    if(rc < 0) {
+      if(errno == EINTR) {
+        continue;
+      }
+      return -1;
+    }
+    if(pfd.revents & POLLNVAL) {
+      return -1;
+    }
+    if(pfd.revents & (POLLIN | POLLHUP | POLLERR)) {
+      n = recv(fd, resp, sizeof(resp), 0);
+      if(n > 0) {
+        return -1; /* elfldr error text */
+      }
+      if(n == 0) {
+        return 0;
+      }
+      if(errno == EINTR) {
+        continue;
+      }
+      return -1;
+    }
+  }
+}
+
+int
+platform_prepare_update_restart(char *err, size_t errlen) {
+  struct timeval tv = {5, 0};
+  int            fd;
+
+  if(err && errlen) {
+    err[0] = '\0';
+  }
+  if(g_elfldr_fd >= 0) {
+    return 0; /* already prepared: keep the held socket */
+  }
+
+  fd = elfldr_connect(PLATFORM_ELFLDR_PORT);
+  if(fd < 0) {
+    int e = errno;
+
+    /* Nothing has been sent and nothing is shut down: the caller can
+     * refuse the restart (keep the UI alive) and retry later. */
+    if(err && errlen) {
+      snprintf(err, errlen,
+               "cannot reach elfldr on 127.0.0.1:%d (errno %d); start a "
+               "compatible sender/websrv with elfldr on port 9021 first",
+               PLATFORM_ELFLDR_PORT, e);
+    }
+    errno = e;
+    return -1;
+  }
+
+  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  g_elfldr_fd = fd;
+  return 0;
+}
+
+int
+platform_submit_elfldr_restart(int loader_port, int port, int loopback,
+                               int no_browser) {
+  char           uri[512];
+  struct timeval tv = {5, 0};
+  int            fd;
+
+  if(loader_port <= 0 || loader_port > 65535 ||
+     platform_build_elfldr_restart_uri(uri, sizeof(uri), port, loopback,
+                                       no_browser) != 0) {
+    return -1;
+  }
+
+  fd = g_elfldr_fd;
+  g_elfldr_fd = -1; /* consumed by this call, whatever happens next */
+  if(fd >= 0 && loader_port != PLATFORM_ELFLDR_PORT) {
+    close(fd); /* prepared for a different loader port: do not reuse */
+    fd = -1;
+  }
+  if(fd < 0) {
+    fd = elfldr_connect(loader_port);
+    if(fd < 0) {
+      return -1;
+    }
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  }
+
+  /* Handoff point: main() calls this only after the HTTP response was
+   * sent and http_serve_forever() has closed the listener, so the new
+   * instance can bind the Etcher port.  Send exactly one URI line. */
+  if(elfldr_send_all(fd, uri, strlen(uri)) != 0 ||
+     elfldr_send_all(fd, "\n", 1) != 0) {
+    close(fd);
+    return -1;
+  }
+  shutdown(fd, SHUT_WR);
+
+  /* elfldr sends nothing on success and closes; error text means the
+   * URI/file could not be read.  Wait bounded for that EOF. */
+  if(elfldr_wait_eof(fd) != 0) {
+    close(fd);
+    return -1;
+  }
+
+  close(fd);
+  return 0;
+}
+
 void
 platform_log(const char *msg) {
-  klog_printf("[ps5-etcher] %s\n", msg);
+  klog_printf("[ps5_iso_manager] %s\n", msg);
 }
 
 int

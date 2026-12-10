@@ -1,4 +1,4 @@
-/* PS5 Etcher - platform abstraction (PS5 payload / host test build)
+/* PS5 USB ISO Manager - platform abstraction (PS5 payload / host test build)
  * Copyright (C) 2026
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
@@ -6,6 +6,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -96,6 +97,110 @@ void platform_sync(void);
 
 void platform_notify(const char *msg);
 void platform_log(const char *msg);
+
+/* Open url in the console browser.  PS5: sceUserServiceInitialize(0),
+ * sceSystemServiceLaunchWebBrowser(url, 0), then terminate - the pair is
+ * scoped to this call only.  Returns 0 on success, -1 on failure.  The
+ * host build is headless: it launches nothing and always returns -1. */
+int platform_open_browser(const char *url);
+
+/* Fixed self-restart target: the installed homebrew eboot and the
+ * ps5-payload-elfldr socket-server port (see PLATFORM_ELFLDR_PORT). */
+#define PLATFORM_ETCHER_INSTALLED_PATH "/data/homebrew/PS5ISOManager/eboot.elf"
+#define PLATFORM_ELFLDR_PORT           9021
+
+/* Build the single elfldr restart URI this payload may ever submit:
+ *   file:///data/homebrew/PS5ISOManager/eboot.elf?pipe=0&args=<encoded>
+ * Protocol (upstream ps5-payload-elfldr socksrv.c): one URI line is read
+ * (payload_readuri), file:/ content is loaded (uri_get_content), and the
+ * pipe/args query values are percent-decoded (uri_get_param) before args
+ * is split on spaces (args_split).  pipe=0 spawns the payload with no
+ * stdio/file-descriptor pipe back to the loader connection.  The args
+ * value is percent-encoded so its spaces cannot be mistaken for URI
+ * syntax.  Only the validated effective --port, the effective --bind
+ * (localhost|all) and --no-browser (only when it was used) are encoded;
+ * the access key is never sent to the loader.  Returns 0 on success and
+ * -1 on an invalid port or a too-small output buffer (out is emptied). */
+static inline int
+platform_build_elfldr_restart_uri(char *out, size_t outsz, int port,
+                                  int loopback, int no_browser) {
+  static const char hex[] = "0123456789ABCDEF";
+  char            args[128];
+  char            enc[384];
+  size_t          enclen = 0;
+  int             n;
+
+  if(out && outsz) {
+    out[0] = '\0';
+  }
+  if(!out || !outsz || port <= 0 || port > 65535) {
+    return -1;
+  }
+
+  n = snprintf(args, sizeof(args), "--port %d --bind %s%s", port,
+               loopback ? "localhost" : "all",
+               no_browser ? " --no-browser" : "");
+  if(n < 0 || n >= (int)sizeof(args)) {
+    return -1;
+  }
+
+  for(size_t i = 0; args[i]; i++) {
+    unsigned char c = (unsigned char)args[i];
+    int unreserved  = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                      (c >= '0' && c <= '9') || c == '-' || c == '.' ||
+                      c == '_' || c == '~';
+
+    if(unreserved) {
+      enc[enclen++] = (char)c;
+    } else {
+      if(enclen + 3 >= sizeof(enc)) {
+        return -1;
+      }
+      enc[enclen++] = '%';
+      enc[enclen++] = hex[(c >> 4) & 0xf];
+      enc[enclen++] = hex[c & 0xf];
+    }
+  }
+  enc[enclen] = '\0';
+
+  n = snprintf(out, outsz, "file://%s?pipe=0&args=%s",
+               PLATFORM_ETCHER_INSTALLED_PATH, enc);
+  if(n < 0 || n >= (int)outsz) {
+    out[0] = '\0'; /* cleared, not a truncated URI, on failure */
+    return -1;
+  }
+  return 0;
+}
+
+/* Prepare a controlled self-restart, before the HTTP reply/shutdown that
+ * will trigger it.  PS5: make a bounded (5s) loopback connection to
+ * elfldr on 127.0.0.1:9021 and KEEP the successful socket inside the
+ * platform layer; nothing is sent yet.  The send is deliberately
+ * deferred to platform_submit_elfldr_restart(): this signature carries
+ * no port/bind/no-browser args to encode, and sending in prepare would
+ * let elfldr read and spawn the new payload while this process still
+ * holds the Etcher listening port (the new instance would then fail to
+ * bind).  Holding the socket open proves a loader is reachable before
+ * the caller commits to replying/shutting down, so on failure the
+ * caller can refuse the restart and keep serving.  On failure returns
+ * -1 and, when err/errlen allow, explains why (e.g. no compatible
+ * loader listening).  Safe to call again while a prepared socket is
+ * held: it returns 0 and keeps that socket.  Host build: always
+ * refuses (-1, PS5-only) and connects to nothing. */
+int platform_prepare_update_restart(char *err, size_t errlen);
+
+/* Submit (handoff) the fixed restart URI on the prepared socket (or a
+ * fresh bounded loopback connection to loader_port if none is held).
+ * Sends one URI line, waits (bounded) for the loader to finish and
+ * close: any error bytes from elfldr, a send/connect failure or a
+ * timeout are -1, a clean EOF with no bytes is 0 (with pipe=0 a later
+ * spawn failure inside elfldr is not reported back - that blind spot
+ * is inherent to pipe=0).  The prepared socket, if any, is always
+ * consumed/closed by this call, so it stays open only until the
+ * handoff completes.  Callers must call this only after the HTTP
+ * listener has closed. */
+int platform_submit_elfldr_restart(int loader_port, int port, int loopback,
+                                   int no_browser);
 
 int platform_local_ip(char *out, size_t outsz);
 const char *platform_name(void);

@@ -9,6 +9,7 @@
 import hashlib
 import http.server
 import os
+import shutil
 import socket
 import struct
 import subprocess
@@ -179,12 +180,13 @@ def send_msg(sock, mid, payload=b""):
 
 class PeerServer:
     def __init__(self, info_hash, info_bytes, data, piece_length,
-                 corrupt_at=None):
+                 corrupt_at=None, corrupt_once=False):
         self.info_hash = info_hash
         self.info_bytes = info_bytes
         self.data = data
         self.piece_length = piece_length
         self.corrupt_at = corrupt_at
+        self.corrupt_once = corrupt_once
         self.sock = socket.socket()
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.bind(("127.0.0.1", 0))
@@ -251,6 +253,8 @@ class PeerServer:
                     if self.corrupt_at is not None and idx == self.corrupt_at \
                             and chunk:
                         chunk = bytes([chunk[0] ^ 0xff]) + chunk[1:]
+                        if self.corrupt_once:
+                            self.corrupt_at = None
                     send_msg(conn, 7, struct.pack(">II", idx, beg) + chunk)
                 elif mid == 20:  # extended
                     ext = payload[0]
@@ -294,12 +298,102 @@ class PeerServer:
 
 
 # --------------------------------------------------------------------------
+# peer that accepts TCP but never sends a handshake
+# --------------------------------------------------------------------------
+
+class SilentPeer:
+    def __init__(self):
+        self.sock = socket.socket()
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(4)
+        self.port = self.sock.getsockname()[1]
+        self.stop = threading.Event()
+        self.conns = []
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+
+    def _loop(self):
+        self.sock.settimeout(0.5)
+        while not self.stop.is_set():
+            try:
+                conn, _ = self.sock.accept()
+                self.conns.append(conn)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+
+    def close(self):
+        self.stop.set()
+        for c in self.conns:
+            try:
+                c.close()
+            except OSError:
+                pass
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+# --------------------------------------------------------------------------
+# local mainline DHT node (returns one peer for get_peers)
+# --------------------------------------------------------------------------
+
+class DHTNode:
+    def __init__(self, peer_port):
+        self.peer_port = peer_port
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.port = self.sock.getsockname()[1]
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+
+    def _loop(self):
+        self.sock.settimeout(0.5)
+        while not self.stop.is_set():
+            try:
+                data, addr = self.sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            dbg("dht recv", data)
+            try:
+                d, _ = bdecode(data)
+            except ValueError as e:
+                dbg("dht parse error", e)
+                continue
+            dbg("dht query", d)
+            if d.get(b"q") != b"get_peers":
+                continue
+            tx = d.get(b"t", b"\0\0")
+            msg = {
+                b"r": {b"id": os.urandom(20),
+                       b"values": [compact_peer(self.peer_port)]},
+                b"t": tx,
+                b"y": b"r",
+            }
+            self.sock.sendto(bencode(msg), addr)
+
+    def close(self):
+        self.stop.set()
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+# --------------------------------------------------------------------------
 # test driver
 # --------------------------------------------------------------------------
 
 def run_case(binary, label, torrent_bytes, expected, requested_name,
              tracker, peers, magnet=False, source_url=False,
-             cancel_after=None, expect_rc=0, expect_err=None):
+             cancel_after=None, expect_rc=0, expect_err=None,
+             extra_env=None):
     tmp = tempfile.mkdtemp(prefix="torrent-test-")
     stage = os.path.join(tmp, "stage")
     os.mkdir(stage)
@@ -320,10 +414,13 @@ def run_case(binary, label, torrent_bytes, expected, requested_name,
         cmd.append(str(cancel_after))
     env = dict(os.environ)
     env["TORRENT_TEST_VERBOSE"] = "1"
+    if extra_env:
+        env.update(extra_env)
     try:
         p = subprocess.run(cmd, capture_output=True, timeout=90, env=env)
     except subprocess.TimeoutExpired:
         print("FAIL %-28s timeout" % label)
+        shutil.rmtree(tmp, ignore_errors=True)
         return False
     err = p.stderr.decode("utf-8", "replace")
     got_rc = p.returncode
@@ -347,6 +444,7 @@ def run_case(binary, label, torrent_bytes, expected, requested_name,
                           "" if ok else detail))
     if not ok:
         print(err)
+    shutil.rmtree(tmp, ignore_errors=True)
     return ok
 
 
@@ -443,6 +541,112 @@ def main():
         results.append(run_case(binary, "path-traversal", tb, b"",
                                 "evil.iso", tracker, [peer], expect_rc=1,
                                 expect_err="unsafe"))
+        peer.close()
+
+        # 10. magnet with no tracker: peer discovery through DHT
+        data = os.urandom(120000)
+        tb, ib, ih, blob = make_torrent([(["dht.iso"], data)], piece_length,
+                                       None)
+        peer = PeerServer(ih, ib, blob, piece_length)
+        dht = DHTNode(peer.port)
+        magnet = "magnet:?xt=urn:btih:%s&dn=dht.iso" % ih.hex()
+        results.append(run_case(
+            binary, "magnet-dht", tb, data, "dht.iso", tracker, [peer],
+            magnet=magnet,
+            extra_env={"ETCHER_DHT_BOOTSTRAP": "127.0.0.1:%d" % dht.port}))
+        dht.close()
+        peer.close()
+
+        # 11. trackerless .torrent: DHT fallback
+        data = os.urandom(80000)
+        tb, ib, ih, blob = make_torrent([(["nodht.iso"], data)],
+                                       piece_length, None)
+        peer = PeerServer(ih, ib, blob, piece_length)
+        dht = DHTNode(peer.port)
+        results.append(run_case(
+            binary, "torrent-dht", tb, data, "nodht.iso", tracker, [peer],
+            extra_env={"ETCHER_DHT_BOOTSTRAP": "127.0.0.1:%d" % dht.port}))
+        dht.close()
+        peer.close()
+
+        # 12. magnet with xs= exact .torrent source (no metadata exchange)
+        data = os.urandom(45000)
+        tb, ib, ih, blob = make_torrent([(["xs.iso"], data)], piece_length,
+                                       tracker.url())
+        tracker.httpd.torrent_bytes = tb
+        peer = PeerServer(ih, ib, blob, piece_length)
+        tracker.httpd.peer_ports = [peer.port]
+        magnet = ("magnet:?xt=urn:btih:%s&dn=xs.iso&xs=%s" %
+                  (ih.hex(), urllib.parse.quote(
+                      "http://127.0.0.1:%d/file.torrent" % tracker.port,
+                      safe="")))
+        results.append(run_case(binary, "magnet-xs", tb, data, "xs.iso",
+                                tracker, [peer], magnet=magnet))
+        peer.close()
+
+        # 13. bad peer first, good peer second: must fail over and finish
+        data = os.urandom(60000)
+        tb, ib, ih, blob = make_torrent([(["failover.iso"], data)],
+                                       piece_length, tracker.url())
+        bad = PeerServer(ih, ib, blob, piece_length, corrupt_at=0,
+                         corrupt_once=True)
+        good = PeerServer(ih, ib, blob, piece_length)
+        tracker.httpd.peer_ports = [bad.port, good.port]
+        results.append(run_case(binary, "peer-failover", tb, data,
+                                "failover.iso", tracker, [bad, good]))
+        good.close()
+        bad.close()
+
+        # 14. unreachable peer first, then a good one
+        probe = socket.socket()
+        probe.bind(("127.0.0.1", 0))
+        dead_port = probe.getsockname()[1]
+        probe.close()
+        data = os.urandom(50000)
+        tb, ib, ih, blob = make_torrent([(["deadpeer.iso"], data)],
+                                       piece_length, tracker.url())
+        good = PeerServer(ih, ib, blob, piece_length)
+        tracker.httpd.peer_ports = [dead_port, good.port]
+        results.append(run_case(binary, "dead-peer-first", tb, data,
+                                "deadpeer.iso", tracker, [good]))
+        good.close()
+
+        # 15. peer that accepts TCP but never handshakes, then a good one
+        data = os.urandom(40000)
+        tb, ib, ih, blob = make_torrent([(["silent.iso"], data)],
+                                       piece_length, tracker.url())
+        silent = SilentPeer()
+        good = PeerServer(ih, ib, blob, piece_length)
+        tracker.httpd.peer_ports = [silent.port, good.port]
+        results.append(run_case(binary, "silent-peer-first", tb, data,
+                                "silent.iso", tracker, [silent, good]))
+        good.close()
+        silent.close()
+
+        # 16. multi-file where the only image has a different extension
+        f1 = os.urandom(777)
+        f2 = os.urandom(33333)
+        tb, ib, ih, blob = make_torrent(
+            [(["notes.txt"], f1), (["image.iso"], f2)], piece_length,
+            tracker.url())
+        peer = PeerServer(ih, ib, blob, piece_length)
+        tracker.httpd.peer_ports = [peer.port]
+        results.append(run_case(binary, "multi-image-extension", tb, f2,
+                                "download.img", tracker, [peer]))
+        peer.close()
+
+        # 17. HTTPS-only tracker in .torrent: DHT fallback must still work
+        data = os.urandom(70000)
+        tb, ib, ih, blob = make_torrent(
+            [(["https-tracker.iso"], data)], piece_length,
+            "https://127.0.0.1:1/announce")
+        peer = PeerServer(ih, ib, blob, piece_length)
+        dht = DHTNode(peer.port)
+        results.append(run_case(
+            binary, "https-tracker-dht", tb, data, "https-tracker.iso",
+            tracker, [peer],
+            extra_env={"ETCHER_DHT_BOOTSTRAP": "127.0.0.1:%d" % dht.port}))
+        dht.close()
         peer.close()
     finally:
         tracker.stop()

@@ -22,7 +22,7 @@ API under test:
     POST /api/download/cancel
     GET  /api/status        -> ... .download {state, busy, bytes, total,
                                              path, sha256, error, torrents}
-All API calls require the known key in the X-Etcher-Key header. The host
+All API calls require the known key in the X-UsbIsoKey header. The host
 binary is launched with ETCHER_DOWNLOAD_DIR pointing at an existing
 fixture subdirectory and ETCHER_ROOTS including that directory, so
 finished downloads are discovered by the normal image scan.
@@ -279,9 +279,9 @@ def api(method, path, body=None, auth="valid", timeout=15):
         data = json.dumps(body).encode()
         headers["Content-Type"] = "application/json"
     if auth == "valid":
-        headers["X-Etcher-Key"] = KEY
+        headers["X-UsbIsoKey"] = KEY
     elif auth == "wrong":
-        headers["X-Etcher-Key"] = "wrong-" + KEY
+        headers["X-UsbIsoKey"] = "wrong-" + KEY
     elif auth == "none":
         pass
     else:

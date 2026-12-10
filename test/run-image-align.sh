@@ -60,7 +60,7 @@ SRV=$!
 
 ready=0
 for _ in $(seq 1 50); do
-  if curl -sf -H "X-Etcher-Key: $KEY" \
+  if curl -sf -H "X-UsbIsoKey: $KEY" \
        "http://127.0.0.1:$PORT/api/status" >/dev/null 2>&1; then
     ready=1
     break
@@ -79,14 +79,14 @@ body = {"source": sb + "/images/part.img", "device": sb + "/dev/da0",
         "uuid": "keep"}
 req = urllib.request.Request("http://127.0.0.1:%s/api/flash" % port,
     data=json.dumps(body).encode(),
-    headers={"Content-Type": "application/json", "X-Etcher-Key": key})
+    headers={"Content-Type": "application/json", "X-UsbIsoKey": key})
 print(urllib.request.urlopen(req).status)
 EOF
 [ $? -eq 0 ] && ok "flash accepted" || { bad "flash request"; exit 1; }
 
 state=""
 for _ in $(seq 1 900); do
-  state=$(curl -sf -H "X-Etcher-Key: $KEY" \
+  state=$(curl -sf -H "X-UsbIsoKey: $KEY" \
             "http://127.0.0.1:$PORT/api/status" |
           python3 -c 'import json,sys; print(json.load(sys.stdin)["job"]["state"])')
   case "$state" in
@@ -96,7 +96,7 @@ for _ in $(seq 1 900); do
 done
 if [ "$state" = done ]; then ok "job state: $state"; else
   bad "job state: $state"
-  curl -sf -H "X-Etcher-Key: $KEY" "http://127.0.0.1:$PORT/api/status" \
+  curl -sf -H "X-UsbIsoKey: $KEY" "http://127.0.0.1:$PORT/api/status" \
     | python3 -c 'import json,sys; j=json.load(sys.stdin)["job"]; print(j["error"])'
   exit 1
 fi

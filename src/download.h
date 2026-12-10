@@ -6,7 +6,7 @@
 
 #define DOWNLOAD_MAX_URL 4096
 #define DOWNLOAD_MAX_NAME 128
-#define DOWNLOAD_PS5_DIR "/data/PS5EtcherDownloads"
+#define DOWNLOAD_PS5_DIR "/data/PS5ISOManagerDownloads"
 
 typedef struct {
   const char *state;

@@ -28,7 +28,7 @@ trap cleanup EXIT
 
 wait_http() {
   for _ in $(seq 1 50); do
-    if curl -sf -H "X-Etcher-Key: $KEY" "http://127.0.0.1:$PORT/api/status" >/dev/null 2>&1; then
+    if curl -sf -H "X-UsbIsoKey: $KEY" "http://127.0.0.1:$PORT/api/status" >/dev/null 2>&1; then
       return 0
     fi
     sleep 0.2
@@ -39,7 +39,7 @@ wait_http() {
 wait_job() {
   for _ in $(seq 1 900); do
     local st
-    st=$(curl -sf -H "X-Etcher-Key: $KEY" "http://127.0.0.1:$PORT/api/status" |
+    st=$(curl -sf -H "X-UsbIsoKey: $KEY" "http://127.0.0.1:$PORT/api/status" |
          python3 -c 'import json,sys; print(json.load(sys.stdin)["job"]["state"])')
     # "idle" is terminal for our purposes: flash_start() sets the job to
     # "preparing" synchronously before returning 202, so an idle job here
@@ -66,7 +66,7 @@ if extra:
     body.update(json.loads(extra))
 req = urllib.request.Request("http://127.0.0.1:%s/api/flash" % sys.argv[5],
     data=json.dumps(body).encode(),
-    headers={"Content-Type": "application/json", "X-Etcher-Key": key})
+    headers={"Content-Type": "application/json", "X-UsbIsoKey": key})
 try:
     r = urllib.request.urlopen(req)
     print(r.status)
@@ -158,9 +158,9 @@ wait_http && ok "server reachable" || { bad "server did not start"; cat "$SB/ser
 say "=== 1. access control (header-only auth) ==="
 code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/api/status")
 [ "$code" = 401 ] && ok "status without key -> 401" || bad "no-key status: $code"
-code=$(curl -s -o /dev/null -w '%{http_code}' -H "X-Etcher-Key: $KEY" "http://127.0.0.1:$PORT/api/status")
-[ "$code" = 200 ] && ok "status with X-Etcher-Key header -> 200" || bad "header-key status: $code"
-code=$(curl -s -o /dev/null -w '%{http_code}' -H "X-Etcher-Key: wrong" -X POST -d '{}' "http://127.0.0.1:$PORT/api/flash")
+code=$(curl -s -o /dev/null -w '%{http_code}' -H "X-UsbIsoKey: $KEY" "http://127.0.0.1:$PORT/api/status")
+[ "$code" = 200 ] && ok "status with X-UsbIsoKey header -> 200" || bad "header-key status: $code"
+code=$(curl -s -o /dev/null -w '%{http_code}' -H "X-UsbIsoKey: wrong" -X POST -d '{}' "http://127.0.0.1:$PORT/api/flash")
 [ "$code" = 401 ] && ok "flash with wrong header key -> 401" || bad "wrong header key flash: $code"
 # Retired credential channels: the correct key in the URL or in the JSON
 # body (and no header) must no longer authenticate anything.
@@ -181,7 +181,7 @@ import json, sys, urllib.request
 port, key = sys.argv[1], sys.argv[2]
 st = json.load(urllib.request.urlopen(urllib.request.Request(
     "http://127.0.0.1:%s/api/status" % port,
-    headers={"X-Etcher-Key": key})))
+    headers={"X-UsbIsoKey": key})))
 imgs = {i["name"]: i for i in st["images"]}
 assert {"gpt.iso", "mbr.iso", "PS5UPDATE.PUP", "big.iso"} <= set(imgs), imgs
 assert imgs["PS5UPDATE.PUP"]["kind"] == "pup"
@@ -200,7 +200,7 @@ body = {"source": sb + "/images/mbr.iso", "device": sb + "/dev/da0",
         "confirm": "ERASE wrong"}
 req = urllib.request.Request("http://127.0.0.1:%s/api/flash" % port,
     data=json.dumps(body).encode(),
-    headers={"Content-Type": "application/json", "X-Etcher-Key": key})
+    headers={"Content-Type": "application/json", "X-UsbIsoKey": key})
 try:
     urllib.request.urlopen(req)
     sys.exit("UNEXPECTED 200")
@@ -247,7 +247,7 @@ port, key, sb = sys.argv[1], sys.argv[2], sys.argv[3]
 
 def get_job():
     req = urllib.request.Request("http://127.0.0.1:%s/api/status" % port,
-                                 headers={"X-Etcher-Key": key})
+                                 headers={"X-UsbIsoKey": key})
     return json.load(urllib.request.urlopen(req))["job"]
 
 before = get_job()
@@ -265,7 +265,7 @@ for label, val in cases:
             "confirm": "ERASE da5", "sha256": val}
     req = urllib.request.Request("http://127.0.0.1:%s/api/flash" % port,
         data=json.dumps(body).encode(),
-        headers={"Content-Type": "application/json", "X-Etcher-Key": key})
+        headers={"Content-Type": "application/json", "X-UsbIsoKey": key})
     try:
         urllib.request.urlopen(req)
         sys.exit("UNEXPECTED success for malformed sha256 case: " + label)
@@ -305,7 +305,7 @@ out=$(flash "$SB/dev/da5" "$SB/images/mbr.iso" \
 echo "$out" | grep -q 202 && ok "accepted, checked at runtime" || bad "sha flash: $out"
 st=$(wait_job)
 [ "$st" = error ] && ok "sha mismatch -> error: $st" || bad "sha mismatch state: $st"
-curl -sf -H "X-Etcher-Key: $KEY" "http://127.0.0.1:$PORT/api/status" |
+curl -sf -H "X-UsbIsoKey: $KEY" "http://127.0.0.1:$PORT/api/status" |
   python3 -c 'import json,sys; j=json.load(sys.stdin)["job"];
 assert "SHA-256 mismatch" in j["error"], j["error"];
 assert j["sha_checked"] is False, j["sha_checked"]' \
@@ -326,7 +326,7 @@ out=$(flash "$SB/dev/da5" "$SB/images/mbr.iso" \
 echo "$out" | grep -q 202 && ok "matching-sha flash accepted" || bad "sha match: $out"
 st=$(wait_job)
 [ "$st" = done ] && ok "matching-sha job: $st" || bad "sha match state: $st"
-curl -sf -H "X-Etcher-Key: $KEY" "http://127.0.0.1:$PORT/api/status" |
+curl -sf -H "X-UsbIsoKey: $KEY" "http://127.0.0.1:$PORT/api/status" |
   python3 -c 'import json,sys; j=json.load(sys.stdin)["job"];
 assert j["sha_checked"] is True, j["sha_checked"];
 assert j["sha256"] == sys.argv[1], j["sha256"]' "$want" \
@@ -676,7 +676,7 @@ EOF
 python3 - "$SB" "$PORT" "$KEY" <<'EOF'
 import json, sys, time, urllib.request
 sb, port, key = sys.argv[1], sys.argv[2], sys.argv[3]
-auth = {"X-Etcher-Key": key}
+auth = {"X-UsbIsoKey": key}
 body = {"source": sb + "/images/mbr.iso", "device": sb + "/dev/da4",
         "confirm": "ERASE da4", "overwrite": True}
 req = urllib.request.Request("http://127.0.0.1:%s/api/flash" % port,
@@ -706,7 +706,7 @@ python3 - "$PORT" "$KEY" <<'EOF'
 import json, re, sys, urllib.request
 raw = urllib.request.urlopen(urllib.request.Request(
     "http://127.0.0.1:%s/api/diag" % sys.argv[1],
-    headers={"X-Etcher-Key": sys.argv[2]})).read()
+    headers={"X-UsbIsoKey": sys.argv[2]})).read()
 try:
     d = json.loads(raw)
 except Exception as e:

@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# PS5 Etcher - payload self-update unit test (host, hermetic).
+#
+# Compiles src/update.c against the local mock transport in
+# test/update_test.c (no network: fixtures are synthetic PS5-shaped
+# ELFs served from a mkdtemp sandbox, and the install directory is
+# redirected with ETCHER_UPDATE_DIR).  Extra CFLAGS can be passed via
+# CFLAGS, e.g. sanitizers:
+#
+#   CFLAGS="-fsanitize=address,undefined" test/run-update.sh
+set -eu
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(dirname "$HERE")"
+CC="${CC:-cc}"
+
+SB="$(mktemp -d "${TMPDIR:-/tmp}/etcher-update-test.XXXXXX")"
+cleanup() {
+  [ "${ETCHER_KEEP:-0}" = 1 ] || rm -rf "$SB"
+}
+trap cleanup EXIT
+
+echo "=== update test (sandbox: $SB) ==="
+# shellcheck disable=SC2086 # CFLAGS word-splitting is intended
+"$CC" -O1 -g -Wall -Wextra -Wno-unused-parameter ${CFLAGS:-} \
+  -D_GNU_SOURCE -I"$ROOT/src" \
+  -o "$SB/update-test" \
+  "$HERE/update_test.c" "$ROOT/src/update.c" "$ROOT/src/sha256.c" \
+  -pthread
+
+"$SB/update-test"
+echo "update test passed"

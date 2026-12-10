@@ -8,6 +8,7 @@
 #include "log.h"
 #include "platform.h"
 #include "scan.h"
+#include "update.h"
 #include "util.h"
 #include "web_assets.h"
 
@@ -45,6 +46,7 @@ static uint64_t      g_drives_at;
 static int           g_port;
 static char          g_ip[64];
 static uint64_t      g_started;
+static int           g_restart;
 static char          g_rootmsg[256];
 
 void
@@ -183,7 +185,7 @@ key_equal(const char *a, const char *b) {
   return diff == 0;
 }
 
-/* Header-only auth. The X-Etcher-Key header is the sole credential:
+/* Header-only auth. The X-UsbIsoKey header is the sole credential:
  * ?key=... URL credentials and JSON-body "key" credentials are retired
  * and deliberately not accepted (401), because URLs leak into proxy and
  * browser history/logs and body credentials invited accidental logging
@@ -202,6 +204,11 @@ void
 api_shutdown(void) {
   flash_cancel(&g_job);
   http_request_shutdown();
+}
+
+int
+api_restart_requested(void) {
+  return g_restart;
 }
 
 /* ------------------------------------------------------------------ */
@@ -364,6 +371,19 @@ download_json(sbuf_t *b) {
 }
 
 static void
+update_json(sbuf_t *b) {
+  update_status_t s;
+  update_status(&s);
+  sbuf_printf(b, "{\"state\":\"%s\",\"busy\":%s,\"can_restart\":%s,\"version\":",
+              s.state, s.busy ? "true" : "false",
+              platform_is_ps5() && update_restart_ready() ? "true" : "false");
+  sbuf_json_string(b, s.version);
+  sbuf_puts(b, ",\"error\":");
+  sbuf_json_string(b, s.error);
+  sbuf_putc(b, '}');
+}
+
+static void
 status_json(sbuf_t *b) {
   refresh_scans(0);
 
@@ -381,6 +401,8 @@ status_json(sbuf_t *b) {
   job_json(b);
   sbuf_puts(b, ",\"download\":");
   download_json(b);
+  sbuf_puts(b, ",\"update\":");
+  update_json(b);
   sbuf_puts(b, ",\"images\":");
   images_json(b);
   sbuf_puts(b, ",\"drives\":");
@@ -518,6 +540,16 @@ flash_result(http_req_t *req, int rc, const char *err) {
   sbuf_free(&b);
 }
 
+static int
+updating(http_req_t *req) {
+  update_status_t s;
+  update_status(&s);
+  if(s.busy) {
+    flash_result(req, -2, "Wait for the payload update to finish");
+  }
+  return s.busy;
+}
+
 static void
 h_flash(http_req_t *req) {
   char source[PATH_MAX] = "", device[64] = "", confirm[64] = "";
@@ -529,6 +561,9 @@ h_flash(http_req_t *req) {
   int  pc_recovery = 0;
   char err[256];
 
+  if(updating(req)) {
+    return;
+  }
   if(!req->body || !req->body_len) {
     const char *msg = "{\"error\":\"empty request\"}";
     http_reply(req, 400, "application/json", msg, strlen(msg));
@@ -644,6 +679,9 @@ h_reset(http_req_t *req) {
   char device[64], confirm[64], err[256];
   int dry = 0;
 
+  if(updating(req)) {
+    return;
+  }
   if(!req->body ||
      json_get_str(req->body, "device", device, sizeof(device)) != 0 ||
      json_get_str(req->body, "confirm", confirm, sizeof(confirm)) != 0 ||
@@ -697,6 +735,9 @@ h_download(http_req_t *req) {
   int torrent = 0;
   int code;
 
+  if(updating(req)) {
+    return;
+  }
   if(!req->body ||
      json_get_str(req->body, "url", url, sizeof(url)) != 0 ||
      json_get_str(req->body, "name", name, sizeof(name)) != 0 ||
@@ -730,6 +771,81 @@ h_cancel(http_req_t *req) {
   http_reply(req, 200, "application/json", "{\"ok\":true}", 11);
 }
 
+static int
+operations_busy(void) {
+  flash_snapshot_t flash;
+  download_status_t download;
+  update_status_t update;
+  flash_snapshot(&g_job, &flash);
+  download_status(&download);
+  update_status(&update);
+  return flash.busy || download.busy || update.busy;
+}
+
+static void
+h_update(http_req_t *req) {
+  char version[24], sha[65], err[256];
+  const char *busy = "Wait for the current operation to finish";
+
+  if(operations_busy()) {
+    flash_result(req, -2, busy);
+    return;
+  }
+  if(!req->body ||
+     json_get_str(req->body, "version", version, sizeof(version)) != 0 ||
+     json_get_str(req->body, "sha256", sha, sizeof(sha)) != 0 ||
+     !sha256_is_hex64(sha)) {
+    flash_result(req, -1, "Release version and its published SHA-256 are required");
+    return;
+  }
+  int rc = update_start(version, sha, err, sizeof(err));
+  flash_result(req, rc, err);
+}
+
+static void
+h_update_stop(http_req_t *req, int restart) {
+  char err[256];
+  if(operations_busy()) {
+    flash_result(req, -2, "Wait for the current operation to finish");
+    return;
+  }
+  if(!update_restart_ready()) {
+    flash_result(req, -1, "Install a verified update first");
+    return;
+  }
+  if(restart && platform_prepare_update_restart(err, sizeof(err)) != 0) {
+    flash_result(req, -1, err);
+    return;
+  }
+  flash_result(req, 0, "");
+  g_restart = restart;
+  http_request_shutdown();
+}
+
+static void
+h_local_key(http_req_t *req) {
+  char loopback[64], localhost[64];
+  snprintf(loopback, sizeof(loopback), "127.0.0.1:%d", g_port);
+  snprintf(localhost, sizeof(localhost), "localhost:%d", g_port);
+
+  /* The native browser opens a literal loopback address. The Host check
+   * rules out a DNS name resolving to loopback; the non-simple header
+   * keeps requests from other browser origins behind a denied preflight. */
+  if(!req->loopback_peer || !req->local_ui || !g_key[0] ||
+     (strcmp(req->host, loopback) && strcmp(req->host, localhost))) {
+    const char *msg = "{\"error\":\"Local browser required\"}";
+    http_reply(req, 401, "application/json", msg, strlen(msg));
+    return;
+  }
+  sbuf_t b;
+  sbuf_init(&b);
+  sbuf_puts(&b, "{\"key\":");
+  sbuf_json_string(&b, g_key);
+  sbuf_putc(&b, '}');
+  http_reply(req, 200, "application/json", b.data, b.len);
+  sbuf_free(&b);
+}
+
 void
 api_handle(http_req_t *req) {
   const char *p = req->path;
@@ -757,7 +873,12 @@ api_handle(http_req_t *req) {
     }
   }
 
-  /* every API call requires the per-run key in the X-Etcher-Key header */
+  if(!strcmp(req->method, "GET") && !strcmp(p, "/api/local-key")) {
+    h_local_key(req);
+    return;
+  }
+
+  /* All other API calls require the key in the X-UsbIsoKey header. */
   if(!api_authorized(req)) {
     const char *msg = "{\"error\":\"unauthorized: key required\"}";
     http_reply(req, 401, "application/json", msg, strlen(msg));
@@ -782,6 +903,18 @@ api_handle(http_req_t *req) {
   }
   if(!strcmp(req->method, "POST") && !strcmp(p, "/api/reset")) {
     h_reset(req);
+    return;
+  }
+  if(!strcmp(req->method, "POST") && !strcmp(p, "/api/update")) {
+    h_update(req);
+    return;
+  }
+  if(!strcmp(req->method, "POST") && !strcmp(p, "/api/update/restart")) {
+    h_update_stop(req, 1);
+    return;
+  }
+  if(!strcmp(req->method, "POST") && !strcmp(p, "/api/update/stop")) {
+    h_update_stop(req, 0);
     return;
   }
   if(!strcmp(req->method, "POST") && !strcmp(p, "/api/cancel")) {

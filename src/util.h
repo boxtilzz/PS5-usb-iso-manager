@@ -7,8 +7,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define ETCHER_NAME    "PS5 Etcher"
-#define ETCHER_VERSION "0.1.0"
+#define ETCHER_NAME    "PS5 USB ISO Manager"
+#define ETCHER_VERSION "0.2.0"
 
 #define ETCHER_MAX_IMAGES 64
 #define ETCHER_MAX_DRIVES 16

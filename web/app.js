@@ -12,7 +12,8 @@ var S = {
   jobShown: false
 };
 
-var KEY = localStorage.getItem("etcher-key") || "";
+var KEY = "";
+try { KEY = localStorage.getItem("usbiso-key") || ""; } catch (e) {}
 
 function $(id) { return document.getElementById(id); }
 
@@ -37,9 +38,9 @@ function fmtDur(s) {
   return s + "s";
 }
 
-function api(path, body) {
+function api(path, body, retried) {
   /* The key travels only in this header -- never in the URL or body. */
-  var headers = { "X-Etcher-Key": KEY };
+  var headers = { "X-UsbIsoKey": KEY };
   var opt = { headers: headers };
   if (body) {
     opt.method = "POST";
@@ -49,6 +50,22 @@ function api(path, body) {
   return fetch(path, opt)
     .then(function (r) {
       if (r.status === 401) {
+        var host = window.location.hostname;
+        if (!retried && (host === "127.0.0.1" || host === "localhost")) {
+          return fetch("/api/local-key", { headers: { "X-UsbIso-Local": "1" } })
+            .then(function (local) {
+              if (!local.ok) throw new Error("Local browser key unavailable");
+              return local.json();
+            }).then(function (auth) {
+              if (!auth.key) throw new Error("Local browser key unavailable");
+              KEY = auth.key;
+              $("keymodal").classList.add("hidden");
+              return api(path, body, true);
+            }).catch(function (err) {
+              showKeyPrompt();
+              throw err;
+            });
+        }
         showKeyPrompt();
         throw new Error("unauthorized");
       }
@@ -63,7 +80,7 @@ function showKeyPrompt() {
 
 function saveKey() {
   KEY = ($("k-input").value || "").trim();
-  localStorage.setItem("etcher-key", KEY);
+  try { localStorage.setItem("usbiso-key", KEY); } catch (e) {}
   $("keymodal").classList.add("hidden");
   poll();
 }
@@ -320,7 +337,7 @@ function openResetModal() {
   if (S.busy || !drv || !drv.accessible || drv.protected) return;
   S.resetDevice = drv.path;
   $("m-text").textContent = "Reset " + drv.path + " (" + fmtBytes(drv.size) +
-    ")? All addressable sectors will be overwritten and checked. Etcher will " +
+    ")? All addressable sectors will be overwritten and checked. USB ISO Manager will " +
     "write a new disk GUID, protective MBR, and empty primary and backup GPT. " +
     "All files and partitions will be lost.";
   showConfirm("RESET " + drv.path.replace(/^.*\//, ""), "Reset USB");
@@ -502,6 +519,67 @@ function startDownload(e) {
   });
 }
 
+function renderUpdate(st) {
+  var job = st.update;
+  if (!job) return;
+  var busy = job.busy || S.busy || (st.download && st.download.busy);
+  $("update-current").textContent = "Running version: " + st.version;
+  $("update-install").disabled = busy;
+  $("update-restart").hidden = !job.can_restart;
+  $("update-restart").disabled = busy;
+  $("update-stop").hidden = job.state !== "done";
+  $("update-stop").disabled = busy;
+
+  var text = "";
+  if (job.busy) {
+    text = "Downloading and verifying " + job.version + "…";
+  } else if (job.state === "error") {
+    text = job.error;
+  } else if (job.state === "done") {
+    text = "Installed " + job.version + ". Select Restart via elfldr, or stop this instance and launch the new payload from your manager.";
+  }
+  $("update-status").textContent = text;
+}
+
+function installUpdate(event) {
+  event.preventDefault();
+  $("update-error").textContent = "";
+  $("update-install").disabled = true;
+  api("/api/update", {
+    version: $("update-version").value.trim(),
+    sha256: $("update-sha").value.trim()
+  }).then(function (r) {
+    if (r.status !== 202) {
+      $("update-error").textContent = r.json.error || "Could not install update.";
+    }
+    poll();
+  }).catch(function () {
+    $("update-install").disabled = false;
+    $("update-error").textContent = "Could not contact the payload.";
+  });
+}
+
+function stopForUpdate(restart) {
+  if (!restart && !window.confirm("Stop USB ISO Manager? Open the installed update using your payload manager to start it again.")) return;
+  $("update-error").textContent = "";
+  var button = $(restart ? "update-restart" : "update-stop");
+  button.disabled = true;
+  api(restart ? "/api/update/restart" : "/api/update/stop", {}).then(function (r) {
+    if (r.status !== 202) {
+      $("update-error").textContent = r.json.error || "Could not stop the payload.";
+      button.disabled = false;
+      return;
+    }
+    $("update-error").textContent = restart
+      ? "Restart requested. The new payload should reopen this page."
+      : "Stopped. Launch /data/homebrew/PS5ISOManager/eboot.elf from your manager.";
+    if (restart) poll();
+  }).catch(function () {
+    $("update-error").textContent = "Could not contact the payload.";
+    button.disabled = false;
+  });
+}
+
 function poll() {
   api("/api/status").then(function (r) {
     S.status = r.json;
@@ -512,9 +590,12 @@ function poll() {
     updateActions();
     renderJob(r.json);
     renderDownload(r.json.download);
+    renderUpdate(r.json);
 
     clearTimeout(S.timer);
-    S.timer = setTimeout(poll, S.busy || (r.json.download && r.json.download.busy) ? 600 : 1500);
+    var active = S.busy || (r.json.download && r.json.download.busy) ||
+      (r.json.update && r.json.update.busy);
+    S.timer = setTimeout(poll, active ? 600 : 1500);
   }).catch(function () {
     renderConn(false);
     clearTimeout(S.timer);
@@ -533,6 +614,9 @@ function loadDiag() {
 /* ---------------------------------------------------------------- */
 
 window.addEventListener("DOMContentLoaded", function () {
+  $("update-form").addEventListener("submit", installUpdate);
+  $("update-restart").addEventListener("click", function () { stopForUpdate(true); });
+  $("update-stop").addEventListener("click", function () { stopForUpdate(false); });
   $("download-source").addEventListener("change", applyDownloadSource);
   $("pc-recovery-preset").addEventListener("change", updateActions);
   $("download-form").addEventListener("submit", startDownload);
