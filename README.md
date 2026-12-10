@@ -129,11 +129,39 @@ $ ftp> put icon0.png       /data/homebrew/PS5ISOManager/sce_sys/icon0.png
 Select **PS5 USB ISO Manager** in websrv. Its `homebrew.js` launches `eboot.elf`
 as a daemon; the ELF opens the PS5 browser after binding.
 
+This `sce_sys/icon0.png` is the icon shown in the **websrv launcher page** —
+it is not a PS5 home-screen tile. It does survive quitting the manager:
+relaunching it from websrv sends the ELF again, and if a copy is still
+running the new launch simply reopens the running copy's UI instead of
+failing to bind the port.
+
+**Optional — PS5 home-screen tile (experimental).** The release includes
+`xmb/install-xmb.elf`, a one-time installer following the same pattern
+ps5-payload-dev's ftpsrv installer uses: it registers a title
+(`ISOM00001`, "PS5 USB ISO Manager") with that icon and a link that opens
+a small websrv page (`xmb/websrv.html`) which starts the manager as a
+daemon. Send `install-xmb.elf` once with your compatible ELF loader,
+then return to the PS5 home screen. Using the tile requires websrv on
+port 8080 and the ELF loader to be running. This is a homebrew browser
+shortcut, and registration has not been verified on physical hardware.
+It launches `/data/homebrew/PS5ISOManager/eboot.elf` if installed or uses
+the embedded copy. The installer refuses to overwrite an existing title
+or remove an app.
+
 **Option C — another payload manager:** use `ps5_iso_manager.elf` as a raw ELF
 with any manager that supports your installed loader and SDK payloads.
 
 Port defaults to **50000**; change with `--port N` (argv is honoured by
-loaders that pass arguments).
+loaders that pass arguments). If a copy is already running on that port,
+launching again reopens the running copy's UI and exits without starting
+a second server (older pre-Quit builds are recognised by their web UI
+and reported with update instructions). Stop the running copy with the
+UI's **Quit** action once no flash, download or update is running; after
+that, relaunch from websrv or the home-screen tile — there is no need to
+send the ELF from the Files app again. If an unrelated service occupies
+the port and responds, the manager tries a nearby loopback port and
+shows the actual address. If the port is unresponsive, the new launch
+does not start another writer.
 
 CLI options:
 
@@ -188,15 +216,15 @@ for a newer release, pick its USB installer from the
 [Bluefin Server guide](https://docs.projectbluefin.io/server) and use
 **Custom Linux image URL**. Each flash writes one installer per USB stick.
 
-Use **Publisher checksums**, **Checksum signature**, and the publisher's
-guide to verify the manifest independently. Paste the verified checksum
-file or the SHA-256 for the exact upstream artifact and confirm manual
-verification. The payload matches rows against the original artifact name
-even if you change **Save as**, and compares the downloaded bytes before
-adding the image to the library. The payload cannot verify Bluefin's
-signatures itself.
+Choose a listed image and press **Download**. The payload supplies its
+SHA-256 automatically and compares it before adding the image to the
+library. **Show checksum and file details** displays the exact pin and
+links to the publisher's checksum and signature. The workstation URL
+rolls forward; if the publisher replaces it, the pinned preset refuses
+the changed bytes. Use a newer payload or **Custom image link** with an
+independently checked checksum in that case.
 
-In **Choose image**, open **Download an image on the PS5**. Paste a direct
+For other images choose **Custom image link** and paste a direct
 HTTP(S) link from a distribution's mirror, enter an image name such as
 `debian.iso`, and optionally enter the publisher's SHA-256. The payload
 downloads the file into `/data/PS5ISOManagerDownloads`; the browser only controls
@@ -283,11 +311,12 @@ logged in the result card and in **Diagnostics**.
 
 Select the USB in **Select drive**, then choose an action:
 
-- **Inspect only** scans the drive without opening it for writing or unmounting it.
+- **Inspect only** samples the beginning and end of the drive without
+  requesting write access or unmounting. Find it under **Advanced options**.
 - **Erase to empty GPT**, then type `RESET daN` to clear the entire drive
   and build a fresh GPT with no partitions. Choose this if you want a
   blank disk layout. Flashing a Linux installer later replaces that layout.
-- **Restore FAT32**, then type `FORMAT daN` to clear the entire drive and
+- **Recover USB**, then type `FORMAT daN` to clear the entire drive and
   build one blank MBR-partitioned FAT32 volume. Use this for ordinary USB
   files; it does not create PlayStation USB extended storage. FAT32
   supports files smaller than 4 GiB. Drive size and sector constraints

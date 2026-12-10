@@ -11,10 +11,12 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
-/* PS5/FreeBSD statfs names are _MNAMELEN (1024)-byte arrays; keep the
- * destination at least as large so a long but valid mount source/path is
- * rejected by an explicit length check only when it truly does not fit,
- * not merely because the local copy was smaller. */
+/* PS5/FreeBSD 11 statfs name fields are only MNAMELEN (88) / MFSNAMELEN
+ * (16) bytes - not the 1024-byte _MNAMELEN of newer ABIs.  The
+ * destinations below are deliberately larger than the kernel fields
+ * so a valid kernel name is never rejected for destination size; a
+ * name that does not fit here (or is unterminated in the kernel
+ * field) rejects the whole snapshot fail-closed. */
 #define PLATFORM_MOUNT_FIELD_MAX 1024
 
 typedef struct {
@@ -69,8 +71,22 @@ int platform_switch_root(char *msg, size_t msglen);
 /* Returns the number of mounts, or -1 on any failure.  -1 also covers
  * truncation: if the complete list does not fit in max entries (or a
  * field does not fit its buffer) the caller must not treat a partial
- * list as complete, so this fails closed instead. */
+ * list as complete, so this fails closed instead.  On PS5 the
+ * snapshot is a direct getfsstat(MNT_NOWAIT) walk (never MNT_WAIT,
+ * which can block forever refreshing a removed USB filesystem);
+ * on failure errno is set to the positive kernel errno when one
+ * exists and the failure is logged with its reason. */
 int platform_list_mounts(mount_info_t *out, int max);
+
+/* Same snapshot as platform_list_mounts, plus a human-readable
+ * failure reason in err[0..errlen) on -1 (e.g. the getfsstat errno,
+ * a capacity/truncation refusal, or a statfs ABI mismatch) so
+ * diagnostics can show *why* the mount state is unknown instead of
+ * a bare "unknown".  errno is likewise set on failure.  A NULL/empty
+ * err buffer is allowed and behaves exactly like
+ * platform_list_mounts. */
+int platform_list_mounts_ex(mount_info_t *out, int max, char *err,
+                            size_t errlen);
 int platform_list_disks(char names[][16], int max);
 int platform_disk_path(const char *name, char *out, size_t outsz);
 

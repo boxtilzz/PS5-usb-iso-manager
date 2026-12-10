@@ -112,6 +112,22 @@ platform_list_mounts(mount_info_t *out, int max) {
 }
 
 int
+platform_list_mounts_ex(mount_info_t *out, int max, char *err, size_t errlen) {
+  errno = 0;
+  int count = platform_list_mounts(out, max);
+  if(count < 0) {
+    int failure = errno ? errno : EIO;
+    if(err && errlen) {
+      snprintf(err, errlen, "Cannot read a complete mount table: %s", strerror(failure));
+    }
+    errno = failure;
+  } else if(err && errlen) {
+    err[0] = '\0';
+  }
+  return count;
+}
+
+int
 platform_list_disks(char names[][16], int max) {
   const char    *dirpath = dev_dir();
   DIR           *dir;

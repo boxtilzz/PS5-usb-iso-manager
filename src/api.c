@@ -28,11 +28,13 @@
 #if defined(__linux__)
 #include <sys/random.h> /* getrandom() */
 #endif
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
 #define IMAGE_CACHE_MS 2000
 #define DRIVE_CACHE_MS 1000
+#define SCAN_SLOW_MS 5000
 #define APPROVAL_MOUNT_MAX 256
 
 static void refresh_scans(int force);
@@ -46,6 +48,15 @@ static uint64_t      g_images_at;
 static drive_info_t  g_drives[ETCHER_MAX_DRIVES];
 static int           g_ndrives;
 static uint64_t      g_drives_at;
+static mount_info_t  g_mounts[APPROVAL_MOUNT_MAX];
+static int           g_nmounts = -1;
+static int           g_mount_error;
+static char          g_mount_reason[256];
+static int           g_async_scan;
+static pthread_mutex_t g_scan_lock = PTHREAD_MUTEX_INITIALIZER;
+/* A nonzero start time means one probe of that kind is in flight. */
+static uint64_t g_drive_scan_started, g_image_scan_started;
+static int g_scan_error;
 static int           g_port;
 static char          g_ip[64];
 static uint64_t      g_started;
@@ -78,6 +89,7 @@ api_init(int port) {
   }
 
   flash_job_init(&g_job);
+  g_async_scan = platform_is_ps5() || getenv("ETCHER_ASYNC_SCAN") != NULL;
   refresh_scans(1);
 }
 
@@ -236,19 +248,113 @@ api_restart_requested(void) {
 /* scans                                                               */
 /* ------------------------------------------------------------------ */
 
+static void *
+scan_images_task(void *unused) {
+  (void)unused;
+  image_info_t *images = calloc(ETCHER_MAX_IMAGES, sizeof(*images));
+  char err[64];
+  int count = images ? scan_images(images, ETCHER_MAX_IMAGES, err, sizeof(err)) : 0;
+  pthread_mutex_lock(&g_scan_lock);
+  if(images && count >= 0) {
+    memcpy(g_images, images, (size_t)count * sizeof(*images));
+    g_nimages = count;
+  }
+  g_images_at = now_ms();
+  g_image_scan_started = 0;
+  pthread_mutex_unlock(&g_scan_lock);
+  free(images);
+  return NULL;
+}
+
+static void *
+scan_drives_task(void *unused) {
+  (void)unused;
+  drive_info_t *drives = calloc(ETCHER_MAX_DRIVES, sizeof(*drives));
+  mount_info_t *mounts = calloc(APPROVAL_MOUNT_MAX, sizeof(*mounts));
+  char reason[sizeof(g_mount_reason)] = "";
+  errno = 0;
+  int nm = mounts ? platform_list_mounts_ex(mounts, APPROVAL_MOUNT_MAX,
+                                            reason, sizeof(reason)) : -1;
+  int mount_error = nm >= 0 ? 0 : (mounts ? errno : ENOMEM);
+  int nd = drives ? scan_drives_snapshot(drives, ETCHER_MAX_DRIVES, mounts, nm,
+                                        !platform_is_ps5()) : 0;
+  pthread_mutex_lock(&g_scan_lock);
+  if(nd > 0) {
+    memcpy(g_drives, drives, (size_t)nd * sizeof(*drives));
+  }
+  if(nm > 0) {
+    memcpy(g_mounts, mounts, (size_t)nm * sizeof(*mounts));
+  }
+  g_ndrives = nd;
+  g_nmounts = nm;
+  g_mount_error = mount_error;
+  snprintf(g_mount_reason, sizeof(g_mount_reason), "%s", reason);
+  g_scan_error = drives && mounts ? 0 : ENOMEM;
+  g_drives_at = now_ms();
+  g_drive_scan_started = 0;
+  pthread_mutex_unlock(&g_scan_lock);
+  free(mounts);
+  free(drives);
+  return NULL;
+}
+
+static void
+start_scan(void *(*task)(void *), uint64_t *started, uint64_t now) {
+  pthread_t thread;
+  *started = now;
+  int rc = pthread_create(&thread, NULL, task, NULL);
+  if(rc == 0) {
+    pthread_detach(thread);
+  } else {
+    *started = 0;
+    if(task == scan_drives_task) {
+      g_scan_error = rc;
+    }
+  }
+}
+
 static void
 refresh_scans(int force) {
   uint64_t now = now_ms();
-  char     err[64];
+  if(!g_async_scan) {
+    if(force || now - g_drives_at >= DRIVE_CACHE_MS) {
+      scan_drives_task(NULL);
+    }
+    if(force || now - g_images_at >= IMAGE_CACHE_MS) {
+      scan_images_task(NULL);
+    }
+    return;
+  }
+  pthread_mutex_lock(&g_scan_lock);
+  if(!g_drive_scan_started && (force || now - g_drives_at >= DRIVE_CACHE_MS)) {
+    start_scan(scan_drives_task, &g_drive_scan_started, now);
+  }
+  if(!g_image_scan_started && (force || now - g_images_at >= IMAGE_CACHE_MS)) {
+    start_scan(scan_images_task, &g_image_scan_started, now);
+  }
+  pthread_mutex_unlock(&g_scan_lock);
+}
 
-  if(force || now - g_images_at >= IMAGE_CACHE_MS) {
-    g_nimages = scan_images(g_images, ETCHER_MAX_IMAGES, err, sizeof(err));
-    g_images_at = now;
-  }
-  if(force || now - g_drives_at >= DRIVE_CACHE_MS) {
-    g_ndrives = scan_drives(g_drives, ETCHER_MAX_DRIVES);
-    g_drives_at = now;
-  }
+/* Read under g_scan_lock. Cached data is display-only; authorization
+ * still checks a fresh complete mount inventory and pinned descriptors. */
+static int
+drive_scan_stalled(void) {
+  return g_scan_error || (g_drive_scan_started &&
+                         now_ms() - g_drive_scan_started >= SCAN_SLOW_MS);
+}
+
+static void
+scan_state_json(sbuf_t *b) {
+  sbuf_printf(b, "\"scan\":{\"busy\":%s,\"stalled\":%s,\"ready\":%s,"
+                 "\"images_scanning\":%s,\"error\":%d,\"mount_error\":%d,"
+                 "\"mount_reason\":",
+              g_drive_scan_started ? "true" : "false",
+              drive_scan_stalled() ? "true" : "false",
+              g_drives_at ? "true" : "false",
+              g_image_scan_started ? "true" : "false", g_scan_error,
+              g_mount_error);
+  sbuf_json_string(b, g_mount_reason);
+  sbuf_putc(b, '}');
 }
 
 /* ------------------------------------------------------------------ */
@@ -405,9 +511,39 @@ download_json(sbuf_t *b) {
   sbuf_json_string(b, s.path);
   sbuf_puts(b, ",\"sha256\":");
   sbuf_json_string(b, s.sha256);
+  sbuf_puts(b, ",\"expected_sha256\":");
+  sbuf_json_string(b, s.expected_sha256);
+  sbuf_puts(b, ",\"preset\":");
+  sbuf_json_string(b, download_preset_id(s.preset));
   sbuf_printf(b, ",\"sha_checked\":%s,\"error\":", s.sha_checked ? "true" : "false");
   sbuf_json_string(b, s.error);
   sbuf_putc(b, '}');
+}
+
+static void
+presets_json(sbuf_t *b) {
+  sbuf_putc(b, '[');
+  for(int i = DOWNLOAD_PRESET_BLUEFIN; i <= DOWNLOAD_PRESET_BLUEFIN_SERVER; i++) {
+    download_preset_info_t info;
+    if(!download_preset_lookup(download_preset_id(i), &info)) {
+      break;
+    }
+    if(i != DOWNLOAD_PRESET_BLUEFIN) {
+      sbuf_putc(b, ',');
+    }
+    sbuf_puts(b, "{\"id\":");
+    sbuf_json_string(b, info.id);
+    sbuf_puts(b, ",\"artifact\":");
+    sbuf_json_string(b, info.artifact);
+    sbuf_puts(b, ",\"sha256\":");
+    sbuf_json_string(b, info.sha256);
+    sbuf_puts(b, ",\"checksum_url\":");
+    sbuf_json_string(b, info.checksum_url);
+    sbuf_puts(b, ",\"signature_url\":");
+    sbuf_json_string(b, info.signature_url);
+    sbuf_printf(b, ",\"size\":%llu}", (unsigned long long)info.size);
+  }
+  sbuf_putc(b, ']');
 }
 
 static void
@@ -454,12 +590,18 @@ status_json(sbuf_t *b, int view_only) {
   job_json(b);
   sbuf_puts(b, ",\"download\":");
   download_json(b);
+  sbuf_puts(b, ",\"presets\":");
+  presets_json(b);
   sbuf_puts(b, ",\"update\":");
   update_json(b);
+  pthread_mutex_lock(&g_scan_lock);
+  sbuf_putc(b, ',');
+  scan_state_json(b);
   sbuf_puts(b, ",\"images\":");
   images_json(b);
   sbuf_puts(b, ",\"drives\":");
   drives_json(b);
+  pthread_mutex_unlock(&g_scan_lock);
   sbuf_puts(b, ",\"log\":");
   log_json(b);
   sbuf_putc(b, '}');
@@ -467,34 +609,35 @@ status_json(sbuf_t *b, int view_only) {
 
 static void
 diag_json(sbuf_t *b) {
-  mount_info_t *mounts = malloc(APPROVAL_MOUNT_MAX * sizeof(*mounts));
-  int nm = mounts ? platform_list_mounts(mounts, APPROVAL_MOUNT_MAX) : -1;
-
-  refresh_scans(1);
+  refresh_scans(!g_async_scan);
 
   sbuf_printf(b, "{\"platform\":\"%s\",\"ip\":", platform_name());
   sbuf_json_string(b, g_ip);
   sbuf_printf(b, ",\"port\":%d,\"fw\":\"0x%08x\",\"root\":", g_port,
               platform_fw_version());
   sbuf_json_string(b, g_rootmsg);
-  sbuf_printf(b, ",\"mounts_known\":%s,\"mounts\":[", nm >= 0 ? "true" : "false");
-  for(int i = 0; i < nm; i++) {
+  pthread_mutex_lock(&g_scan_lock);
+  sbuf_putc(b, ',');
+  scan_state_json(b);
+  sbuf_printf(b, ",\"mounts_known\":%s,\"mounts\":[",
+              g_nmounts >= 0 && !drive_scan_stalled() ? "true" : "false");
+  for(int i = 0; i < g_nmounts; i++) {
     if(i) {
       sbuf_putc(b, ',');
     }
     sbuf_printf(b, "{\"source\":");
-    sbuf_json_string(b, mounts[i].source);
+    sbuf_json_string(b, g_mounts[i].source);
     sbuf_printf(b, ",\"mountpoint\":");
-    sbuf_json_string(b, mounts[i].mountpoint);
+    sbuf_json_string(b, g_mounts[i].mountpoint);
     sbuf_printf(b, ",\"fstype\":");
-    sbuf_json_string(b, mounts[i].fstype);
+    sbuf_json_string(b, g_mounts[i].fstype);
     sbuf_putc(b, '}');
   }
-  free(mounts);
   sbuf_puts(b, "],\"disks\":");
   drives_json(b);
   sbuf_puts(b, ",\"images\":");
   images_json(b);
+  pthread_mutex_unlock(&g_scan_lock);
   sbuf_puts(b, ",\"log\":");
   log_json(b);
   sbuf_putc(b, '}');
@@ -694,6 +837,9 @@ parse_flash(const http_req_t *req, drive_options_t *o) {
   if(o->sha[0] && !sha256_is_hex64(o->sha)) {
     return "sha256 must be 64 hex characters";
   }
+  if(!o->sha[0]) {
+    download_preset_reference(o->source, o->sha);
+  }
   const char *ext = strrchr(o->source, '.');
   int pup = ext && !strcasecmp(ext, ".pup");
   if(!strcmp(mode, "auto")) {
@@ -798,22 +944,18 @@ approval_inventory(unsigned char digest[32]) {
   qsort(names, (size_t)nd, sizeof(names[0]), compare_disk_names);
   for(int i = 0; i < nd; i++) {
     char path[64];
-    platform_media_info_t info = {0};
-    int fd = -1;
-    int rc = platform_disk_path(names[i], path, sizeof(path));
-    if(rc == 0) {
-      rc = platform_open_media(path, 0, &fd, &info);
-    }
+    struct stat st;
+    /* A topology check must not issue media I/O to other drives.
+     * The selected drive is pinned and checked separately. */
+    int rc = platform_disk_path(names[i], path, sizeof(path)) == 0
+               ? lstat(path, &st) : -1;
     sha256_update(&hash, names[i], strlen(names[i]) + 1);
     sha256_update(&hash, &rc, sizeof(rc));
     if(rc == 0) {
-      sha256_update(&hash, &info.device, sizeof(info.device));
-      sha256_update(&hash, &info.fsdev, sizeof(info.fsdev));
-      sha256_update(&hash, &info.inode, sizeof(info.inode));
-      sha256_update(&hash, &info.size, sizeof(info.size));
-      sha256_update(&hash, &info.sector, sizeof(info.sector));
-      sha256_update(&hash, info.provider_id, strlen(info.provider_id) + 1);
-      close(fd);
+      sha256_update(&hash, &st.st_rdev, sizeof(st.st_rdev));
+      sha256_update(&hash, &st.st_dev, sizeof(st.st_dev));
+      sha256_update(&hash, &st.st_ino, sizeof(st.st_ino));
+      sha256_update(&hash, &st.st_mode, sizeof(st.st_mode));
     }
   }
   sha256_update(&hash, &nm, sizeof(nm));
@@ -848,6 +990,18 @@ h_drive_preview(http_req_t *req, int operation, int inspect) {
   char err[256], confirm[64];
   if(updating(req)) {
     return;
+  }
+  if(g_async_scan) {
+    pthread_mutex_lock(&g_scan_lock);
+    int stalled = drive_scan_stalled();
+    int ready = g_drives_at != 0;
+    pthread_mutex_unlock(&g_scan_lock);
+    if(stalled || !ready) {
+      flash_result(req, -2, stalled ?
+        "The console's USB scan is not responding. Reconnect the drive and wait for the scan." :
+        "Waiting for the initial USB scan.");
+      return;
+    }
   }
   if(operation != FJ_MODE_IMAGE) {
     drive_field_t fields[] = { DRIVE_TEXT("device", o.device) };
@@ -1042,6 +1196,21 @@ h_download(http_req_t *req) {
 }
 
 static void
+h_download_preset(http_req_t *req) {
+  char preset[24] = "", err[256];
+  drive_field_t fields[] = { DRIVE_TEXT("preset", preset) };
+  if(updating(req)) {
+    return;
+  }
+  if(drive_object(req, fields, 1) != 0 || !preset[0]) {
+    flash_result(req, -1, "Choose a listed download");
+    return;
+  }
+  int rc = download_start_preset(preset, err, sizeof(err));
+  flash_result(req, rc, err);
+}
+
+static void
 h_cancel(http_req_t *req) {
   flash_cancel(&g_job);
   http_reply(req, 200, "application/json", "{\"ok\":true}", 11);
@@ -1056,6 +1225,17 @@ operations_busy(void) {
   download_status(&download);
   update_status(&update);
   return flash.busy || download.busy || update.busy;
+}
+
+static void
+h_quit(http_req_t *req) {
+  if(operations_busy()) {
+    flash_result(req, -2, "Finish or cancel the current operation before quitting.");
+    return;
+  }
+  approval_discard();
+  flash_result(req, 0, "");
+  http_request_shutdown();
 }
 
 static void
@@ -1123,6 +1303,12 @@ api_handle(http_req_t *req) {
   if(g_approval.target_fd >= 0 && approval_expired()) {
     approval_discard();
   }
+  if(!strcmp(req->method, "GET") && !strcmp(p, "/app-id") &&
+     control_peer(req)) {
+    static const char id[] = "PS5 USB ISO Manager " ETCHER_VERSION "\n";
+    http_reply(req, 200, "text/plain", id, sizeof(id) - 1);
+    return;
+  }
 
   if(strncmp(p, "/api/", 5) && !strcmp(req->method, "GET")) {
     /* static assets are served without the key */
@@ -1176,6 +1362,15 @@ api_handle(http_req_t *req) {
     http_reply(req, 403, "application/json", msg, strlen(msg));
     return;
   }
+  if(!strcmp(req->method, "POST") && !strcmp(p, "/api/quit")) {
+    h_quit(req);
+    return;
+  }
+  if(!strcmp(req->method, "POST") && !strcmp(p, "/api/rescan")) {
+    refresh_scans(1);
+    flash_result(req, 0, "");
+    return;
+  }
   if(!strcmp(req->method, "POST") && !strcmp(p, "/api/flash/preview")) {
     h_drive_preview(req, FJ_MODE_IMAGE, 0);
     return;
@@ -1222,6 +1417,10 @@ api_handle(http_req_t *req) {
   }
   if(!strcmp(req->method, "POST") && !strcmp(p, "/api/download")) {
     h_download(req);
+    return;
+  }
+  if(!strcmp(req->method, "POST") && !strcmp(p, "/api/download/preset")) {
+    h_download_preset(req);
     return;
   }
   if(!strcmp(req->method, "POST") && !strcmp(p, "/api/download/cancel")) {

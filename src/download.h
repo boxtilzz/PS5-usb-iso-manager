@@ -8,9 +8,34 @@
 #define DOWNLOAD_MAX_NAME 128
 #define DOWNLOAD_PS5_DIR "/data/PS5ISOManagerDownloads"
 
+/* Built-in pinned presets (table in download.c).
+ * A preset download takes its URL, canonical saved filename and expected
+ * SHA-256 entirely from the compiled-in table: the caller supplies only
+ * the preset id, nothing else can be overridden.  No checksum manifest
+ * is fetched or trusted at run time. */
+typedef enum {
+  DOWNLOAD_PRESET_NONE = 0,
+  DOWNLOAD_PRESET_BLUEFIN,
+  DOWNLOAD_PRESET_BLUEFIN_SERVER,
+} download_preset_t;
+
+typedef struct {
+  download_preset_t preset;
+  const char *id;           /* "bluefin" | "bluefin-server" */
+  const char *artifact;     /* canonical upstream (and saved) filename */
+  const char *url;          /* download URL (immutable where offered) */
+  const char *sha256;       /* pinned lowercase SHA-256 (trust anchor) */
+  const char *checksum_url; /* publisher manifest, for display/linking */
+  const char *signature_url;/* publisher signature, for display/linking */
+  const char *guide_url;
+  uint64_t size;            /* expected byte size; 0 = not pinned */
+} download_preset_info_t;
+
 typedef struct {
   const char *state;
   int busy, torrents, sha_checked;
+  download_preset_t preset;     /* preset of the current/last download */
+  char expected_sha256[65];     /* pin (preset) or supplied digest, if any */
   uint64_t bytes, total;
   char path[512], sha256[65], error[256];
 } download_status_t;
@@ -18,6 +43,36 @@ typedef struct {
 /* Returns -2 for a busy worker, -1 for invalid input, 0 for accepted. */
 int download_start(const char *url, const char *name, const char *sha256,
                    int torrent, char *err, size_t errlen);
+
+/* Start a pinned preset download.  preset must be exactly "bluefin"
+ * (Workstation x86_64 ISO) or "bluefin-server" (Server USB installer
+ * v26.12.3412).  The saved filename is the canonical artifact name from
+ * the table.  Same return convention as download_start().  Like every
+ * download, the preset digest is compared against the staged bytes
+ * before the file is published into the image list; a mismatch (for
+ * example a stale workstation pin after an upstream rotation) fails
+ * closed and publishes nothing.  Starting a preset never flashes. */
+int download_start_preset(const char *preset, char *err, size_t errlen);
+
+/* Fill *out (when non-NULL) with the preset table row for id.
+ * Returns 1 when id is a known preset, 0 otherwise. */
+int download_preset_lookup(const char *id, download_preset_info_t *out);
+
+/* API/JSON string for a preset enum: "bluefin", "bluefin-server" or "". */
+const char *download_preset_id(download_preset_t preset);
+
+/* Restart-proof preset reference: when the basename of path is a
+ * preset's canonical artifact name, copy that preset's pinned digest
+ * into sha (a 65-byte buffer) and return 1; otherwise return 0 and set
+ * sha[0] to '\0'.  Renamed copies deliberately do not match -- presets
+ * are always saved under the canonical name.  Use this to recover the
+ * expected digest for an already-downloaded preset image (e.g. for
+ * the PC-recovery flash gate) after a payload restart, when the
+ * in-memory download status is gone.  The returned pin is not proof
+ * by itself: the caller must still hash the file and compare, which
+ * flash does before writing anything. */
+int download_preset_reference(const char *path, char sha[65]);
+
 void download_cancel(void);
 void download_shutdown(void);
 void download_status(download_status_t *status);

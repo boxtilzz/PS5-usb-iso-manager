@@ -35,13 +35,105 @@ static download_status_t status = {
 };
 static struct {
   char url[DOWNLOAD_MAX_URL], name[DOWNLOAD_MAX_NAME], sha256[65];
+  download_preset_t preset;
+  uint64_t expected_size;
   int torrent;
 } request;
+
+/* Pinned Bluefin presets.  Digests/sizes vetted 2026-12-10 against the
+ * official publisher artifacts over HTTPS -- never fetched at run time:
+ *  - bluefin-server v26.12.3412: immutable GitHub release URL.  The row
+ *    in the release SHA256SUMS (GPG-valid against the official repo
+ *    pubring, fingerprint 7A87E575D29F60A49B20D475709B547795F99C34)
+ *    matches both GitHub's asset digest and an earlier full-file
+ *    download hash of all 967,344,640 bytes.
+ *  - bluefin workstation: upstream serves this only from a rolling
+ *    object (it rotates to bluefin-stable-x86_64-backup-N.iso, there
+ *    is no versioned direct URL), so the pin below is the CHECKSUM
+ *    digest current at vetting time (5,903,499,776 bytes; its
+ *    Sigstore bundle names the official projectbluefin/dakota
+ *    daily-iso workflow).  After the next upstream promotion the
+ *    bytes will differ and the preset fails closed until a payload
+ *    update re-pins it -- that is deliberate, not a fallback to
+ *    trusting the unsigned rolling manifest. */
+static const download_preset_info_t download_presets[] = {
+  {
+    DOWNLOAD_PRESET_BLUEFIN, "bluefin", "bluefin-stable-x86_64.iso",
+    "https://projectbluefin.dev/bluefin-stable-x86_64.iso",
+    "0c10b43d2b425a5fabb28051dc199533c8669d59399e8660b7b238c2f2991e6b",
+    "https://projectbluefin.dev/bluefin-stable-x86_64.iso-CHECKSUM",
+    "https://projectbluefin.dev/bluefin-stable-x86_64.iso-CHECKSUM.sigstore.json",
+    "https://docs.projectbluefin.io/downloads",
+    5903499776ull,
+  },
+  {
+    DOWNLOAD_PRESET_BLUEFIN_SERVER, "bluefin-server",
+    "bluefin-server-installer_26.12.3412.raw",
+    "https://github.com/projectbluefin/server/releases/download/"
+    "v26.12.3412/bluefin-server-installer_26.12.3412.raw",
+    "7d2f94a16a4004b9545d92b9f231a332e4275b6f0afff0432ef68fa4df60b354",
+    "https://github.com/projectbluefin/server/releases/download/"
+    "v26.12.3412/SHA256SUMS",
+    "https://github.com/projectbluefin/server/releases/download/"
+    "v26.12.3412/SHA256SUMS.gpg",
+    "https://docs.projectbluefin.io/server",
+    967344640ull,
+  },
+};
+
+int
+download_preset_lookup(const char *id, download_preset_info_t *out) {
+  if(!id) {
+    return 0;
+  }
+  for(size_t i = 0; i < sizeof(download_presets) / sizeof(download_presets[0]); i++) {
+    if(!strcmp(id, download_presets[i].id)) {
+      if(out) {
+        *out = download_presets[i];
+      }
+      return 1;
+    }
+  }
+  return 0;
+}
+
+const char *
+download_preset_id(download_preset_t preset) {
+  for(size_t i = 0; i < sizeof(download_presets) / sizeof(download_presets[0]); i++) {
+    if(download_presets[i].preset == preset) {
+      return download_presets[i].id;
+    }
+  }
+  return "";
+}
+
+int
+download_preset_reference(const char *path, char sha[65]) {
+  if(!sha) {
+    return 0;
+  }
+  sha[0] = '\0';
+  if(!path) {
+    return 0;
+  }
+  const char *base = strrchr(path, '/');
+  base = base ? base + 1 : path;
+  for(size_t i = 0; i < sizeof(download_presets) / sizeof(download_presets[0]); i++) {
+    if(!strcasecmp(base, download_presets[i].artifact)) {
+      snprintf(sha, 65, "%s", download_presets[i].sha256);
+      return 1;
+    }
+  }
+  return 0;
+}
+
 static int cancelled;
 
 typedef struct {
   uint64_t limit;
   int exceeded;
+  uint64_t expected_size;
+  int wrong_size;
 } transfer_limits_t;
 
 static int
@@ -52,6 +144,11 @@ progress(void *ctx, uint64_t bytes, uint64_t total) {
   status.total = total;
   int stop = cancelled;
   pthread_mutex_unlock(&lock);
+  if(limits && limits->expected_size &&
+     ((total && total != limits->expected_size) || bytes > limits->expected_size)) {
+    limits->wrong_size = 1;
+    return 1;
+  }
   if(limits && (bytes > limits->limit || total > limits->limit)) {
     limits->exceeded = 1;
     return 1;
@@ -183,7 +280,14 @@ worker(void *unused) {
     snprintf(err, sizeof(err), "Not enough free space in the download directory");
     goto finish;
   }
-  transfer_limits_t limits = {free_bytes - DOWNLOAD_RESERVE, 0};
+  transfer_limits_t limits = {
+    .limit = free_bytes - DOWNLOAD_RESERVE,
+    .expected_size = request.expected_size,
+  };
+  if(limits.expected_size > limits.limit) {
+    snprintf(err, sizeof(err), "Not enough internal space for the listed image");
+    goto finish;
+  }
 
 #ifdef ETCHER_TORRENT
   if(request.torrent) {
@@ -196,7 +300,7 @@ worker(void *unused) {
         snprintf(err, sizeof(err), "Cannot create torrent metadata file");
         goto finish;
       }
-      transfer_limits_t meta = {METADATA_LIMIT, 0};
+      transfer_limits_t meta = { .limit = METADATA_LIMIT };
       rc = download_http(source, mfd, progress, &meta, err, sizeof(err));
       close(mfd);
       if(meta.exceeded) {
@@ -221,7 +325,10 @@ worker(void *unused) {
     rc = download_http(request.url, fd, progress, &limits, err, sizeof(err));
   }
 
-  if(limits.exceeded) {
+  if(limits.wrong_size) {
+    snprintf(err, sizeof(err), "Listed image size mismatch. The publisher may have updated it; no image was saved.");
+    rc = -1;
+  } else if(limits.exceeded) {
     snprintf(err, sizeof(err), "Image exceeds available download storage");
     rc = -1;
   }
@@ -231,6 +338,15 @@ worker(void *unused) {
   rc = -1;
   if(fstat(fd, &st) != 0 || st.st_size <= 0) {
     snprintf(err, sizeof(err), "Download did not produce a nonempty image");
+    goto finish;
+  }
+  if(request.expected_size && (uint64_t)st.st_size != request.expected_size) {
+    snprintf(err, sizeof(err),
+             "Downloaded size %lld does not match pinned preset %.16s size %llu: "
+             "upstream changed or truncated; refusing to save",
+             (long long)st.st_size, download_preset_id(request.preset),
+             (unsigned long long)request.expected_size);
+    rc = -1;
     goto finish;
   }
   if(fsync(fd) != 0) {
@@ -247,7 +363,14 @@ worker(void *unused) {
     goto finish;
   }
   if(request.sha256[0] && strcasecmp(sha, request.sha256)) {
-    snprintf(err, sizeof(err), "SHA-256 mismatch (downloaded %.64s)", sha);
+    if(request.preset != DOWNLOAD_PRESET_NONE) {
+      snprintf(err, sizeof(err),
+               "Preset %.16s SHA-256 mismatch (got %.64s, want %.64s); refusing to save. "
+               "Pin may be stale (upstream changed)",
+               download_preset_id(request.preset), sha, request.sha256);
+    } else {
+      snprintf(err, sizeof(err), "SHA-256 mismatch (downloaded %.64s)", sha);
+    }
     rc = -1;
     goto finish;
   }
@@ -295,6 +418,10 @@ finish:
   return NULL;
 }
 
+static int download_begin(const char *url, const char *name, const char *sha256,
+                          int torrent, download_preset_t preset,
+                          uint64_t expected_size, char *err, size_t errlen);
+
 int
 download_start(const char *url, const char *name, const char *sha256,
                int torrent, char *err, size_t errlen) {
@@ -336,6 +463,17 @@ download_start(const char *url, const char *name, const char *sha256,
     return -1;
   }
 
+  return download_begin(url, name, sha256, torrent, DOWNLOAD_PRESET_NONE, 0,
+                        err, errlen);
+}
+
+/* Queue a download from already-validated parts.  Inputs must have
+ * passed download_start()'s checks (or, for presets, come verbatim
+ * from the compiled-in table). */
+static int
+download_begin(const char *url, const char *name, const char *sha256,
+               int torrent, download_preset_t preset, uint64_t expected_size,
+               char *err, size_t errlen) {
   pthread_mutex_lock(&lock);
   if(status.busy) {
     pthread_mutex_unlock(&lock);
@@ -345,10 +483,14 @@ download_start(const char *url, const char *name, const char *sha256,
   snprintf(request.url, sizeof(request.url), "%s", url);
   snprintf(request.name, sizeof(request.name), "%s", name);
   snprintf(request.sha256, sizeof(request.sha256), "%s", sha256);
+  request.preset = preset;
+  request.expected_size = expected_size;
   request.torrent = torrent;
   status.path[0] = status.sha256[0] = status.error[0] = '\0';
   status.bytes = status.total = 0;
   status.sha_checked = 0;
+  status.preset = preset;
+  snprintf(status.expected_sha256, sizeof(status.expected_sha256), "%s", sha256);
   status.state = "downloading";
   status.busy = 1;
   cancelled = 0;
@@ -365,6 +507,20 @@ download_start(const char *url, const char *name, const char *sha256,
   pthread_detach(thread);
   pthread_mutex_unlock(&lock);
   return 0;
+}
+
+int
+download_start_preset(const char *preset, char *err, size_t errlen) {
+  download_preset_info_t info;
+
+  if(!download_preset_lookup(preset, &info)) {
+    snprintf(err, errlen, "Unknown download preset (expected bluefin or bluefin-server)");
+    return -1;
+  }
+  /* URL, canonical saved name, pinned digest and size all come from
+   * the table: nothing about a preset download is caller-supplied. */
+  return download_begin(info.url, info.artifact, info.sha256, 0, info.preset,
+                        info.size, err, errlen);
 }
 
 void

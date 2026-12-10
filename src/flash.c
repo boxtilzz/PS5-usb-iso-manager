@@ -2208,9 +2208,12 @@ reset_worker(flash_job_t *j, int devfd) {
   pthread_mutex_unlock(&j->lock);
 
   if(j->dry_run) {
-    set_total(j, size);
-    set_state(j, FJ_PREPARING, "Preparing reset",
-              "Dry run: target is not opened for writing");
+    /* Sample the partition metadata areas. A full read of a large USB
+     * can take as long as a restore, and belongs to erase verification. */
+    size_t span = (RESET_GPT_ENTRIES_SECTORS + 2) * 512;
+    set_total(j, 2 * span);
+    set_state(j, FJ_PREPARING, "Inspecting USB",
+              "Reading beginning and end of the drive; no writes");
 
     /* No new GUID is generated or claimed in a dry run: the notes
      * only say the legacy MBR signature would be cleared and a new
@@ -2226,22 +2229,22 @@ reset_worker(flash_job_t *j, int devfd) {
              "would be written");
     note_add(j, "dry run: no bytes written and no mounts unmounted");
 
-    for(uint64_t off = 0; off < size;) {
+    const uint64_t offsets[] = {0, size - span};
+    for(int i = 0; i < 2; i++) {
       if(check_cancel(j)) {
         set_state(j, FJ_CANCELLED, "Cancelled",
                   "Cancelled during dry run - target untouched");
         goto out;
       }
-      size_t chunk = size - off > IO_CHUNK ? IO_CHUNK : (size_t)(size - off);
-      if(read_at_fd(devfd, off, buf, chunk) != 0) {
+      if(read_at_fd(devfd, offsets[i], buf, span) != 0) {
         int e = errno;
-        set_error(j, "dry run read failed at +%llu (errno %d)",
-                  (unsigned long long)off, e);
+        set_error(j, "USB inspection read failed at +%llu (errno %d)",
+                   (unsigned long long)offsets[i], e);
         goto out;
       }
-      off += chunk;
-      tick(j, chunk);
+      tick(j, span);
     }
+    note_add(j, "The beginning and end of the drive are readable; this is not a full-drive test.");
 
     pthread_mutex_lock(&j->lock);
     snprintf(j->message, sizeof(j->message),

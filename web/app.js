@@ -135,6 +135,10 @@ function renderDrives() {
   list.innerHTML = "";
 
   var drives = (st && st.drives) ? st.drives : [];
+  var scan = st && st.scan;
+  $("drive-scan").textContent = scan && scan.stalled
+    ? "USB scan is taking too long. Reconnect the stick and wait for it to reappear."
+    : (scan && !scan.ready ? "Checking USB drives…" : "");
   var shown = 0;
 
   drives.forEach(function (d) {
@@ -199,7 +203,9 @@ function updateActions() {
   var btn = $("btn-flash");
   var sum = $("flash-summary");
   var readOnly = !!(S.status && S.status.view_only);
-  var unavailable = readOnly || !drv || drv.protected || !drv.accessible;
+  var scan = S.status && S.status.scan;
+  var unavailable = readOnly || !drv || drv.protected || !drv.accessible ||
+    !!(scan && (scan.stalled || !scan.ready));
   $("btn-reset").disabled = S.busy || S.previewPending || unavailable ||
     drv.recoverable === false;
   $("btn-restore").disabled = $("btn-reset").disabled;
@@ -211,7 +217,7 @@ function updateActions() {
 
   if (!img || !drv) {
     btn.disabled = true;
-    sum.textContent = drv ? "Select an image to flash, or reset the selected USB." : "Select a drive";
+    sum.textContent = drv ? "Recover this USB, or choose an image to flash." : "Select a drive";
     return;
   }
 
@@ -469,7 +475,8 @@ function renderDownload(job) {
     text = "Computing SHA-256…";
   } else if (job.state === "done") {
     text = "Saved " + job.path + ". The image will appear in the list. " +
-      (job.sha_checked ? "Matched the supplied SHA-256: " : "Computed SHA-256: ") + job.sha256;
+      (job.preset ? "Matched the listed SHA-256: " :
+       (job.sha_checked ? "Matched the supplied SHA-256: " : "Computed SHA-256: ")) + job.sha256;
   } else if (job.state === "cancelled") {
     text = "Download cancelled.";
   } else if (job.state === "error") {
@@ -479,28 +486,26 @@ function renderDownload(job) {
 }
 
 function applyDownloadSource() {
-  var select = $("download-source");
-  var source = select.options[select.selectedIndex];
-  var custom = source.value === "custom";
+  var custom = $("download-source").value === "custom";
+  $("download-custom").hidden = !custom;
+  $("download-custom").disabled = !custom;
   $("download-publisher").hidden = custom;
-  $("download-verify-hint").hidden = custom;
-  $("download-manual-option").hidden = custom;
-  $("download-url").value = source.getAttribute("data-url") || "";
-  $("download-name").value = source.getAttribute("data-name") || "";
-  /* Deliberately cleared, never prefilled: this build cannot check the
-   * publisher's signature, so a value fetched from an unsigned manifest must
-   * not be trusted automatically. Switching sources also drops any pasted
-   * digest and the manual-verification tick so neither carries over. */
-  $("download-sha").value = "";
-  $("download-manual").checked = false;
-  $("download-torrent").checked = false;
   $("download-error").textContent = "";
-  if (!custom) {
-    $("download-checksums").href = source.getAttribute("data-checksum");
-    $("download-signature").href = source.getAttribute("data-signature");
-    $("download-guide").href = source.getAttribute("data-guide");
+  renderPresetInfo();
+}
+
+function renderPresetInfo() {
+  var presets = S.status && S.status.presets || [];
+  var id = $("download-source").value;
+  var found = presets.filter(function (p) { return p.id === id; })[0];
+  $("download-pin").textContent = found ? found.artifact + " · " +
+    fmtBytes(found.size) + "\nSHA-256: " + found.sha256 : "Waiting for the download list…";
+  $("download-checksums").hidden = !found;
+  $("download-signature").hidden = !found;
+  if (found) {
+    $("download-checksums").href = found.checksum_url;
+    $("download-signature").href = found.signature_url;
   }
-  checkDownloadLink();
 }
 
 function downloadChecksum(input, name) {
@@ -536,74 +541,30 @@ function downloadChecksum(input, name) {
   return hash;
 }
 
-/* Checksum rows are matched against the publisher's upstream artifact name
- * (the option's data-name), never against the local "Save as" name: renaming
- * the destination must not reject the correct signed manifest row. Custom
- * sources have no upstream manifest, so they keep matching the saved name. */
-function downloadArtifactName(sourceValue, upstreamName, saveAs) {
-  return sourceValue === "custom" ? saveAs : (upstreamName || saveAs);
-}
-
-function downloadLinkFile(url) {
-  var path = String(url || "").split(/[?#]/)[0];
-  return path.substring(path.lastIndexOf("/") + 1);
-}
-
-/* Advisory only: a mirror URL whose filename differs from the upstream
- * artifact is still allowed (the SHA-256 decides), but a wrong release is
- * called out before the download starts. */
-function checkDownloadLink() {
-  var el = $("download-warn");
-  var select = $("download-source");
-  var source = select && select.options[select.selectedIndex];
-  if (!el || !source || source.value === "custom") {
-    if (el) el.textContent = "";
-    return;
-  }
-  var artifact = source.getAttribute("data-name") || "";
-  var url = $("download-url").value.trim();
-  var file = downloadLinkFile(url);
-  el.textContent = (url && artifact && file &&
-                    file.toLowerCase() !== artifact.toLowerCase())
-    ? "The download link’s filename (“" + file + "”) does not match the " +
-      "upstream artifact (" + artifact + "). Wrong release? The saved file " +
-      "must still match the pasted SHA-256 exactly or it is refused."
-    : "";
-}
-
 function startDownload(e) {
   e.preventDefault();
   var button = $("download-start");
-  var select = $("download-source");
-  var sourceValue = select.value;
-  var name = $("download-name").value.trim();
-  var upstream = select.options[select.selectedIndex].getAttribute("data-name");
-  var artifact = downloadArtifactName(sourceValue, upstream, name);
-  var checksum;
+  var preset = $("download-source").value;
+  var route = "/api/download/preset";
+  var body = { preset: preset };
   $("download-error").textContent = "";
-  try {
-    /* Parsed against the upstream artifact name, so a renamed destination
-     * still matches the signed manifest row for the release. */
-    checksum = downloadChecksum($("download-sha").value, artifact);
-    if (sourceValue !== "custom") {
-      if (!checksum) {
-        throw new Error("Manual publisher verification required: paste the verified checksum for " + artifact);
-      }
-      if (!$("download-manual").checked) {
-        throw new Error("Tick the box to confirm you verified this checksum against the publisher’s signature — this payload cannot check it for you");
-      }
+  if (preset === "custom") {
+    var name = $("download-name").value.trim();
+    try {
+      body = {
+        url: $("download-url").value.trim(),
+        name: name,
+        sha256: downloadChecksum($("download-sha").value, name),
+        torrent: $("download-torrent").checked
+      };
+    } catch (err) {
+      $("download-error").textContent = err.message;
+      return;
     }
-  } catch (err) {
-    $("download-error").textContent = err.message;
-    return;
+    route = "/api/download";
   }
   button.disabled = true;
-  api("/api/download", {
-    url: $("download-url").value.trim(),
-    name: name,
-    sha256: checksum,
-    torrent: $("download-torrent").checked
-  }).then(function (r) {
+  return api(route, body).then(function (r) {
     if (r.status === 202) {
       poll();
     } else {
@@ -688,16 +649,21 @@ function stopForUpdate(restart) {
 }
 
 function poll() {
+  if (S.stopped) return;
   api("/api/status").then(function (r) {
+    if (S.stopped) return;
     S.status = r.json;
     S.busy = !!(r.json.job && r.json.job.busy);
     renderConn(true);
+    $("build-version").textContent = r.json.version ? "v" + r.json.version : "";
     renderImages();
     renderDrives();
     updateActions();
     renderJob(r.json);
     renderDownload(r.json.download);
+    renderPresetInfo();
     renderUpdate(r.json);
+    $("btn-quit").hidden = !!r.json.view_only;
     if (r.json.view_only) {
       $("conn-text").textContent = "Connected · view only";
       $("download-form").hidden = true;
@@ -710,17 +676,67 @@ function poll() {
       (r.json.update && r.json.update.busy);
     S.timer = setTimeout(poll, active ? 600 : 1500);
   }).catch(function () {
+    if (S.stopped) return;
     renderConn(false);
     clearTimeout(S.timer);
     S.timer = setTimeout(poll, 2000);
   });
 }
 
+function quitPayload() {
+  var button = $("btn-quit");
+  var alert = $("alert");
+  button.disabled = true;
+  api("/api/quit", {}).then(function (r) {
+    alert.classList.remove("hidden");
+    if (r.status !== 202) {
+      alert.textContent = r.json.error || "Could not quit.";
+      button.disabled = false;
+      return;
+    }
+    S.stopped = true;
+    clearTimeout(S.timer);
+    renderConn(false);
+    $("conn-text").textContent = "Stopped";
+    alert.textContent = "USB ISO Manager has stopped. Reopen it from your homebrew launcher or sender.";
+  }).catch(function () {
+    button.disabled = false;
+    alert.classList.remove("hidden");
+    alert.textContent = "Could not contact the payload.";
+  });
+}
+
 function loadDiag() {
-  api("/api/diag").then(function (r) {
+  var button = $("btn-diag");
+  var summary = $("diag-summary");
+  button.disabled = true;
+  summary.textContent = "Reading the latest USB scan…";
+  var timeout;
+  var deadline = new Promise(function (resolve, reject) {
+    timeout = setTimeout(function () { reject(new Error("timeout")); }, 5000);
+  });
+  return Promise.race([api("/api/diag"), deadline]).then(function (r) {
+    var scan = r.json.scan;
+    var drives = r.json.disks || [];
+    if (scan && scan.stalled) {
+      summary.textContent = "USB scan is stalled. Showing the last available result.";
+    } else if (scan && scan.busy && !scan.ready) {
+      summary.textContent = "USB scan is still running. Try Refresh again in a moment.";
+    } else if (!r.json.mounts_known) {
+      summary.textContent = "The console’s mount table could not be verified. Writes are blocked."
+        + (scan && scan.mount_reason ? " " + scan.mount_reason : "");
+    } else if (drives.length === 1) {
+      summary.textContent = drives[0].path + ": " + drives[0].diagnosis_label
+        + " · " + (drives[0].size_known ? fmtBytes(drives[0].size) : "size unknown");
+    } else {
+      summary.textContent = drives.length ? drives.length + " USB drives detected." : "No USB drive detected.";
+    }
     $("diag-out").textContent = JSON.stringify(r.json, null, 2);
   }).catch(function () {
-    $("diag-out").textContent = "unreachable";
+    summary.textContent = "No response from the payload. Reconnect the drive and retry.";
+  }).then(function () {
+    clearTimeout(timeout);
+    button.disabled = false;
   });
 }
 
@@ -731,7 +747,6 @@ window.addEventListener("DOMContentLoaded", function () {
   $("update-restart").addEventListener("click", function () { stopForUpdate(true); });
   $("update-stop").addEventListener("click", function () { stopForUpdate(false); });
   $("download-source").addEventListener("change", applyDownloadSource);
-  $("download-url").addEventListener("input", checkDownloadLink);
   $("pc-recovery-preset").addEventListener("change", updateActions);
   $("download-form").addEventListener("submit", startDownload);
   $("download-cancel").addEventListener("click", function () {
@@ -742,7 +757,7 @@ window.addEventListener("DOMContentLoaded", function () {
   $("img-search").addEventListener("input", renderImages);
   $("btn-rescan").addEventListener("click", function (e) {
     e.preventDefault();
-    poll();
+    api("/api/rescan", {}).then(poll).catch(poll);
   });
 
   $("opt-uuid").addEventListener("change", function () {
@@ -767,6 +782,7 @@ window.addEventListener("DOMContentLoaded", function () {
     api("/api/cancel", {});
   });
   $("btn-diag").addEventListener("click", loadDiag);
+  $("btn-quit").addEventListener("click", quitPayload);
 
   $("k-go").addEventListener("click", saveKey);
   $("k-input").addEventListener("input", function () {
@@ -776,5 +792,6 @@ window.addEventListener("DOMContentLoaded", function () {
     if (e.key === "Enter" && !$("k-go").disabled) saveKey();
   });
 
+  applyDownloadSource();
   poll();
 });

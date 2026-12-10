@@ -137,7 +137,7 @@ main {
 .item .s {
   color: var(--dim);
   font-size: 12.5px;
-  word-break: break-all;
+  overflow-wrap: break-word;
 }
 .badge {
   font-size: 11px;
@@ -264,6 +264,9 @@ main {
 .download { margin-top: 14px; }
 .download summary { cursor: pointer; }
 .download form > label:not([hidden]) { display: block; margin-top: 8px; }
+.download fieldset { padding: 0; border: 0; min-width: 0; }
+.download fieldset label:not([hidden]) { display: block; margin-top: 8px; }
+#download-pin { white-space: pre-wrap; overflow-wrap: break-word; }
 .download input[type="text"], .download select, .download textarea {
   display: block;
   box-sizing: border-box;

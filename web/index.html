@@ -15,19 +15,16 @@
       <circle cx="11.5" cy="4.6" r="1" fill="currentColor"/>
     </svg>
     <span>PS5 <b>USB ISO Manager</b></span>
+    <span id="build-version" class="hint"></span>
   </div>
   <div class="conn" id="conn"><span class="dot"></span><span id="conn-text">Connecting…</span></div>
+  <button id="btn-quit" type="button" class="btn small" hidden>Quit</button>
 </header>
 
 <main>
   <section class="hero">
-    <h1>Build a recovery drive</h1>
-    <p>Flash an <b>ISO</b>/<b>IMG</b> or build a PS5 recovery USB
-       (<span class="mono">PS5UPDATE.PUP</span>). With Random-fill on (the
-       default), everything outside the written content is overwritten with
-       generated filler data, and drive IDs are rewritten so each stick is
-       unique. With Verify on (the default), the result is read back and
-       compared byte-for-byte.</p>
+    <h1>Flash or recover a USB drive</h1>
+    <p>Choose a drive to recover it. To make an installer, download or choose an image, then select <strong>Flash image</strong>.</p>
   </section>
 
   <div id="alert" class="alert hidden"></div>
@@ -39,45 +36,28 @@
       <div id="images" class="list"></div>
       <div id="images-empty" class="empty">
         No images found. Put an <b>.iso</b>, <b>.img</b> or <b>.pup</b> on a USB
-        stick or in <span class="mono">/data</span> on the console,
-        or <a href="#" id="btn-rescan">rescan now</a>.
+        stick or in <span class="mono">/data</span> on the console, or download one below.
       </div>
-      <details class="download">
-        <summary>Download an image on the PS5</summary>
+      <details class="download" open>
+        <summary>Download an image</summary>
         <form id="download-form">
           <label>Image source
             <select id="download-source">
-              <option value="custom">Custom Linux image URL</option>
-              <option value="bluefin"
-                      data-name="bluefin-stable-x86_64.iso"
-                      data-url="https://projectbluefin.dev/bluefin-stable-x86_64.iso"
-                      data-checksum="https://projectbluefin.dev/bluefin-stable-x86_64.iso-CHECKSUM"
-                      data-signature="https://projectbluefin.dev/bluefin-stable-x86_64.iso-CHECKSUM.sigstore.json"
-                      data-guide="https://docs.projectbluefin.io/downloads">Bluefin Workstation (x86_64 ISO)</option>
-              <option value="bluefin-server"
-                      data-name="bluefin-server-installer_26.12.3412.raw"
-                      data-url="https://github.com/projectbluefin/server/releases/download/v26.12.3412/bluefin-server-installer_26.12.3412.raw"
-                      data-checksum="https://github.com/projectbluefin/server/releases/download/v26.12.3412/SHA256SUMS"
-                      data-signature="https://github.com/projectbluefin/server/releases/download/v26.12.3412/SHA256SUMS.gpg"
-                      data-guide="https://docs.projectbluefin.io/server">Bluefin Server USB installer (x86_64, v26.12.3412)</option>
+              <option value="bluefin">Bluefin Workstation</option>
+              <option value="bluefin-server">Bluefin Server USB installer</option>
+              <option value="custom">Custom image link</option>
             </select>
           </label>
-          <div id="download-publisher" class="hint" hidden>
-            <a id="download-checksums" target="_blank" rel="noopener noreferrer">Publisher checksums</a> ·
-            <a id="download-signature" target="_blank" rel="noopener noreferrer">Checksum signature (verify manually)</a> ·
-            <a id="download-guide" target="_blank" rel="noopener noreferrer">Release guide</a>
+          <div id="download-publisher">
+            <p class="hint">SHA-256 checked automatically. No typing needed.</p>
+            <details class="hint">
+              <summary>Show checksum and file details</summary>
+              <p id="download-pin"></p>
+              <a id="download-checksums" target="_blank" rel="noopener noreferrer">Publisher checksums</a> ·
+              <a id="download-signature" target="_blank" rel="noopener noreferrer">Publisher signature</a>
+            </details>
           </div>
-          <p id="download-verify-hint" class="hint" hidden>
-            <b>Manual publisher verification.</b> This payload cannot check the
-            publisher’s GPG or Sigstore signature. Fetch the checksum file and
-            its signature from the links above, verify them with the
-            publisher’s public key in a tool you trust
-            (<span class="mono">gpg --verify</span> or sigstore tooling), and
-            download the image from that same release. Nothing is accepted
-            automatically: the download is refused unless the pasted text
-            contains a SHA-256 row for the exact upstream artifact name, and
-            the saved file must match that row byte-for-byte.
-          </p>
+          <fieldset id="download-custom" hidden disabled>
           <label>Download link
             <input id="download-url" type="text" maxlength="4095" required
                    placeholder="https://mirror.example/linux.iso" autocomplete="off" spellcheck="false">
@@ -85,21 +65,15 @@
           <label>Save as
             <input id="download-name" type="text" maxlength="127" required
                    placeholder="linux.iso" autocomplete="off" spellcheck="false">
-            <span class="hint">Local filename only: checksum rows are matched
-            against the publisher’s upstream artifact name, so renaming the
-            saved file does not affect verification.</span>
           </label>
-          <label>Expected SHA-256 / publisher checksum file
+          <label>Expected SHA-256 (optional)
             <textarea id="download-sha" rows="2" maxlength="16384" spellcheck="false"
                       placeholder="Paste the SHA-256 or the publisher’s checksum file"></textarea>
-          </label>
-          <label id="download-manual-option" hidden>
-            <input id="download-manual" type="checkbox">
-            I verified this checksum against the publisher’s signature myself
           </label>
           <label id="download-torrent-option" hidden>
             <input id="download-torrent" type="checkbox"> Link points to a .torrent file
           </label>
+          </fieldset>
           <div class="diag-actions">
             <button id="download-start" type="submit" class="btn small" disabled>Download</button>
             <button id="download-cancel" type="button" class="btn small" hidden>Cancel</button>
@@ -107,19 +81,30 @@
         </form>
         <p id="download-error" class="hint" role="alert"></p>
         <p id="download-status" class="hint" role="status"></p>
-        <p id="download-warn" class="hint" role="status"></p>
       </details>
     </section>
 
     <section class="card step">
       <div class="step-head"><span class="num">2</span><h2>Select drive</h2></div>
       <div id="drives" class="list"></div>
+      <p id="drive-scan" class="hint" role="status"></p>
       <div id="drives-empty" class="empty">No USB drives detected.</div>
+      <button id="btn-rescan" type="button" class="btn small">Check USB again</button>
     </section>
   </div>
 
-  <section class="card options">
-    <h2>Options</h2>
+  <div class="actions">
+    <div id="flash-summary" class="summary">Select a drive</div>
+    <button id="btn-restore" class="btn danger" type="button" disabled>Recover USB</button>
+    <button id="btn-flash" class="btn primary" disabled>Flash image</button>
+  </div>
+
+  <details class="card options">
+    <summary>Advanced options</summary>
+    <div class="diag-actions">
+      <button id="btn-inspect" class="btn small" type="button" disabled>Inspect only</button>
+      <button id="btn-reset" class="btn small danger" type="button" disabled>Erase to empty GPT</button>
+    </div>
     <label class="opt">
       <input id="pc-recovery-preset" type="checkbox" disabled>
       <span>Clean Linux recovery USB</span>
@@ -152,15 +137,7 @@
       <input type="text" id="opt-sha" placeholder="Expected SHA-256 (optional) — refuses to write on mismatch" spellcheck="false">
       <div class="hint">Paste the checksum from the image's download page. If supplied it must be exactly 64 hex characters and must match the source before anything is written, otherwise the flash is refused. Without it the image is written as-is: its computed hash is still shown in the result, but that alone does not prove authenticity.</div>
     </div>
-  </section>
-
-  <div class="actions">
-    <div id="flash-summary" class="summary">Select an image and a drive</div>
-    <button id="btn-inspect" class="btn" type="button" disabled>Inspect only</button>
-    <button id="btn-reset" class="btn danger" type="button" disabled>Erase to empty GPT</button>
-    <button id="btn-restore" class="btn danger" type="button" disabled>Restore FAT32</button>
-    <button id="btn-flash" class="btn primary" disabled>Flash!</button>
-  </div>
+  </details>
 
   <section id="progress" class="card progress hidden">
     <div class="p-head"><h2 id="p-phase">Working</h2><span id="p-pct">0%</span></div>
@@ -183,7 +160,11 @@
   <details class="diag card">
     <summary>Diagnostics</summary>
     <div class="diag-actions"><button id="btn-diag" class="btn small">Refresh</button></div>
-    <pre id="diag-out">Loading…</pre>
+    <p id="diag-summary" role="status">Select Refresh to check USB detection.</p>
+    <details>
+      <summary>Technical details</summary>
+      <pre id="diag-out"></pre>
+    </details>
   </details>
 
   <details class="card download">

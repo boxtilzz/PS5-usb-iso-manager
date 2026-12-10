@@ -695,13 +695,23 @@ image_on_disk(const char *path, const char *disk) {
 
 int
 scan_drives(drive_info_t *out, int max) {
-  mount_info_t *mounts;
+  int nmounts;
+  mount_info_t *mounts = list_mounts_checked(&nmounts);
+  int count = scan_drives_snapshot(out, max, mounts, nmounts, 1);
+  free(mounts);
+  return count;
+}
+
+int
+scan_drives_snapshot(drive_info_t *out, int max, const mount_info_t *mounts,
+                      int nmounts, int probe_metadata) {
   char          disks[ETCHER_MAX_DRIVES][16];
-  int           nmounts;
   int           ndisks  = platform_list_disks(disks, ETCHER_MAX_DRIVES);
   int           count   = 0;
 
-  mounts = list_mounts_checked(&nmounts);
+  if(nmounts < 0) {
+    mounts = NULL;
+  }
 
   for(int i = 0; i < ndisks && count < max; i++) {
     int dup = 0;
@@ -821,7 +831,7 @@ scan_drives(drive_info_t *out, int max) {
                  "writable stick. The tool does not bypass it.");
       }
 
-      if(media_diag == DRIVE_DIAG_OK) {
+      if(probe_metadata && !d->protected_ && media_diag == DRIVE_DIAG_OK) {
         char md_reason[192];
         int  md = scan_probe_metadata(d->path, probe.info.size,
                                       probe.info.sector, md_reason,
@@ -889,6 +899,5 @@ scan_drives(drive_info_t *out, int max) {
     count++;
   }
 
-  free(mounts);
   return count;
 }

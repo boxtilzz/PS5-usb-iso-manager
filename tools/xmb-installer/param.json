@@ -1,0 +1,10 @@
+{
+    "titleId": "ISOM00001",
+    "deeplinkUri": "http://127.0.0.1:8080/fs/user/app/ISOM00001/websrv.html",
+    "localizedParameters": {
+        "defaultLanguage": "en-US",
+        "en-US": {
+            "titleName": "PS5 USB ISO Manager"
+        }
+    }
+}
