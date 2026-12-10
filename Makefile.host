@@ -1,0 +1,52 @@
+#   PS5 Etcher - host build (Linux) for end-to-end tests / live demo
+#
+#   make -f Makefile.host            -> build/etcher-host
+#   test/run.sh                      -> end-to-end test suite
+#
+#   The host build is functionally identical to the PS5 payload; the
+#   platform layer (mounts, disk paths, ioctls) is swapped out.
+#
+#   Copyright (C) 2026
+#   SPDX-License-Identifier: GPL-3.0-or-later
+
+CC      ?= cc
+BUILD   := build-host
+BIN     := $(BUILD)/etcher-host
+
+SRCS    := main.c api.c http.c flash.c image.c fat32.c scan.c log.c util.c sha256.c \
+           platform_host.c download.c download_http.c
+OBJS    := $(addprefix $(BUILD)/,$(SRCS:.c=.o)) $(BUILD)/web_assets.o
+
+CFLAGS  := -O1 -g -Wall -Wextra -Wno-unused-parameter -Isrc -I$(BUILD) \
+           -D_GNU_SOURCE -DDOWNLOAD_HTTP_HAVE_LIBCURL
+LDLIBS  := -lpthread -lcurl
+
+
+.PHONY: all clean run
+
+all: $(BIN) $(BUILD)/web_assets.h
+
+$(OBJS): $(BUILD)/web_assets.h
+
+$(BUILD):
+	mkdir -p $(BUILD)
+
+$(BUILD)/web_assets.c $(BUILD)/web_assets.h &: tools/embed.py $(wildcard web/*.html) $(wildcard web/*.css) $(wildcard web/*.js) | $(BUILD)
+	python3 tools/embed.py web $(BUILD)
+
+$(BUILD)/web_assets.o: $(BUILD)/web_assets.c $(BUILD)/web_assets.h
+	$(CC) $(CFLAGS) -MMD -MP -c -o $@ $<
+
+$(BUILD)/%.o: src/%.c | $(BUILD)
+	$(CC) $(CFLAGS) -MMD -MP -c -o $@ $<
+
+-include $(OBJS:.o=.d)
+
+$(BIN): $(OBJS)
+	$(CC) $(CFLAGS) -o $@ $(OBJS) $(LDLIBS)
+
+clean:
+	rm -rf $(BUILD) $(BIN)
+
+run: $(BIN)
+	cd $(BUILD) && ./etcher-host --port 5099

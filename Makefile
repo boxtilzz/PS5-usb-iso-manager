@@ -1,0 +1,67 @@
+#   PS5 Etcher - build for a jailbroken PS5
+#
+#   export PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk
+#   make                     -> ps5_etcher.elf
+#   make test                -> send to the console via an ELF loader
+#
+#   Copyright (C) 2026
+#   SPDX-License-Identifier: GPL-3.0-or-later
+
+PS5_HOST ?= ps5
+PS5_PORT ?= 9021
+
+ifdef PS5_PAYLOAD_SDK
+include $(PS5_PAYLOAD_SDK)/toolchain/prospero.mk
+else
+$(error PS5_PAYLOAD_SDK is undefined (export PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk))
+endif
+
+BUILD := build
+ELF   := ps5_etcher.elf
+
+SRCS := main.c api.c http.c flash.c image.c fat32.c scan.c log.c util.c sha256.c \
+        platform_ps5.c download.c download_http.c
+OBJS := $(addprefix $(BUILD)/,$(SRCS:.c=.o)) $(BUILD)/web_assets.o
+
+CFLAGS := -O2 -g -Wall -Wextra -Isrc -I$(BUILD)
+include download_http.mk
+ifeq ($(DOWNLOAD_HTTP_BACKEND),curl)
+CFLAGS += $(DOWNLOAD_HTTP_PS5_CURL_CFLAGS)
+LDLIBS += $(DOWNLOAD_HTTP_PS5_CURL_LDLIBS)
+DOWNLOAD_HTTP_OBJS := $(DOWNLOAD_HTTP_PS5_CURL_ROOT)/ca_blob.o
+else
+LDLIBS += $(DOWNLOAD_HTTP_NATIVE_LDLIBS)
+endif
+
+
+.PHONY: all clean test deploy
+
+all: $(ELF) $(BUILD)/web_assets.h
+
+$(OBJS): $(BUILD)/web_assets.h
+
+$(BUILD):
+	mkdir -p $(BUILD)
+
+$(BUILD)/web_assets.c $(BUILD)/web_assets.h &: tools/embed.py $(wildcard web/*.html) $(wildcard web/*.css) $(wildcard web/*.js) | $(BUILD)
+	python3 tools/embed.py web $(BUILD)
+
+$(BUILD)/web_assets.o: $(BUILD)/web_assets.c $(BUILD)/web_assets.h
+	$(CC) $(CFLAGS) -MMD -MP -c -o $@ $<
+
+$(BUILD)/%.o: src/%.c | $(BUILD)
+	$(CC) $(CFLAGS) -MMD -MP -c -o $@ $<
+
+-include $(OBJS:.o=.d)
+
+$(DOWNLOAD_HTTP_PS5_CURL_ROOT)/ca_blob.o: $(DOWNLOAD_HTTP_PS5_CURL_ROOT)/ca_blob.c
+	$(CC) -O2 -c -o $@ $<
+
+$(ELF): $(OBJS) $(DOWNLOAD_HTTP_OBJS)
+	$(CC) $(CFLAGS) -o $@ $(OBJS) $(LDLIBS)
+
+clean:
+	rm -rf $(BUILD) $(ELF)
+
+test: $(ELF)
+	$(PS5_DEPLOY) -h $(PS5_HOST) -p $(PS5_PORT) $(ELF)

@@ -1,0 +1,456 @@
+#!/usr/bin/env python3
+# PS5 Etcher - end-to-end torrent backend tests (host)
+# Copyright (C) 2026
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Spins up a local HTTP tracker and BitTorrent peer(s), then runs the C test
+# driver against real sockets.  No desktop torrent client is involved.
+
+import hashlib
+import http.server
+import os
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+
+BLOCK = 16384
+DBG = bool(os.environ.get("PEERDEBUG"))
+
+
+def dbg(*a):
+    if DBG:
+        print("[peer]", *a, file=sys.stderr, flush=True)
+
+
+# --------------------------------------------------------------------------
+# bencode
+# --------------------------------------------------------------------------
+
+def bencode(v):
+    if isinstance(v, int):
+        return b"i%de" % v
+    if isinstance(v, str):
+        v = v.encode()
+    if isinstance(v, bytes):
+        return str(len(v)).encode() + b":" + v
+    if isinstance(v, list):
+        return b"l" + b"".join(bencode(x) for x in v) + b"e"
+    if isinstance(v, dict):
+        out = b"d"
+        for k in sorted(v.keys(), key=lambda x: x.encode() if isinstance(x, str) else x):
+            kk = k.encode() if isinstance(k, str) else k
+            out += bencode(kk) + bencode(v[k])
+        return out + b"e"
+    raise TypeError(type(v))
+
+
+def bdecode(data, i=0):
+    c = data[i:i + 1]
+    if c == b"i":
+        e = data.index(b"e", i)
+        return int(data[i + 1:e]), e + 1
+    if c == b"l":
+        i += 1
+        out = []
+        while data[i:i + 1] != b"e":
+            v, i = bdecode(data, i)
+            out.append(v)
+        return out, i + 1
+    if c == b"d":
+        i += 1
+        out = {}
+        while data[i:i + 1] != b"e":
+            k, i = bdecode(data, i)
+            v, i = bdecode(data, i)
+            out[k] = v
+        return out, i + 1
+    if c.isdigit():
+        colon = data.index(b":", i)
+        n = int(data[i:colon])
+        return data[colon + 1:colon + 1 + n], colon + 1 + n
+    raise ValueError("bad bencode at %r" % data[i:i + 20])
+
+
+# --------------------------------------------------------------------------
+# torrent construction
+# --------------------------------------------------------------------------
+
+def make_torrent(files, piece_length, announce=None):
+    """files: list of (path components list, data bytes).
+
+    Returns (torrent_bytes, info_bytes, info_hash, concatenated_data).
+    A one-entry list becomes a single-file torrent.
+    """
+    blob = b"".join(d for _, d in files)
+    pieces = b"".join(hashlib.sha1(blob[i:i + piece_length]).digest()
+                      for i in range(0, len(blob), piece_length))
+    info = {b"piece length": piece_length, b"pieces": pieces, b"name": b"root"}
+    if len(files) == 1:
+        info[b"name"] = files[0][0][-1].encode()
+        info[b"length"] = len(files[0][1])
+    else:
+        info[b"files"] = [
+            {b"length": len(d), b"path": [p.encode() for p in parts]}
+            for parts, d in files
+        ]
+    info_bytes = bencode(info)
+    info_hash = hashlib.sha1(info_bytes).digest()
+    torrent = {b"info": info}
+    if announce:
+        torrent[b"announce"] = announce.encode()
+    return bencode(torrent), info_bytes, info_hash, blob
+
+
+def compact_peer(port):
+    return socket.inet_aton("127.0.0.1") + struct.pack(">H", port)
+
+
+# --------------------------------------------------------------------------
+# local HTTP tracker (+ optional .torrent URL)
+# --------------------------------------------------------------------------
+
+class TrackerHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        srv = self.server
+        if self.path.startswith("/announce"):
+            peers = b"".join(compact_peer(p) for p in srv.peer_ports)
+            body = bencode({b"interval": 30, b"peers": peers})
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path.startswith("/file.torrent"):
+            body = srv.torrent_bytes
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-bittorrent")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+
+class Tracker:
+    def __init__(self):
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0),
+                                                    TrackerHandler)
+        self.httpd.peer_ports = []
+        self.httpd.torrent_bytes = b""
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever,
+                                       daemon=True)
+        self.thread.start()
+
+    def url(self):
+        return "http://127.0.0.1:%d/announce" % self.port
+
+    def stop(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+# --------------------------------------------------------------------------
+# local BitTorrent peer
+# --------------------------------------------------------------------------
+
+def recv_exact(sock, n):
+    buf = b""
+    while len(buf) < n:
+        x = sock.recv(n - len(buf))
+        if not x:
+            raise EOFError
+        buf += x
+    return buf
+
+
+def send_msg(sock, mid, payload=b""):
+    sock.sendall(struct.pack(">I", len(payload) + 1) + bytes([mid]) + payload)
+
+
+class PeerServer:
+    def __init__(self, info_hash, info_bytes, data, piece_length,
+                 corrupt_at=None):
+        self.info_hash = info_hash
+        self.info_bytes = info_bytes
+        self.data = data
+        self.piece_length = piece_length
+        self.corrupt_at = corrupt_at
+        self.sock = socket.socket()
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(8)
+        self.port = self.sock.getsockname()[1]
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+
+    def _loop(self):
+        self.sock.settimeout(0.5)
+        while not self.stop.is_set():
+            try:
+                conn, _ = self.sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=self._handle, args=(conn,),
+                             daemon=True).start()
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+    def _handle(self, conn):
+        conn.settimeout(30)
+        try:
+            hs = recv_exact(conn, 68)
+            dbg("handshake pstrlen", hs[0], "ext", bool(hs[25] & 0x10))
+            if hs[0] != 19:
+                return
+            info_hash = hs[28:48]
+            if info_hash != self.info_hash:
+                return
+            reserved = bytearray(hs[20:28])
+            resp = bytearray(8)
+            if reserved[5] & 0x10:
+                resp[5] |= 0x10
+            conn.sendall(bytes([19]) + b"BitTorrent protocol" + bytes(resp) +
+                         info_hash + b"-PY0001-" + b"0" * 12)
+            npieces = (len(self.data) + self.piece_length - 1) // self.piece_length
+            bf = bytearray((npieces + 7) // 8)
+            for i in range(npieces):
+                bf[i // 8] |= 1 << (7 - i % 8)
+            send_msg(conn, 5, bytes(bf))
+            client_ut = 1
+            while True:
+                hdr = recv_exact(conn, 4)
+                ln = struct.unpack(">I", hdr)[0]
+                if ln == 0:
+                    continue
+                body = recv_exact(conn, ln)
+                mid = body[0]
+                payload = body[1:]
+                dbg("msg", mid, "len", len(payload),
+                    ("ext %d" % payload[0]) if mid == 20 and payload else "")
+                if mid == 2:  # interested
+                    send_msg(conn, 1)  # unchoke
+                elif mid == 6:  # request
+                    idx, beg, length = struct.unpack(">III", payload[:12])
+                    start = idx * self.piece_length + beg
+                    chunk = self.data[start:start + length]
+                    if self.corrupt_at is not None and idx == self.corrupt_at \
+                            and chunk:
+                        chunk = bytes([chunk[0] ^ 0xff]) + chunk[1:]
+                    send_msg(conn, 7, struct.pack(">II", idx, beg) + chunk)
+                elif mid == 20:  # extended
+                    ext = payload[0]
+                    data = payload[1:]
+                    if ext == 0:
+                        d, _ = bdecode(data)
+                        dbg("client ext handshake", d)
+                        m = d.get(b"m", {})
+                        client_ut = m.get(b"ut_metadata", 1)
+                        out = bencode({
+                            b"m": {b"ut_metadata": 2},
+                            b"metadata_size": len(self.info_bytes),
+                            b"v": b"PS5EtcherTest/1.0",
+                        })
+                        send_msg(conn, 20, bytes([0]) + out)
+                    elif ext == 2:
+                        d, _ = bdecode(data)
+                        dbg("metadata request", d, "client_ut", client_ut)
+                        if d.get(b"msg_type") == 0:
+                            piece = d[b"piece"]
+                            off = piece * BLOCK
+                            chunk = self.info_bytes[off:off + BLOCK]
+                            md = bencode({b"msg_type": 1, b"piece": piece,
+                                          b"total_size": len(self.info_bytes)})
+                            dbg("metadata response piece", piece, "bytes", len(chunk))
+                            send_msg(conn, 20, bytes([client_ut]) + md + chunk)
+        except (EOFError, OSError, ValueError):
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def close(self):
+        self.stop.set()
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+# --------------------------------------------------------------------------
+# test driver
+# --------------------------------------------------------------------------
+
+def run_case(binary, label, torrent_bytes, expected, requested_name,
+             tracker, peers, magnet=False, source_url=False,
+             cancel_after=None, expect_rc=0, expect_err=None):
+    tmp = tempfile.mkdtemp(prefix="torrent-test-")
+    stage = os.path.join(tmp, "stage")
+    os.mkdir(stage)
+    src = os.path.join(tmp, "source.torrent")
+    out = os.path.join(tmp, "out.iso")
+    with open(src, "wb") as f:
+        f.write(torrent_bytes)
+
+    if source_url:
+        source = "http://127.0.0.1:%d/file.torrent" % tracker.port
+    elif magnet:
+        source = magnet
+    else:
+        source = src
+
+    cmd = [binary, source, stage, requested_name, out]
+    if cancel_after is not None:
+        cmd.append(str(cancel_after))
+    env = dict(os.environ)
+    env["TORRENT_TEST_VERBOSE"] = "1"
+    try:
+        p = subprocess.run(cmd, capture_output=True, timeout=90, env=env)
+    except subprocess.TimeoutExpired:
+        print("FAIL %-28s timeout" % label)
+        return False
+    err = p.stderr.decode("utf-8", "replace")
+    got_rc = p.returncode
+    ok = got_rc == expect_rc
+    detail = "rc=%d expected=%d" % (got_rc, expect_rc)
+    if ok and expect_rc == 0:
+        with open(out, "rb") as f:
+            data = f.read()
+        ok = data == expected
+        if not ok:
+            detail = "output mismatch (%d vs %d bytes)" % (len(data), len(expected))
+    if ok and expect_rc != 0:
+        ok = os.path.getsize(out) == 0
+        if not ok:
+            detail = "failed download left data in output"
+    if ok and expect_err is not None:
+        ok = expect_err in err
+        if not ok:
+            detail = "missing error %r in %r" % (expect_err, err)
+    print("%s %-28s %s" % ("PASS" if ok else "FAIL", label,
+                          "" if ok else detail))
+    if not ok:
+        print(err)
+    return ok
+
+
+def main():
+    if len(sys.argv) != 2:
+        print("usage: run_torrent_test.py <torrent-test-binary>")
+        return 2
+    binary = os.path.abspath(sys.argv[1])
+    results = []
+    tracker = Tracker()
+    piece_length = 16384
+
+    try:
+        # 1. single-file, multiple pieces, last piece partial
+        data = os.urandom(200001)
+        tb, ib, ih, blob = make_torrent([(["disk.iso"], data)], piece_length,
+                                       tracker.url())
+        tracker.httpd.torrent_bytes = tb
+        peer = PeerServer(ih, ib, blob, piece_length)
+        tracker.httpd.peer_ports = [peer.port]
+        results.append(run_case(binary, "single-file", tb, data, "disk.iso",
+                                tracker, [peer]))
+        # 2. .torrent URL over plain HTTP
+        results.append(run_case(binary, "torrent-url-http", tb, data,
+                                "disk.iso", tracker, [peer], source_url=True))
+        # 3. cancel mid-download
+        results.append(run_case(binary, "cancel", tb, data, "disk.iso",
+                                tracker, [peer], cancel_after=1, expect_rc=2,
+                                expect_err="cancelled"))
+        peer.close()
+
+        # 4. multi-file: select by exact name
+        f1 = os.urandom(1234)
+        f2 = os.urandom(70000)
+        f3 = os.urandom(4321)
+        tb, ib, ih, blob = make_torrent(
+            [(["readme.txt"], f1), (["image.iso"], f2), (["other.bin"], f3)],
+            piece_length, tracker.url())
+        peer = PeerServer(ih, ib, blob, piece_length)
+        tracker.httpd.peer_ports = [peer.port]
+        results.append(run_case(binary, "multi-select-name", tb, f2,
+                                "image.iso", tracker, [peer]))
+        peer.close()
+
+        # 5. multi-file: ambiguous image extensions are rejected
+        a = os.urandom(2000)
+        b = os.urandom(3000)
+        tb, ib, ih, blob = make_torrent(
+            [(["a.iso"], a), (["b.iso"], b)], piece_length, tracker.url())
+        peer = PeerServer(ih, ib, blob, piece_length)
+        tracker.httpd.peer_ports = [peer.port]
+        results.append(run_case(binary, "multi-ambiguous", tb, b"",
+                                "disk.iso", tracker, [peer], expect_rc=1,
+                                expect_err="multiple image candidates"))
+        peer.close()
+
+        # 6. multi-file: exact file name resolves ambiguity
+        tb, ib, ih, blob = make_torrent(
+            [(["a.iso"], a), (["b.iso"], b)], piece_length, tracker.url())
+        peer = PeerServer(ih, ib, blob, piece_length)
+        tracker.httpd.peer_ports = [peer.port]
+        results.append(run_case(binary, "multi-select-exact", tb, b, "b.iso",
+                                tracker, [peer]))
+        peer.close()
+
+        # 7. magnet: trackers + BEP 9 metadata exchange
+        data = os.urandom(90000)
+        tb, ib, ih, blob = make_torrent([(["magnet.iso"], data)], piece_length,
+                                       tracker.url())
+        peer = PeerServer(ih, ib, blob, piece_length)
+        tracker.httpd.peer_ports = [peer.port]
+        magnet = ("magnet:?xt=urn:btih:%s&dn=magnet.iso&tr=%s" %
+                  (ih.hex(), urllib.parse.quote(tracker.url(), safe="")))
+        results.append(run_case(binary, "magnet-bep9", tb, data, "magnet.iso",
+                                tracker, [peer], magnet=magnet))
+        peer.close()
+
+        # 8. corrupt peer data must never reach the output
+        data = os.urandom(50000)
+        tb, ib, ih, blob = make_torrent([(["bad.iso"], data)], piece_length,
+                                       tracker.url())
+        peer = PeerServer(ih, ib, blob, piece_length, corrupt_at=0)
+        tracker.httpd.peer_ports = [peer.port]
+        results.append(run_case(binary, "bad-piece-hash", tb, b"", "bad.iso",
+                                tracker, [peer], expect_rc=1))
+        peer.close()
+
+        # 9. path traversal in torrent metadata is rejected
+        data = os.urandom(10000)
+        tb, ib, ih, blob = make_torrent([(["../evil.iso"], data)],
+                                       piece_length, tracker.url())
+        peer = PeerServer(ih, ib, blob, piece_length)
+        tracker.httpd.peer_ports = [peer.port]
+        results.append(run_case(binary, "path-traversal", tb, b"",
+                                "evil.iso", tracker, [peer], expect_rc=1,
+                                expect_err="unsafe"))
+        peer.close()
+    finally:
+        tracker.stop()
+
+    passed = sum(1 for r in results if r)
+    print("\n%d/%d passed" % (passed, len(results)))
+    return 0 if passed == len(results) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

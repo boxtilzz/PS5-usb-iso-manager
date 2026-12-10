@@ -1,0 +1,731 @@
+#!/usr/bin/env bash
+# PS5 Etcher - end-to-end test suite (host build)
+# SPDX-License-Identifier: GPL-3.0-or-later
+set -u
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(dirname "$HERE")"
+PORT=5099
+KEY=testkey-0123456789abcdef
+SB="$(mktemp -d /tmp/opencode/etcher-test-XXXXXX)"
+mkdir -p "$SB/images" "$SB/dev"
+printf '%s\n' "sandbox: $SB"
+
+PASS=0
+FAIL=0
+SRV_PID=""
+
+say()  { printf '%s\n' "$*"; }
+ok()   { PASS=$((PASS+1)); say "  ok: $*"; }
+bad()  { FAIL=$((FAIL+1)); say "  FAIL: $*"; }
+
+cleanup() {
+  [ -n "$SRV_PID" ] && kill "$SRV_PID" 2>/dev/null
+  wait 2>/dev/null
+  [ "${ETCHER_KEEP:-0}" = 1 ] || rm -rf "$SB"
+}
+trap cleanup EXIT
+
+wait_http() {
+  for _ in $(seq 1 50); do
+    if curl -sf -H "X-Etcher-Key: $KEY" "http://127.0.0.1:$PORT/api/status" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.2
+  done
+  return 1
+}
+
+wait_job() {
+  for _ in $(seq 1 900); do
+    local st
+    st=$(curl -sf -H "X-Etcher-Key: $KEY" "http://127.0.0.1:$PORT/api/status" |
+         python3 -c 'import json,sys; print(json.load(sys.stdin)["job"]["state"])')
+    # "idle" is terminal for our purposes: flash_start() sets the job to
+    # "preparing" synchronously before returning 202, so an idle job here
+    # means the request never started a job -- report it at once instead
+    # of polling until the 900-iteration timeout.
+    case "$st" in
+      preparing|filling|writing|sealing|verifying) sleep 0.2 ;;
+      *) echo "$st"; return 0 ;;
+    esac
+    sleep 0.2
+  done
+  echo "timeout"
+  return 1
+}
+
+flash() {
+  local dev="$1" src="$2" extra="$3"
+  python3 - "$dev" "$src" "$extra" "$KEY" "$PORT" <<'EOF'
+import json, sys, urllib.request
+dev, src, extra, key = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+body = {"source": src, "device": dev, "confirm": "ERASE " + dev.split("/")[-1],
+        "verify": True}
+if extra:
+    body.update(json.loads(extra))
+req = urllib.request.Request("http://127.0.0.1:%s/api/flash" % sys.argv[5],
+    data=json.dumps(body).encode(),
+    headers={"Content-Type": "application/json", "X-Etcher-Key": key})
+try:
+    r = urllib.request.urlopen(req)
+    print(r.status)
+except urllib.error.HTTPError as e:
+    print(e.code, e.read().decode())
+EOF
+}
+
+# ------------------------------------------------------------------
+say "=== fixtures ==="
+
+SFDISK="$(command -v sfdisk || echo /usr/sbin/sfdisk)"
+TRUNCATE="$(command -v truncate || echo /usr/bin/truncate)"
+MKFSVFAT="$(command -v mkfs.vfat || echo /usr/sbin/mkfs.vfat)"
+MKFSEXFAT="$(command -v mkfs.exfat || echo /usr/sbin/mkfs.exfat)"
+MKFSNTFS="$(command -v mkfs.ntfs || echo /usr/sbin/mkfs.ntfs)"
+for t in "$SFDISK" "$TRUNCATE" "$MKFSVFAT"; do
+  [ -x "$t" ] || { say "missing tool: $t (apt-get install fdisk dosfstools)"; exit 1; }
+done
+
+# 4MB GPT image with a FAT32 partition, then a plain MBR image
+"$TRUNCATE" -s 4M "$SB/images/gpt.iso"
+"$MKFSVFAT" -C -F 32 "$SB/part.vfat" 2048 >/dev/null
+"$SFDISK" "$SB/images/gpt.iso" >/dev/null <<EOF
+label: gpt
+unit: sectors
+start=2048, size=4096, type=U
+EOF
+dd if="$SB/part.vfat" of="$SB/images/gpt.iso" bs=512 seek=2048 conv=notrunc status=none
+
+truncate -s 2M "$SB/images/mbr.iso"
+"$MKFSVFAT" -C -F 16 "$SB/part2.vfat" 1024 >/dev/null
+"$SFDISK" "$SB/images/mbr.iso" >/dev/null <<EOF
+label: dos
+unit: sectors
+start=2048, size=2048, type=0c
+EOF
+dd if="$SB/part2.vfat" of="$SB/images/mbr.iso" bs=512 seek=2048 conv=notrunc status=none
+
+# exFAT and NTFS superfloppy images for ID-rewrite tests
+"$TRUNCATE" -s 3M "$SB/images/exfat.iso"
+"$MKFSEXFAT" "$SB/images/exfat.iso" >/dev/null 2>&1 || true
+"$TRUNCATE" -s 4M "$SB/images/ntfs.iso"
+"$MKFSNTFS" -F -f -q "$SB/images/ntfs.iso" >/dev/null 2>&1 || true
+
+python3 - "$SB" <<'EOF'
+import sys, os
+sb = sys.argv[1]
+with open(os.path.join(sb, "images/gpt.iso"), "r+b") as f:
+    f.seek(0x8001)
+    f.write(b"CD001")  # hybrid ISO marker
+
+# fake PS5 PUP (1MB minus a non-sector tail so padding is exercised)
+pup_len = 1024 * 1024 - 300
+data = b"PS5UPD" + os.urandom(pup_len - 6)
+with open(os.path.join(sb, "images/PS5UPDATE.PUP"), "wb") as f:
+    f.write(data)
+
+# too-big image (9MB)
+with open(os.path.join(sb, "images/big.iso"), "wb") as f:
+    f.write(os.urandom(9 * 1024 * 1024))
+
+# devices: da0/da1 = 8MB pre-filled with 0x41, da2 = 1MB (too small for PUP)
+for name, size in (("da0", 8), ("da1", 8), ("da2", 1), ("da3", 8),
+                   ("da4", 1024), ("da5", 8)):
+    with open(os.path.join(sb, "dev", name), "wb") as f:
+        f.write(b"\x41" * (size * 1024 * 1024))
+
+import hashlib
+h = hashlib.sha256(open(os.path.join(sb, "images/PS5UPDATE.PUP"), "rb").read()).hexdigest()
+open(os.path.join(sb, "pup.sha256"), "w").write(h)
+EOF
+ok "fixtures created"
+
+export ETCHER_ROOTS="$SB/images"
+export ETCHER_DEV_DIR="$SB/dev"
+# Hermetic mount table: the file-backed sandbox devices are not mounted
+# anywhere, and this keeps the suite independent of the host's real
+# /proc/self/mounts contents (mount-parser behaviour is covered by
+# separate unit tests). An empty table = no da* disk is mounted.
+: > "$SB/fake-mounts"
+export ETCHER_FAKE_MOUNTS="$SB/fake-mounts"
+
+say "=== server ==="
+"$ROOT/build-host/etcher-host" --port "$PORT" --key "$KEY" >"$SB/server.log" 2>&1 &
+SRV_PID=$!
+wait_http && ok "server reachable" || { bad "server did not start"; cat "$SB/server.log"; exit 1; }
+
+say "=== 1. access control (header-only auth) ==="
+code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/api/status")
+[ "$code" = 401 ] && ok "status without key -> 401" || bad "no-key status: $code"
+code=$(curl -s -o /dev/null -w '%{http_code}' -H "X-Etcher-Key: $KEY" "http://127.0.0.1:$PORT/api/status")
+[ "$code" = 200 ] && ok "status with X-Etcher-Key header -> 200" || bad "header-key status: $code"
+code=$(curl -s -o /dev/null -w '%{http_code}' -H "X-Etcher-Key: wrong" -X POST -d '{}' "http://127.0.0.1:$PORT/api/flash")
+[ "$code" = 401 ] && ok "flash with wrong header key -> 401" || bad "wrong header key flash: $code"
+# Retired credential channels: the correct key in the URL or in the JSON
+# body (and no header) must no longer authenticate anything.
+code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/api/status?key=$KEY")
+[ "$code" = 401 ] && ok "status with correct key only in URL -> 401 (retired)" || bad "URL-key status: $code"
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d "{\"key\":\"$KEY\"}" "http://127.0.0.1:$PORT/api/flash")
+[ "$code" = 401 ] && ok "flash with correct key only in body -> 401 (retired)" || bad "body-key flash: $code"
+code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/api/diag")
+[ "$code" = 401 ] && ok "diag without key -> 401" || bad "no-key diag: $code"
+code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/api/cancel" -X POST -d '{}')
+[ "$code" = 401 ] && ok "cancel without key -> 401" || bad "no-key cancel: $code"
+code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/")
+[ "$code" = 200 ] && ok "static UI served without key" || bad "UI: $code"
+
+say "=== 2. discovery ==="
+python3 - "$PORT" "$KEY" <<'EOF'
+import json, sys, urllib.request
+port, key = sys.argv[1], sys.argv[2]
+st = json.load(urllib.request.urlopen(urllib.request.Request(
+    "http://127.0.0.1:%s/api/status" % port,
+    headers={"X-Etcher-Key": key})))
+imgs = {i["name"]: i for i in st["images"]}
+assert {"gpt.iso", "mbr.iso", "PS5UPDATE.PUP", "big.iso"} <= set(imgs), imgs
+assert imgs["PS5UPDATE.PUP"]["kind"] == "pup"
+drives = {d["name"]: d for d in st["drives"]}
+assert {"da0", "da1", "da2", "da3", "da4"} <= set(drives), drives
+assert drives["da0"]["size_known"] and drives["da0"]["size"] == 8*1024*1024
+print("discovered", len(imgs), "images and", len(drives), "drives")
+EOF
+[ $? -eq 0 ] && ok "images + drives discovered" || bad "discovery"
+
+say "=== 3. safety: wrong confirm token ==="
+python3 - "$PORT" "$KEY" "$SB" <<'EOF'
+import json, sys, urllib.request, urllib.error
+port, key, sb = sys.argv[1], sys.argv[2], sys.argv[3]
+body = {"source": sb + "/images/mbr.iso", "device": sb + "/dev/da0",
+        "confirm": "ERASE wrong"}
+req = urllib.request.Request("http://127.0.0.1:%s/api/flash" % port,
+    data=json.dumps(body).encode(),
+    headers={"Content-Type": "application/json", "X-Etcher-Key": key})
+try:
+    urllib.request.urlopen(req)
+    sys.exit("UNEXPECTED 200")
+except urllib.error.HTTPError as e:
+    assert e.code == 400, e.code
+    txt = e.read().decode()
+    print("rejected:", txt)
+    # The refusal must accurately say *why*: a confirmation mismatch
+    # naming the exact token expected for this device -- not some
+    # other (e.g. auth or generic) failure dressed up as a bad request.
+    assert "confirmation mismatch" in txt, txt
+    assert "ERASE da0" in txt, txt
+EOF
+[ $? -eq 0 ] && ok "wrong confirm token rejected (400 confirmation mismatch, expected ERASE da0)" || bad "confirm token"
+python3 - "$SB" <<'EOF'
+import sys, os
+disk = open(os.path.join(sys.argv[1], "dev/da0"), "rb").read()
+assert disk == b"\x41" * len(disk), "device was modified despite bad confirm!"
+print("device untouched after wrong confirm")
+EOF
+[ $? -eq 0 ] && ok "wrong confirm wrote nothing" || bad "wrong confirm modified device"
+
+say "=== 3. positive control: exact confirm token accepted (dry run) ==="
+# Identical source/device to the rejected attempt above; only the
+# confirmation differs (flash() sends the correct "ERASE da0"). A dry
+# run proves acceptance without writing, isolating the token as the
+# sole reason the attempt above was refused.
+out=$(flash "$SB/dev/da0" "$SB/images/mbr.iso" '{"dry":true}')
+echo "$out" | grep -q 202 && ok "correct confirm accepted, dry run ($out)" || bad "positive control: $out"
+st=$(wait_job)
+[ "$st" = done ] && ok "positive-control dry run finished: $st" || bad "positive control state: $st"
+python3 - "$SB" <<'EOF'
+import sys, os
+before = open(os.path.join(sys.argv[1], "dev/da0"), "rb").read(4096)
+assert before[:4096].count(0x41) == 4096, "device was modified during dry run!"
+print("device untouched by dry run")
+EOF
+[ $? -eq 0 ] && ok "dry run wrote nothing" || bad "dry run modified device"
+
+say "=== 3a. malformed supplied SHA-256 rejected upfront (no job, no writes) ==="
+python3 - "$PORT" "$KEY" "$SB" <<'EOF'
+import json, sys, urllib.request, urllib.error
+port, key, sb = sys.argv[1], sys.argv[2], sys.argv[3]
+
+def get_job():
+    req = urllib.request.Request("http://127.0.0.1:%s/api/status" % port,
+                                 headers={"X-Etcher-Key": key})
+    return json.load(urllib.request.urlopen(req))["job"]
+
+before = get_job()
+cases = [
+    ("short hex", "abcd1234"),
+    ("64 non-hex chars", "z" * 64),
+    ("65 hex chars", "a" * 65),
+    ("overlong 128 hex chars", "ab" * 64),
+    ("number value", 12345),
+    ("null value", None),
+    ("bool value", True),
+]
+for label, val in cases:
+    body = {"source": sb + "/images/mbr.iso", "device": sb + "/dev/da5",
+            "confirm": "ERASE da5", "sha256": val}
+    req = urllib.request.Request("http://127.0.0.1:%s/api/flash" % port,
+        data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json", "X-Etcher-Key": key})
+    try:
+        urllib.request.urlopen(req)
+        sys.exit("UNEXPECTED success for malformed sha256 case: " + label)
+    except urllib.error.HTTPError as e:
+        assert e.code == 400, (label, e.code)
+        txt = e.read().decode()
+        assert "sha256" in txt, (label, txt)
+        print("malformed sha256 (%s) -> 400: %s" % (label, txt.strip()))
+
+after = get_job()
+# Rejected at the API layer: no job was started, so the job snapshot is
+# unchanged (in particular it did not flip to error/preparing/busy).
+assert after["state"] == before["state"], (before["state"], after["state"])
+assert after["state"] not in ("preparing", "filling", "writing",
+                              "sealing", "verifying"), after["state"]
+assert after["source"] == before["source"] and after["device"] == before["device"], (before, after)
+print("no job started by malformed-checksum requests (state still %s)" % after["state"])
+EOF
+[ $? -eq 0 ] && ok "malformed sha256 -> 400 upfront, no job started" || bad "malformed sha256 regression"
+python3 - "$SB" <<'EOF'
+import sys, os
+disk = open(os.path.join(sys.argv[1], "dev/da5"), "rb").read()
+assert disk == b"\x41" * len(disk), "device was modified despite malformed sha256!"
+print("device untouched after malformed sha256 attempts")
+EOF
+[ $? -eq 0 ] && ok "malformed sha256 wrote nothing" || bad "malformed sha256 modified device"
+# Positive control: empty string means "not supplied" (the web UI always
+# sends the field) and must still be accepted -- here as a dry run.
+out=$(flash "$SB/dev/da5" "$SB/images/mbr.iso" '{"dry":true,"sha256":""}')
+echo "$out" | grep -q 202 && ok "empty sha256 (omitted) accepted, dry run ($out)" || bad "empty sha256: $out"
+st=$(wait_job)
+[ "$st" = done ] && ok "empty-sha256 dry run finished: $st" || bad "empty sha256 state: $st"
+
+say "=== 3b. checksum mismatch refuses to write ==="
+out=$(flash "$SB/dev/da5" "$SB/images/mbr.iso" \
+  '{"fill":false,"uuid":"keep","sha256":"0000000000000000000000000000000000000000000000000000000000000000"}')
+echo "$out" | grep -q 202 && ok "accepted, checked at runtime" || bad "sha flash: $out"
+st=$(wait_job)
+[ "$st" = error ] && ok "sha mismatch -> error: $st" || bad "sha mismatch state: $st"
+curl -sf -H "X-Etcher-Key: $KEY" "http://127.0.0.1:$PORT/api/status" |
+  python3 -c 'import json,sys; j=json.load(sys.stdin)["job"];
+assert "SHA-256 mismatch" in j["error"], j["error"];
+assert j["sha_checked"] is False, j["sha_checked"]' \
+  && ok "job reports mismatch and sha_checked=false" || bad "sha mismatch report"
+python3 - "$SB" <<'EOF'
+import sys, os
+disk = open(os.path.join(sys.argv[1], "dev/da5"), "rb").read()
+assert disk == b"\x41" * len(disk), "device was modified despite hash mismatch"
+print("device untouched after mismatch")
+EOF
+[ $? -eq 0 ] && ok "mismatch wrote nothing" || bad "mismatch modified device"
+
+say "=== 3c. matching checksum + fill off ==="
+want=$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' \
+        "$SB/images/mbr.iso")
+out=$(flash "$SB/dev/da5" "$SB/images/mbr.iso" \
+  '{"fill":false,"uuid":"keep","sha256":"'"$want"'"}')
+echo "$out" | grep -q 202 && ok "matching-sha flash accepted" || bad "sha match: $out"
+st=$(wait_job)
+[ "$st" = done ] && ok "matching-sha job: $st" || bad "sha match state: $st"
+curl -sf -H "X-Etcher-Key: $KEY" "http://127.0.0.1:$PORT/api/status" |
+  python3 -c 'import json,sys; j=json.load(sys.stdin)["job"];
+assert j["sha_checked"] is True, j["sha_checked"];
+assert j["sha256"] == sys.argv[1], j["sha256"]' "$want" \
+  && ok "sha_checked=true for a verified source" || bad "sha_checked reporting"
+python3 - "$SB" <<'EOF'
+import sys, os
+sb = sys.argv[1]
+src  = open(os.path.join(sb, "images/mbr.iso"), "rb").read()
+disk = open(os.path.join(sb, "dev/da5"), "rb").read()
+assert disk[:len(src)] == src, "image content differs"
+tail = disk[len(src):]
+assert tail == b"\x41" * len(tail), "fill=off overwrote unused space"
+print("fill=off left %d bytes untouched" % len(tail))
+EOF
+[ $? -eq 0 ] && ok "fill=off respected" || bad "fill=off honoured"
+
+say "=== 4. GPT image flash + fill + reserve + verify ==="
+out=$(flash "$SB/dev/da0" "$SB/images/gpt.iso" \
+  '{"fill":true,"reserve":true,"overwrite":false,"uuid":"random"}')
+echo "$out" | grep -q 202 && ok "flash accepted" || bad "flash: $out"
+st=$(wait_job)
+[ "$st" = done ] && ok "job state: $st" || bad "job state: $st"
+
+python3 - "$SB" <<'EOF'
+import struct, sys, os, uuid, hashlib
+sb = sys.argv[1]
+
+src  = open(os.path.join(sb, "images/gpt.iso"), "rb").read()
+disk = open(os.path.join(sb, "dev/da0"), "rb").read()
+img_size = len(src)
+dev_size = len(disk)
+assert img_size == 4*1024*1024 and dev_size == 8*1024*1024
+
+def gpt_parse(buf):
+    assert buf[512:520] == b"EFI PART", "no GPT on device"
+    hdr_size = struct.unpack_from("<I", buf, 512+12)[0]
+    crc = struct.unpack_from("<I", buf, 512+16)[0]
+    check = bytearray(buf[512:512+hdr_size]); check[16:20] = b"\0\0\0\0"
+    import zlib
+    assert zlib.crc32(check) & 0xffffffff == crc, "primary header CRC"
+    num, esz = struct.unpack_from("<II", buf, 512+80)
+    elba = struct.unpack_from("<Q", buf, 512+72)[0]
+    ents = buf[elba*512:elba*512+num*esz]
+    ecrc = struct.unpack_from("<I", buf, 512+88)[0]
+    assert zlib.crc32(ents) & 0xffffffff == ecrc, "entry array CRC"
+    alt = struct.unpack_from("<Q", buf, 512+32)[0]
+    used = [ents[i*esz:(i+1)*esz] for i in range(num)
+            if any(ents[i*esz:i*esz+16])]
+    return alt, hdr_size, num, esz, used
+
+src_alt, src_hsz, src_num, src_esz, src_used = gpt_parse(src)
+dev_alt, dev_hsz, dev_num, dev_esz, dev_used = gpt_parse(disk)
+
+# disk GUID rewritten
+sg = src[512+56:512+72]; dg = disk[512+56:512+72]
+assert sg != dg, "disk GUID not randomized"
+
+# partition GUIDs rewritten
+for se, de in zip(src_used, dev_used):
+    assert se[16:32] != de[16:32], "partition GUID not randomized"
+
+# backup GPT relocated to the real end of the drive
+bhdr = disk[dev_alt*512: dev_alt*512+512]
+assert bhdr[:8] == b"EFI PART", "backup GPT not at end of drive"
+assert struct.unpack_from("<Q", bhdr, 24)[0] == dev_alt
+bhsz = struct.unpack_from("<I", bhdr, 12)[0]
+check = bytearray(bhdr[:bhsz])
+check[16:20] = b"\0\0\0\0"
+import zlib
+assert zlib.crc32(check) & 0xffffffff == struct.unpack_from("<I", bhdr, 16)[0]
+
+# old in-image backup zeroed
+assert src[src_alt*512: src_alt*512+512] != disk[src_alt*512: src_alt*512+512]
+
+# image payload preserved (spot: ISO marker + FAT boot sector)
+assert disk[0x8001:0x8006] == b"CD001"
+assert disk[2048*512: 2048*512+512] != b"\0"*512
+
+# hidden reserved partition (MSR) covering the leftover
+MSR = uuid.UUID("e3c9e316-0b5c-4db8-817d-f92df00215ae").bytes_le
+found = [e for e in dev_used if e[0:16] == MSR]
+assert found, "no hidden reserved partition"
+ent = found[0]
+start, end = struct.unpack_from("<QQ", ent, 32)
+assert start*512 >= img_size, "reserve overlaps image"
+# must reach the backup GPT entry array (32 sectors before the header)
+ents_lba = dev_alt - 32
+assert (end+1)*512 == ents_lba*512, "reserve does not reach end of usable space"
+
+# leftover is random: no 0x41-filled block outside the image
+tail = disk[img_size: dev_alt*512]
+assert b"\x41"*4096 not in tail[:1024*1024], "leftover not overwritten"
+
+print("GPT checks passed: GUIDs rewritten, backup at LBA %d, reserve %.1f MB"
+      % (dev_alt, (end-start+1)*512/1048576))
+EOF
+[ $? -eq 0 ] && ok "GPT flash verified byte-level" || bad "GPT verification"
+
+say "=== 5. MBR image flash (no reserve, uuid keep) ==="
+out=$(flash "$SB/dev/da1" "$SB/images/mbr.iso" \
+  '{"fill":true,"reserve":false,"uuid":"keep"}')
+echo "$out" | grep -q 202 && ok "flash accepted" || bad "flash: $out"
+st=$(wait_job)
+[ "$st" = done ] && ok "job state: $st" || bad "job state: $st"
+python3 - "$SB" <<'EOF'
+import struct, sys, os
+sb = sys.argv[1]
+src  = open(os.path.join(sb, "images/mbr.iso"), "rb").read()
+disk = open(os.path.join(sb, "dev/da1"), "rb").read()
+assert disk[510:512] == b"\x55\xaa"
+# disk signature NOT changed (uuid keep)
+assert src[440:444] == disk[440:444], "signature changed despite uuid=keep"
+# FAT volume serial not changed
+assert src[2048*512+67:2048*512+71] == disk[2048*512+67:2048*512+71]
+# partition 1 boot sector identical to source
+assert disk[2048*512: 2048*512+512] == src[2048*512: 2048*512+512]
+# leftover random
+tail = disk[len(src):]
+assert b"\x41"*4096 not in tail[:1024*1024], "leftover not overwritten"
+print("MBR keep-uuid flash verified")
+EOF
+[ $? -eq 0 ] && ok "MBR uuid=keep respected" || bad "MBR uuid=keep"
+
+say "=== 6. PS5 recovery stick (PUP mode) ==="
+out=$(flash "$SB/dev/da1" "$SB/images/PS5UPDATE.PUP" \
+  '{"mode":"pup","fill":true,"reserve":true,"uuid":"random"}')
+echo "$out" | grep -q 202 && ok "PUP flash accepted" || bad "PUP flash: $out"
+st=$(wait_job)
+[ "$st" = done ] && ok "job state: $st" || bad "job state: $st"
+python3 - "$SB" <<'EOF'
+import struct, sys, os, hashlib
+sb = sys.argv[1]
+disk = open(os.path.join(sb, "dev/da1"), "rb").read()
+dev_size = len(disk)
+
+# MBR: single FAT32 partition + hidden type 0x27 remainder
+assert disk[510:512] == b"\x55\xaa"
+p0 = disk[446:462]; p1 = disk[462:478]
+assert p0[4] == 0x0C, "partition 1 not FAT32"
+start, size = struct.unpack_from("<II", p0, 8)
+assert start == 2048
+assert p1[4] == 0x27, "no hidden reserved partition"
+hstart, hsize = struct.unpack_from("<II", p1, 8)
+assert hstart == start + size
+assert (hstart + hsize)*512 == dev_size, "hidden partition does not cover rest"
+
+bs_off = start*512
+assert disk[bs_off:bs_off+8][:3] == b"\xeb\x3c\x90"
+bps, = struct.unpack_from("<H", disk, bs_off+11)
+spc = disk[bs_off+13]
+assert bps == 512 and spc == 8
+fat_size, = struct.unpack_from("<I", disk, bs_off+36)
+root_cluster, = struct.unpack_from("<I", disk, bs_off+44)
+assert root_cluster == 2
+serial = disk[bs_off+67:bs_off+71]
+assert serial != b"\x00\x00\x00\x00", "volume serial not randomized"
+
+data_start = start + 32 + 2*fat_size
+def cluster(c):
+    return (data_start + (c-2)*spc) * 512
+
+def dir_entries(c):
+    base = cluster(c)
+    out = []
+    for i in range(0, spc*512, 32):
+        e = disk[base+i:base+i+32]
+        if e[0] == 0: break
+        out.append(e)
+    return out
+
+# /PS5 and /PS5/UPDATE exist; the PUP entry points at cluster 5
+entries = dir_entries(2)
+names = [e[0:11].decode("ascii","replace").rstrip() for e in entries]
+assert "PS5" in names, names
+ps5_entry = next(e for e in entries
+                 if e[0:11].rstrip() == b"PS5" and e[11] == 0x10)
+ps5_cluster, = struct.unpack_from("<H", ps5_entry, 26)
+
+upd_entries = dir_entries(ps5_cluster)
+unames = [e[0:11].decode("ascii","replace").rstrip() for e in upd_entries]
+upd_entry = next(e for e in upd_entries
+                 if e[0:11].rstrip() == b"UPDATE" and e[11] == 0x10)
+upd_cluster, = struct.unpack_from("<H", upd_entry, 26)
+
+fentries = dir_entries(upd_cluster)
+fnames = [e[0:11].decode("ascii","replace").rstrip() for e in fentries]
+assert any(n.startswith("PS5UPD") for n in fnames), fnames
+fe = [e for e in fentries if e[0:11].startswith(b"PS5UPD")][0]
+fclus, = struct.unpack_from("<H", fe, 26)
+fsize, = struct.unpack_from("<I", fe, 28)
+assert fsize == 1024*1024 - 300, fsize
+
+# the long name must be a real LFN entry: attr 0x0F, correct checksum and
+# the full "PS5UPDATE.PUP" text (a PS5 will not find the file otherwise)
+def sfn_ck(n11):
+    c = 0
+    for b in n11:
+        c = (((c & 1) << 7) + (c >> 1) + b) & 0xFF
+    return c
+
+idx = fentries.index(fe)
+assert idx >= 1, "no directory entry before the PUP SFN"
+lfn = fentries[idx-1]
+assert lfn[11] == 0x0F, "long-name entry has attr %#x" % lfn[11]
+assert lfn[0] == 0x41, "long-name entry is not a single last slot"
+assert struct.unpack_from("<H", lfn, 26)[0] == 0, "LFN cluster field"
+assert lfn[13] == sfn_ck(fe[0:11]), "LFN checksum does not match the SFN"
+offs = [1,3,5,7,9,14,16,18,20,22,24,28,30]
+chars = b""
+for o in offs:
+    pair = lfn[o:o+2]
+    if pair == b"\x00\x00":
+        break
+    assert pair[1] == 0, "LFN char not UTF-16"
+    chars += pair[:1]
+assert chars.decode("ascii") == "PS5UPDATE.PUP", chars
+
+# unused tail of the final PUP cluster must be zero-filled
+cluster_bytes = spc * 512
+used = fsize % cluster_bytes
+assert used != 0, "fixture does not exercise PUP padding"
+tail_off = cluster(fclus) + fsize
+tail_len = cluster_bytes - used
+assert disk[tail_off:tail_off+tail_len] == b"\x00" * tail_len, \
+    "PUP cluster tail is not zero-filled"
+
+# extract the file through the FAT chain and compare its hash
+fat_off = (start + 32) * 512
+data, chain = b"", []
+c = fclus
+while True:
+    data += disk[cluster(c): cluster(c)+spc*512]
+    chain.append(c)
+    nxt, = struct.unpack_from("<I", disk, fat_off + 4*c)
+    if nxt >= 0x0FFFFFF8: break
+    c = nxt
+data = data[:fsize]
+
+want = open(os.path.join(sb, "pup.sha256")).read().strip()
+assert hashlib.sha256(data).hexdigest() == want, "PUP bytes differ"
+
+# nothing but 0x41 may remain anywhere outside written metadata:
+# check a deep slack cluster inside the partition and the hidden area
+probe = disk[cluster(fclus + 200): cluster(fclus + 200) + 512]
+assert b"\x41"*512 != probe, "partition slack not overwritten"
+
+print("recovery stick verified: PUP hash matches, hidden span %d MB"
+      % (hsize*512//1048576))
+EOF
+[ $? -eq 0 ] && ok "PUP recovery stick verified via FAT32 parse" || bad "PUP verification"
+
+say "=== 6b. exFAT + NTFS volume ID rewrite ==="
+if [ -s "$SB/images/exfat.iso" ]; then
+  out=$(flash "$SB/dev/da3" "$SB/images/exfat.iso" '{"fill":true,"uuid":"random"}')
+  echo "$out" | grep -q 202 && ok "exFAT flash accepted" || bad "exFAT flash: $out"
+  st=$(wait_job)
+  [ "$st" = done ] && ok "exFAT job: $st" || bad "exFAT job: $st"
+  python3 - "$SB" <<'EOF'
+import sys, os
+sb = sys.argv[1]
+src  = open(os.path.join(sb, "images/exfat.iso"), "rb").read()
+disk = open(os.path.join(sb, "dev/da3"), "rb").read()
+bps = 512 << (disk[108] - 9)
+assert disk[3:11] == b"EXFAT   "
+s_serial = src[100:104]; d_serial = disk[100:104]
+assert s_serial != d_serial, "exFAT serial not changed"
+
+def exfat_ck(buf):
+    c = 0
+    for b in buf:
+        c = (((c >> 1) | ((c & 1) << 31)) + b) & 0xffffffff
+    return c
+
+ck_sector = disk[11*bps: 12*bps]
+first = ck_sector[:4]
+want = exfat_ck(disk[0:11*bps]).to_bytes(4, "little")
+assert first == want, "exFAT main checksum invalid after rewrite"
+assert ck_sector == first * (len(ck_sector)//4), "checksum sector not uniform"
+ck2 = disk[23*bps: 24*bps]
+assert ck2[:4] == exfat_ck(disk[12*bps: 23*bps]).to_bytes(4, "little"), \
+    "exFAT backup checksum invalid"
+print("exFAT serial rewritten, checksums valid")
+EOF
+  [ $? -eq 0 ] && ok "exFAT ID rewrite verified" || bad "exFAT ID rewrite"
+else
+  say "  skip: mkfs.exfat unavailable"
+fi
+
+if [ -s "$SB/images/ntfs.iso" ]; then
+  out=$(flash "$SB/dev/da3" "$SB/images/ntfs.iso" '{"fill":true,"uuid":"random"}')
+  echo "$out" | grep -q 202 && ok "NTFS flash accepted" || bad "NTFS flash: $out"
+  st=$(wait_job)
+  [ "$st" = done ] && ok "NTFS job: $st" || bad "NTFS job: $st"
+  python3 - "$SB" <<'EOF'
+import sys, os
+sb = sys.argv[1]
+src  = open(os.path.join(sb, "images/ntfs.iso"), "rb").read()
+disk = open(os.path.join(sb, "dev/da3"), "rb").read()
+assert disk[3:11] == b"NTFS    "
+assert src[0x48:0x50] != disk[0x48:0x50], "NTFS serial not changed"
+# backup boot sector (last sector of the volume) mirrors the serial
+assert disk[len(src)-512+0x48: len(src)-512+0x50] == disk[0x48:0x50], \
+    "NTFS backup boot sector serial mismatch"
+print("NTFS serial rewritten on primary + backup boot sector")
+EOF
+  [ $? -eq 0 ] && ok "NTFS ID rewrite verified" || bad "NTFS ID rewrite"
+else
+  say "  skip: mkfs.ntfs unavailable"
+fi
+
+say "=== 6c. custom GUID ==="
+out=$(flash "$SB/dev/da3" "$SB/images/mbr.iso" \
+  '{"fill":false,"uuid":"custom","guid":"123e4567-e89b-42d3-a456-426614174000"}')
+echo "$out" | grep -q 202 && ok "custom-GUID flash accepted" || bad "custom GUID: $out"
+st=$(wait_job)
+[ "$st" = done ] && ok "custom GUID job: $st" || bad "custom GUID job: $st"
+python3 - "$SB" <<'EOF'
+import sys, os
+sb = sys.argv[1]
+src  = open(os.path.join(sb, "images/mbr.iso"), "rb").read()
+disk = open(os.path.join(sb, "dev/da3"), "rb").read()
+# on-disk MBR signature = little-endian of 0x123e4567
+assert disk[440:444] == bytes([0x67, 0x45, 0x3e, 0x12]), \
+    "MBR signature is not the custom GUID prefix"
+print("custom GUID applied to MBR disk signature")
+EOF
+[ $? -eq 0 ] && ok "custom GUID verified" || bad "custom GUID"
+
+say "=== 7. oversize image is rejected ==="
+out=$(flash "$SB/dev/da0" "$SB/images/big.iso" '{}')
+echo "$out" | grep -q 202 && ok "accepted (checked at runtime)" || true
+st=$(wait_job)
+[ "$st" = error ] && ok "oversize rejected: $st" || bad "oversize: $st"
+
+say "=== 8. drive too small for PUP ==="
+out=$(flash "$SB/dev/da2" "$SB/images/PS5UPDATE.PUP" '{"mode":"pup"}')
+echo "$out" | grep -q 202 && ok "accepted" || bad "unexpected: $out"
+st=$(wait_job)
+[ "$st" = error ] && ok "too-small drive rejected: $st" || bad "too small: $st"
+
+say "=== 9. cancel mid-erase ==="
+python3 - "$SB" <<'EOF'
+import os, sys
+with open(os.path.join(sys.argv[1], "dev/da4"), "wb") as f:
+    f.write(b"\x41" * (1024 * 1024 * 1024))
+EOF
+python3 - "$SB" "$PORT" "$KEY" <<'EOF'
+import json, sys, time, urllib.request
+sb, port, key = sys.argv[1], sys.argv[2], sys.argv[3]
+auth = {"X-Etcher-Key": key}
+body = {"source": sb + "/images/mbr.iso", "device": sb + "/dev/da4",
+        "confirm": "ERASE da4", "overwrite": True}
+req = urllib.request.Request("http://127.0.0.1:%s/api/flash" % port,
+    data=json.dumps(body).encode(),
+    headers=dict(auth, **{"Content-Type": "application/json"}))
+urllib.request.urlopen(req)
+time.sleep(0.15)
+urllib.request.urlopen(urllib.request.Request(
+    "http://127.0.0.1:%s/api/cancel" % port,
+    data=json.dumps({}).encode(),
+    headers=dict(auth, **{"Content-Type": "application/json"})))
+state = ""
+for _ in range(300):
+    j = json.load(urllib.request.urlopen(urllib.request.Request(
+        "http://127.0.0.1:%s/api/status" % port, headers=auth)))["job"]
+    state = j["state"]
+    if state in ("cancelled", "done", "error"):
+        break
+    time.sleep(0.2)
+assert state == "cancelled", state
+print("cancel accepted, state =", state)
+EOF
+[ $? -eq 0 ] && ok "cancel works" || bad "cancel"
+
+say "=== 10. diag endpoint ==="
+python3 - "$PORT" "$KEY" <<'EOF'
+import json, re, sys, urllib.request
+raw = urllib.request.urlopen(urllib.request.Request(
+    "http://127.0.0.1:%s/api/diag" % sys.argv[1],
+    headers={"X-Etcher-Key": sys.argv[2]})).read()
+try:
+    d = json.loads(raw)
+except Exception as e:
+    m = re.search(r"position (\d+)", str(e))
+    i = int(m.group(1)) if m else 0
+    print("INVALID:", repr(raw[max(0, i-220):i+80]))
+    sys.exit(1)
+assert "mounts" in d and "disks" in d
+print("diag ok:", len(d["mounts"]), "mounts,", len(d["disks"]), "disks")
+EOF
+[ $? -eq 0 ] && ok "diag" || bad "diag"
+
+say "=== 10. static UI assets ==="
+code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:$PORT/)
+css=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:$PORT/style.css)
+js=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:$PORT/app.js)
+[ "$code" = 200 ] && [ "$css" = 200 ] && [ "$js" = 200 ] \
+  && ok "index/style/app served ($code/$css/$js)" || bad "assets $code/$css/$js"
+
+say ""
+say "PASS=$PASS FAIL=$FAIL"
+[ "$FAIL" -eq 0 ]

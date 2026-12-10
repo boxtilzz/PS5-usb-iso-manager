@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PS5 Etcher</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <svg class="logo" viewBox="0 0 24 24" width="26" height="26" aria-hidden="true">
+      <path d="M7 2h10a1 1 0 0 1 1 1v5.2a4 4 0 0 1 2 3.5v6.8a3.5 3.5 0 0 1-3.5 3.5h-9A3.5 3.5 0 0 1 4 18.7v-6.8a4 4 0 0 1 2-3.5V3a1 1 0 0 1 1-1zm1 8.2a2 2 0 0 0-2 2v6.5c0 .3.2.5.5.5h9c.3 0 .5-.2.5-.5v-6.5a2 2 0 0 0-2-2H8z" fill="currentColor"/>
+      <circle cx="8.5" cy="4.6" r="1" fill="currentColor"/>
+      <circle cx="11.5" cy="4.6" r="1" fill="currentColor"/>
+    </svg>
+    <span>PS5 <b>Etcher</b></span>
+  </div>
+  <div class="conn" id="conn"><span class="dot"></span><span id="conn-text">Connecting…</span></div>
+</header>
+
+<main>
+  <section class="hero">
+    <h1>Build a recovery drive</h1>
+    <p>Flash an <b>ISO</b>/<b>IMG</b> or build a PS5 recovery USB
+       (<span class="mono">PS5UPDATE.PUP</span>). With Random-fill on (the
+       default), everything outside the written content is overwritten with
+       generated filler data, and drive IDs are rewritten so each stick is
+       unique. With Verify on (the default), the result is read back and
+       compared byte-for-byte.</p>
+  </section>
+
+  <div id="alert" class="alert hidden"></div>
+
+  <div class="steps">
+    <section class="card step">
+      <div class="step-head"><span class="num">1</span><h2>Choose image</h2></div>
+      <div class="search"><input id="img-search" type="search" placeholder="Filter images…" autocomplete="off"></div>
+      <div id="images" class="list"></div>
+      <div id="images-empty" class="empty">
+        No images found. Put an <b>.iso</b>, <b>.img</b> or <b>.pup</b> on a USB
+        stick or in <span class="mono">/data</span> on the console,
+        or <a href="#" id="btn-rescan">rescan now</a>.
+      </div>
+      <details class="download">
+        <summary>Download an image on the PS5</summary>
+        <form id="download-form">
+          <label>Image source
+            <select id="download-source">
+              <option value="custom">Custom Linux image URL</option>
+              <option value="bluefin"
+                      data-name="bluefin-stable-x86_64.iso"
+                      data-url="https://projectbluefin.dev/bluefin-stable-x86_64.iso"
+                      data-checksum="https://projectbluefin.dev/bluefin-stable-x86_64.iso-CHECKSUM"
+                      data-signature="https://projectbluefin.dev/bluefin-stable-x86_64.iso-CHECKSUM.sigstore.json"
+                      data-guide="https://docs.projectbluefin.io/downloads">Bluefin Workstation (x86_64 ISO)</option>
+              <option value="bluefin-server"
+                      data-name="bluefin-server-installer_26.12.3412.raw"
+                      data-url="https://github.com/projectbluefin/server/releases/download/v26.12.3412/bluefin-server-installer_26.12.3412.raw"
+                      data-checksum="https://github.com/projectbluefin/server/releases/download/v26.12.3412/SHA256SUMS"
+                      data-signature="https://github.com/projectbluefin/server/releases/download/v26.12.3412/SHA256SUMS.gpg"
+                      data-guide="https://docs.projectbluefin.io/server">Bluefin Server USB installer (x86_64, v26.12.3412)</option>
+            </select>
+          </label>
+          <div id="download-publisher" class="hint" hidden>
+            <a id="download-checksums" target="_blank" rel="noopener noreferrer">Publisher checksums</a> ·
+            <a id="download-signature" target="_blank" rel="noopener noreferrer">Checksum signature</a> ·
+            <a id="download-guide" target="_blank" rel="noopener noreferrer">Release guide</a>
+          </div>
+          <label>Download link
+            <input id="download-url" type="text" maxlength="4095" required
+                   placeholder="https://mirror.example/linux.iso" autocomplete="off" spellcheck="false">
+          </label>
+          <label>Save as
+            <input id="download-name" type="text" maxlength="127" required
+                   placeholder="linux.iso" autocomplete="off" spellcheck="false">
+          </label>
+          <label>Expected SHA-256 (optional)
+            <textarea id="download-sha" rows="2" maxlength="16384" spellcheck="false"
+                      placeholder="Paste the SHA-256 or the publisher’s checksum file"></textarea>
+          </label>
+          <label id="download-torrent-option" hidden>
+            <input id="download-torrent" type="checkbox"> Link points to a .torrent file
+          </label>
+          <div class="diag-actions">
+            <button id="download-start" type="submit" class="btn small" disabled>Download</button>
+            <button id="download-cancel" type="button" class="btn small" hidden>Cancel</button>
+          </div>
+        </form>
+        <p id="download-error" class="hint" role="alert"></p>
+        <p id="download-status" class="hint" role="status"></p>
+      </details>
+    </section>
+
+    <section class="card step">
+      <div class="step-head"><span class="num">2</span><h2>Select drive</h2></div>
+      <div id="drives" class="list"></div>
+      <div id="drives-empty" class="empty">No USB drives detected.</div>
+    </section>
+  </div>
+
+  <section class="card options">
+    <h2>Options</h2>
+    <label class="opt">
+      <input id="pc-recovery-preset" type="checkbox" disabled>
+      <span>Clean Linux recovery USB</span>
+      <em class="hint">Requires the publisher’s SHA-256. Wipes the entire USB, preserves the boot image’s layout and IDs, and verifies the result.</em>
+    </label>
+    <fieldset id="custom-flash-options" class="custom-flash-options" aria-label="Custom flash options">
+    <label class="opt"><input type="checkbox" id="opt-verify" checked>
+      <span>Verify after write</span>
+      <em class="hint">reads the drive back and compares it byte-for-byte; off = no read-back check</em></label>
+    <label class="opt"><input type="checkbox" id="opt-fill" checked>
+      <span>Random-fill unused space</span>
+      <em class="hint">destroys anything hiding outside the written content</em></label>
+    <label class="opt"><input type="checkbox" id="opt-reserve">
+      <span>Mark leftover as hidden partition</span>
+      <em class="hint">no filesystem, no drive letter</em></label>
+    <label class="opt"><input type="checkbox" id="opt-overwrite">
+      <span>Wipe entire drive first</span>
+      <em class="hint">slow, most thorough</em></label>
+    <label class="opt"><input type="checkbox" id="opt-uuid" checked>
+      <span>Randomize drive IDs</span>
+      <em class="hint">GPT/MBR ids + FAT/NTFS volume serials</em></label>
+    <div id="uuid-custom" class="uuid-custom hidden">
+      <input type="text" id="opt-guid" placeholder="Custom GUID, e.g. 123e4567-e89b-42d3-a456-426614174000" spellcheck="false">
+      <div class="hint">Used for the GPT disk GUID / MBR disk signature.</div>
+    </div>
+    <label class="opt"><input type="checkbox" id="opt-dry">
+      <span>Dry run (no writes)</span></label>
+    </fieldset>
+    <div class="uuid-custom">
+      <input type="text" id="opt-sha" placeholder="Expected SHA-256 (optional) — refuses to write on mismatch" spellcheck="false">
+      <div class="hint">Paste the checksum from the image's download page. If supplied it must be exactly 64 hex characters and must match the source before anything is written, otherwise the flash is refused. Without it the image is written as-is: its computed hash is still shown in the result, but that alone does not prove authenticity.</div>
+    </div>
+  </section>
+
+  <div class="actions">
+    <div id="flash-summary" class="summary">Select an image and a drive</div>
+    <button id="btn-reset" class="btn danger" type="button" disabled>Reset USB</button>
+    <button id="btn-flash" class="btn primary" disabled>Flash!</button>
+  </div>
+
+  <section id="progress" class="card progress hidden">
+    <div class="p-head"><h2 id="p-phase">Working</h2><span id="p-pct">0%</span></div>
+    <div class="bar"><div class="fill" id="p-fill"></div></div>
+    <div class="p-stats">
+      <span id="p-msg"></span>
+      <span id="p-speed"></span>
+      <span id="p-eta"></span>
+    </div>
+    <button id="btn-cancel" class="btn danger">Cancel</button>
+  </section>
+
+  <section id="result" class="card result hidden">
+    <h2 id="r-title"></h2>
+    <p id="r-msg"></p>
+    <ul id="r-notes" class="notes"></ul>
+    <details id="r-details"><summary>Technical details</summary><pre id="r-analysis"></pre></details>
+  </section>
+
+  <details class="diag card">
+    <summary>Diagnostics</summary>
+    <div class="diag-actions"><button id="btn-diag" class="btn small">Refresh</button></div>
+    <pre id="diag-out">Loading…</pre>
+  </details>
+
+  <p class="foot">A raw write destroys all data on the target drive. After
+  flashing, the console may ask to reformat the USB drive - that is expected.
+  The UI is served over plain HTTP with no TLS: only use it on a trusted
+  LAN (or loopback), never expose it to the internet.
+  Only use images you have the right to use.</p>
+</main>
+
+<div id="modal" class="modal hidden">
+  <div class="modal-card">
+    <h2>This will erase the drive</h2>
+    <p id="m-text"></p>
+    <p>Type <code id="m-code"></code> to confirm:</p>
+    <input id="m-input" autocomplete="off" spellcheck="false">
+    <div class="modal-actions">
+      <button id="m-cancel" class="btn">Cancel</button>
+      <button id="m-go" class="btn primary" disabled>Flash!</button>
+    </div>
+  </div>
+</div>
+
+<div id="keymodal" class="modal hidden">
+  <div class="modal-card">
+    <h2>Access key required</h2>
+    <p>Enter the key shown in the startup notification on the PS5 screen
+    (or the fixed key supplied with <span class="mono">--key</span>). It is
+    not written to the log or Diagnostics, and it is different for every
+    run unless <span class="mono">--key</span> is used. It is sent only in
+    the <span class="mono">X-Etcher-Key</span> header, over plain HTTP -
+    so only unlock on a trusted LAN or loopback.</p>
+    <input id="k-input" autocomplete="off" spellcheck="false">
+    <div class="modal-actions">
+      <button id="k-go" class="btn primary" disabled>Unlock</button>
+    </div>
+  </div>
+</div>
+
+<script src="/app.js"></script>
+</body>
+</html>

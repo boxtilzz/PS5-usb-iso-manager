@@ -1,0 +1,8 @@
+build/
+build-host/
+build-asan/
+dist/
+*.o
+*.elf
+*.zip
+sce_sys/icon0.png
