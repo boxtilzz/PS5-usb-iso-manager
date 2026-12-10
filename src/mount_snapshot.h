@@ -173,7 +173,7 @@ platform_mount_snapshot(platform_getfsstat_fn getfsstat_fn, void *ctx,
     }
     if(n1 > max) {
       return platform_mount_snapshot_fail(
-          err, errlen, ENOMEM,
+          err, errlen, EOVERFLOW,
           "mount count %d exceeds caller capacity %d; refusing a "
           "truncated mount list", n1, max);
     }
@@ -238,7 +238,7 @@ platform_mount_snapshot(platform_getfsstat_fn getfsstat_fn, void *ctx,
       free(buf);
       if(cap >= max) {
         return platform_mount_snapshot_fail(
-            err, errlen, ENOMEM,
+            err, errlen, EOVERFLOW,
             "mount list does not fit caller capacity %d (kernel "
             "count still growing past %d entries); refusing a "
             "truncated mount list", max, cap);
@@ -258,12 +258,13 @@ platform_mount_snapshot(platform_getfsstat_fn getfsstat_fn, void *ctx,
      * of it into caller memory. */
     for(int i = 0; i < n2; i++) {
       if(buf[i].f_version != PLATFORM_STATFS_VERSION) {
+        unsigned version = buf[i].f_version;
         free(buf);
         return platform_mount_snapshot_fail(
             err, errlen, EINVAL,
             "statfs ABI mismatch at mount %d: f_version %#x, "
             "expected %#x; mount inventory unknown", i,
-            buf[i].f_version, PLATFORM_STATFS_VERSION);
+            version, PLATFORM_STATFS_VERSION);
       }
       if(strnlen(buf[i].f_mntfromname, sizeof(buf[i].f_mntfromname)) >=
              sizeof(buf[i].f_mntfromname) ||

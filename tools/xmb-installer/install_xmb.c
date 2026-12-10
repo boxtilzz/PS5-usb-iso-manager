@@ -2,46 +2,43 @@
  * Copyright (C) 2026
  * SPDX-License-Identifier: GPL-3.0-or-later
  *
- * One-time installer payload, following the pattern of
- * ps5-payload-dev/ftpsrv's install-ps5.c and websrv's install_launcher():
- * write <TITLE_ID>/sce_sys/param.json + icon0.png (plus a launch page and
- * a fallback copy of the manager ELF) under /user/app, then register the
- * title directory with libSceAppInstUtil so the PS5 home screen shows a
- * "PS5 USB ISO Manager" tile.  The tile's deeplink opens the bundled
- * websrv.html through a running websrv, which starts the manager as a
- * daemon; the manager then opens its own browser UI as usual.
+ * Standalone one-time installer, built by tools/package.sh AFTER the
+ * manager ELF, embedding that manager (below) - never itself - as the
+ * tile's payload.elf fallback.  Registration itself lives in
+ * tile_install.c (shared with the manager's default first-launch
+ * attempt, see there for the mechanism and its limits): this file
+ * only supplies the embedded payload and reports the shared code's
+ * exact outcome.  Unlike the ftpsrv installer it is modelled on, it
+ * never uninstalls an existing title and never overwrites a file
+ * whose content differs from the tile assets, so re-running it after
+ * a partial failure resumes instead of failing forever.
  *
- * Honest limits: this is a websrv deeplink tile registered under a fake
- * homebrew title ID (ISOM00001), not a signed retail application, and it
- * needs the jailbreak stack (ELF loader + websrv on port 8080) running
- * every time it is used. This separately launched installer will not
- * replace an existing title directory or unregister an app.
+ * The manager also attempts this registration by itself on its first
+ * successful launch (when the canonical eboot is installed); this
+ * standalone ELF remains for installations where it is sent on its
+ * own.  Either way the tile is a websrv deeplink shortcut under the
+ * fake homebrew title ISOM00001, needs the jailbreak stack (ELF
+ * loader + websrv on port 8080) at every use, and is not a signed
+ * retail application.
  *
  * Build (from the repository root, after `make` has produced
  * ps5_iso_manager.elf; tools/package.sh does this automatically):
  *
  *   "$PS5_PAYLOAD_SDK/bin/prospero-clang" -O2 -Wall -Wextra \
  *     -o install-xmb.elf tools/xmb-installer/install_xmb.c \
- *     -lSceAppInstUtil
+ *     tools/xmb-installer/tile_install.c \
+ *     tools/xmb-installer/tile_assets.S \
+ *     -lSceAppInstUtil -lSceIpmi
  *
- * The .incbin paths below are relative to the repository root (the
- * compile working directory) for that reason.  TITLE_ID here, in
- * param.json, and in websrv.html must always agree.
+ * The .incbin path below is repository-root relative (the compile
+ * working directory).  TITLE_ID here, in tile_install.h, param.json
+ * and websrv.html must always agree.
  */
-#include <errno.h>
-#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
-#include <ps5/kernel.h>
-
-#define TITLE_ID "ISOM00001"
-#define APP_DIR  "/user/app/" TITLE_ID
-
-int sceAppInstUtilInitialize(void);
+#include "tile_install.h"
 
 #define INCASSET(name, file) \
   __asm__(".section .rodata\n" \
@@ -58,9 +55,8 @@ int sceAppInstUtilInitialize(void);
   extern const uint8_t name[]; \
   extern const size_t  name##_size;
 
-INCASSET(param, "tools/xmb-installer/param.json");
-INCASSET(icon0, "sce_sys/icon0.png");
-INCASSET(websrv_html, "tools/xmb-installer/websrv.html");
+/* The just-built manager ELF (tools/package.sh runs `make -B all`
+ * first and cmp-verifies this payload inside the shipped zip). */
 INCASSET(payload, "ps5_iso_manager.elf");
 
 /* Same notification shape as src/platform_ps5.c (no SDK header). */
@@ -81,95 +77,58 @@ notify_user(const char *msg) {
   sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
 }
 
-static int
-install_file(const char *path, const uint8_t *data, size_t size) {
-  int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
-  if(fd < 0) {
-    return -1;
-  }
-  FILE *f = fdopen(fd, "wb");
-  if(!f) {
-    close(fd);
-    return -1;
-  }
-  if(size && fwrite(data, 1, size, f) != size) {
-    fclose(f);
-    return -1;
-  }
-  return fclose(f);
-}
-
-typedef int (*install_title_fn)(const char *, const char *, void *);
-
-static install_title_fn
-find_install_title(void) {
-  const char *nid = "Wudg3Xe3heE";
-  uint32_t    handle;
-
-  if(!kernel_dynlib_handle(-1, "libSceAppInstUtil.sprx", &handle)) {
-    return (install_title_fn)kernel_dynlib_resolve(-1, handle, nid);
-  }
-  return NULL;
-}
-
 int
 main(int argc, char *argv[]) {
-  int err;
-  struct stat st;
+  xmb_tile_blob_t payload_blob = {payload, payload_size};
+  char            err[640]     = "";
+  char            note[900];
+  int             rc;
 
   (void)argc;
   (void)argv;
 
   printf("PS5 USB ISO Manager home-screen tile installer (title %s)\n",
-         TITLE_ID);
+         XMB_TILE_TITLE_ID);
 
-  err = sceAppInstUtilInitialize();
-  if(err) {
-    printf("sceAppInstUtilInitialize failed: 0x%08X\n", (unsigned)err);
-    notify_user("PS5 USB ISO Manager: home-screen icon install failed\n"
-                "AppInstUtil could not be initialised.");
-    return 1;
+  rc = xmb_tile_install(&payload_blob, err, sizeof(err));
+  if(rc == XMB_TILE_ALREADY) {
+    printf("%s\n", err);
+    notify_user("PS5 USB ISO Manager: home-screen icon is already "
+                "installed\n"
+                "Nothing was changed. Return to the PS5 home screen to "
+                "use it (the jailbreak stack must be running).");
+    return 0;
   }
-
-  install_title_fn install_title = find_install_title();
-  if(!install_title) {
-    notify_user("PS5 USB ISO Manager: this firmware did not expose the single-title installer. Use the websrv launcher icon instead.");
-    return 1;
+  if(rc == XMB_TILE_PENDING) {
+    /* Submitted successfully but appmeta not yet visible: neither
+     * installed nor failed.  Exit 2 distinguishes it for scripts;
+     * a later manager launch (or re-running this installer)
+     * verifies via the appmeta check. */
+    printf("%s\n", err);
+    notify_user("PS5 USB ISO Manager: home-screen icon submitted\n"
+                "Registration was accepted but is not verified yet. "
+                "Check the PS5 home screen, or relaunch the manager "
+                "later to verify it.");
+    return 2;
   }
-  if(lstat("/user/appmeta/" TITLE_ID, &st) == 0 || errno != ENOENT) {
-    notify_user("PS5 USB ISO Manager: title already exists or could not be checked. No files changed.");
-    return 1;
-  }
-  if(mkdir(APP_DIR, 0755) != 0) {
-    printf("cannot create %s (errno %d)\n", APP_DIR, errno);
-    notify_user("PS5 USB ISO Manager: home-screen icon install failed\n"
-                "The title directory could not be created or already exists.");
-    return 1;
-  }
-
-  if(mkdir(APP_DIR "/sce_sys", 0755) != 0 ||
-     install_file(APP_DIR "/sce_sys/param.json", param, param_size) ||
-     install_file(APP_DIR "/sce_sys/icon0.png", icon0, icon0_size) ||
-     install_file(APP_DIR "/websrv.html", websrv_html, websrv_html_size) ||
-     install_file(APP_DIR "/payload.elf", payload, payload_size)) {
-    printf("cannot write tile files under %s (errno %d)\n", APP_DIR,
-           errno);
-    notify_user("PS5 USB ISO Manager: home-screen icon install failed\n"
-                "Could not write the tile files. The manager ELF can still be used directly.");
-    return 1;
-  }
-
-  err = install_title(TITLE_ID, "/user/app/", NULL);
-  if(err) {
-    printf("AppInstUtil registration failed: 0x%08X\n", (unsigned)err);
-    notify_user("PS5 USB ISO Manager: home-screen icon install failed\n"
-                "The title could not be registered.");
+  if(rc != XMB_TILE_INSTALLED) {
+    printf("home-screen tile not installed: %s\n", err);
+    snprintf(note, sizeof(note),
+             "PS5 USB ISO Manager: home-screen icon install failed\n"
+             "%s\n"
+             "The manager ELF can still be used directly; fix the "
+             "reason above and send install-xmb.elf again - identical "
+             "tile files from this attempt will be reused, never "
+             "overwritten.",
+             err);
+    notify_user(note);
     return 1;
   }
 
-  printf("installed home-screen tile %s\n", TITLE_ID);
+  printf("%s\n", err);
   notify_user("PS5 USB ISO Manager: home-screen icon installed\n"
               "Return to the PS5 home screen to use it. The jailbreak "
-              "stack (websrv) must be running to launch it.");
+              "stack (ELF loader + websrv on port 8080) must be "
+              "running to launch it.");
   return 0;
 }

@@ -15,7 +15,11 @@
  * Supported: local .torrent, plain-HTTP .torrent URL, HTTP trackers,
  * mainline DHT peer discovery (BEP 5), magnet links with metadata
  * exchange (BEP 9), multi-file image selection, and the peer wire
- * protocol with per-piece SHA-1 validation.
+ * protocol with per-piece SHA-1 validation.  Piece fetching runs over
+ * a bounded set of concurrent peer workers (see TOR_MAX_WORKERS),
+ * each with private buffers; a piece is written to the staging file
+ * only after its full SHA-1 matches, and duplicate/endgame claims
+ * resolve to a single committed copy.
  * Not supported: HTTPS trackers/web seeds (the SDK has no TLS headers,
  * only the unheadered proprietary libSceSsl.so), UDP trackers, and
  * BitTorrent v2-only metadata.
@@ -63,6 +67,20 @@
 #define TOR_MAX_MSG           (4u * 1024 * 1024)
 #define TOR_BLOCK             16384
 #define TOR_MAX_PENDING       16
+/* Bounded multi-peer piece fetching: at most TOR_MAX_WORKERS peer
+ * connections (one worker thread each) run concurrently, and the sum of
+ * their private piece buffers is capped at TOR_WORKER_BUF_BUDGET so a
+ * torrent with very large pieces degrades to fewer (even one) workers
+ * instead of multiplying memory use.  ETCHER_TORRENT_WORKERS can lower
+ * (or raise, up to the cap) the worker count at runtime. */
+#define TOR_DEFAULT_WORKERS   4
+#define TOR_MAX_WORKERS       8
+#define TOR_WORKER_BUF_BUDGET (16ull * 1024 * 1024)
+/* A piece still in flight this long after every other needed piece has
+ * been claimed may be claimed again by an idle peer (endgame mode), so a
+ * single slow peer cannot hold up completion.  At most one duplicate
+ * claim per piece is allowed. */
+#define TOR_ENDGAME_MS        3000
 #define TOR_CONNECT_TIMEOUT   10000
 #define TOR_IO_TIMEOUT        20000
 #define TOR_META_TIMEOUT     30000
@@ -1119,28 +1137,64 @@ typedef struct {
   uint64_t total;
   uint64_t last_report;
   int cancelled;
+  /* Serializes progress callbacks and guards done/cancelled: piece
+   * worker threads poll this context concurrently, and the user
+   * callback is never invoked from two threads at once.  The mutex is
+   * initialized in download_torrent() before any use. */
+  pthread_mutex_t lock;
 } dl_ctx;
 
 static int
 dl_check(dl_ctx *c, int force) {
   uint64_t now;
+  int stop = 0;
 
+  pthread_mutex_lock(&c->lock);
   if(c->cancelled) {
+    pthread_mutex_unlock(&c->lock);
     return 1;
   }
   if(!c->progress) {
+    pthread_mutex_unlock(&c->lock);
     return 0;
   }
   now = now_ms();
   if(!force && now - c->last_report < 400) {
+    pthread_mutex_unlock(&c->lock);
     return 0;
   }
   c->last_report = now;
   if(c->progress(c->progress_ctx, c->done, c->total) != 0) {
     c->cancelled = 1;
-    return 1;
+    stop = 1;
   }
-  return 0;
+  pthread_mutex_unlock(&c->lock);
+  return stop;
+}
+
+/* Cancellation peek without invoking the progress callback. */
+static int
+dl_is_cancelled(dl_ctx *c) {
+  int r;
+
+  pthread_mutex_lock(&c->lock);
+  r = c->cancelled;
+  pthread_mutex_unlock(&c->lock);
+  return r;
+}
+
+static void
+dl_set_done(dl_ctx *c, uint64_t done) {
+  pthread_mutex_lock(&c->lock);
+  c->done = done;
+  pthread_mutex_unlock(&c->lock);
+}
+
+static void
+dl_force_cancel(dl_ctx *c) {
+  pthread_mutex_lock(&c->lock);
+  c->cancelled = 1;
+  pthread_mutex_unlock(&c->lock);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1645,7 +1699,7 @@ http_get(dl_ctx *c, const char *url, size_t max, membuf *out, char *err,
   } else {
     for(;;) {
       if(rb_fill(&r, deadline, c) != 0) {
-        if(c->cancelled) {
+        if(dl_is_cancelled(c)) {
           set_err(err, errlen, "Download cancelled");
           goto done;
         }
@@ -1672,7 +1726,7 @@ done:
   if(fd >= 0) {
     close(fd);
   }
-  if(rc != 0 && c->cancelled) {
+  if(rc != 0 && dl_is_cancelled(c)) {
     rc = 1;
     set_err(err, errlen, "Download cancelled");
   }
@@ -2394,7 +2448,7 @@ peer_recv_msg(peer_conn *pc, msg_buf *mb, uint64_t deadline, dl_ctx *c,
   for(;;) {
     unsigned char hdr[4];
     if(rb_read(&pc->rb, hdr, 4, deadline, c) != 0) {
-      return c->cancelled ? 1 : -1;
+      return dl_is_cancelled(c) ? 1 : -1;
     }
     uint32_t len = ((uint32_t)hdr[0] << 24) | ((uint32_t)hdr[1] << 16) |
                    ((uint32_t)hdr[2] << 8) | (uint32_t)hdr[3];
@@ -2405,7 +2459,7 @@ peer_recv_msg(peer_conn *pc, msg_buf *mb, uint64_t deadline, dl_ctx *c,
       return -1;
     }
     if(rb_read(&pc->rb, mb->data, len, deadline, c) != 0) {
-      return c->cancelled ? 1 : -1;
+      return dl_is_cancelled(c) ? 1 : -1;
     }
     *id = mb->data[0];
     *payload = mb->data + 1;
@@ -2603,7 +2657,13 @@ fetch_metadata_from_peer(const peer_addr *addr,
   fd = tcp_connect_addr((const struct sockaddr *)&addr->addr, addr->addrlen,
                         deadline_in(TOR_CONNECT_TIMEOUT), c, err, errlen);
   if(fd < 0) {
-    return fd == 1 ? 1 : -1;
+    return dl_is_cancelled(c) ? 1 : -1;
+  }
+  if(dl_is_cancelled(c)) {
+    if(fd != 1) {
+      close(fd);
+    }
+    return 1;
   }
   pc.fd = fd;
   if(peer_handshake(&pc, info_hash, peer_id, 1, 0, c, err, errlen) != 0) {
@@ -2764,6 +2824,14 @@ done:
 /* torrent context: selection, staging and piece download              */
 /* ------------------------------------------------------------------ */
 
+/* Per-piece scheduler state (guarded by tor_ctx.lock). */
+enum {
+  PS_NONE = 0,    /* not part of the selected file */
+  PS_PENDING = 1, /* needed, not yet claimed */
+  PS_INFLIGHT = 2,/* claimed by one worker (plus at most one duplicate) */
+  PS_DONE = 3     /* verified and committed */
+};
+
 typedef struct {
   tor_meta meta;
   int dir_fd;
@@ -2775,10 +2843,22 @@ typedef struct {
   uint64_t total;
   uint64_t done;
   uint64_t npieces;
-  unsigned char *needed;
-  uint64_t needed_count;
+  unsigned char *pstate;    /* PS_* per piece */
+  unsigned char *claims;    /* live claimants per piece (0..2) */
+  uint64_t *claimed_ms;     /* primary claim time per piece */
+  uint64_t pending_count;
+  uint64_t inflight_count;
   int *fails;
-  unsigned char *piece_buf;
+  /* Guards pstate/claims/claimed_ms, the counters above, done, fails
+   * and fatal{,_err}.  Workers hold it only to claim a piece, to commit
+   * an already-verified piece (the pwrite itself is serialized here so
+   * progress accounting and the done transition are atomic), or to
+   * release a claim.  Piece downloads and SHA-1 checks happen outside
+   * the lock on per-worker buffers. */
+  pthread_mutex_t lock;
+  pthread_cond_t cond;
+  int fatal;                /* local write failure: stop every worker */
+  char fatal_err[256];
   dl_ctx dl;
   unsigned char peer_id[20];
   unsigned short port;
@@ -2807,19 +2887,51 @@ piece_intersection(const tor_ctx *t, uint64_t idx) {
   return ie > is ? ie - is : 0;
 }
 
-static int
-needed_bit(const tor_ctx *t, uint64_t idx) {
-  if(idx >= t->npieces) {
-    return 0;
+/* Caller must hold t->lock. */
+static void
+release_claim_locked(tor_ctx *t, uint64_t idx) {
+  if(idx >= t->npieces || t->pstate[idx] != PS_INFLIGHT) {
+    return;
   }
-  return (t->needed[idx / 8] >> (7 - (idx % 8))) & 1;
+  if(t->claims[idx] > 0) {
+    t->claims[idx]--;
+  }
+  if(t->claims[idx] == 0) {
+    t->pstate[idx] = PS_PENDING;
+    t->pending_count++;
+    if(t->inflight_count > 0) {
+      t->inflight_count--;
+    }
+    pthread_cond_broadcast(&t->cond);
+  }
 }
 
+static uint64_t
+tor_done_snapshot(tor_ctx *t) {
+  uint64_t done;
+
+  pthread_mutex_lock(&t->lock);
+  done = t->done;
+  pthread_mutex_unlock(&t->lock);
+  return done;
+}
+
+/* Timed wait on the scheduler condition (lock must be held).  The
+ * timeout bounds cancellation latency for workers idle-waiting for a
+ * released or duplicated piece. */
 static void
-mark_not_needed(tor_ctx *t, uint64_t idx) {
-  if(idx < t->npieces) {
-    t->needed[idx / 8] &= (unsigned char)~(1u << (7 - (idx % 8)));
+sched_wait_ms(tor_ctx *t, int ms) {
+  struct timespec ts;
+
+  if(clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+    return;
   }
+  ts.tv_nsec += (long)ms * 1000000L;
+  while(ts.tv_nsec >= 1000000000L) {
+    ts.tv_nsec -= 1000000000L;
+    ts.tv_sec++;
+  }
+  pthread_cond_timedwait(&t->cond, &t->lock, &ts);
 }
 
 static const char *
@@ -3025,35 +3137,147 @@ copy_to_output(tor_ctx *t, char *err, size_t errlen) {
   return rc;
 }
 
+/* Commit one piece whose full SHA-1 has already been verified by the
+ * calling worker against the torrent hash, into the staging file at
+ * the selected file's offset.  The piece-state check, pwrite and
+ * progress accounting happen atomically under t->lock, so two workers
+ * racing to finish the same (duplicate-claimed) piece cannot write or
+ * count it twice: the loser simply discards its verified copy.
+ * Returns 0 committed, 2 duplicate already committed by another
+ * worker, 1 cancelled, -1 fatal local write error. */
 static int
-commit_piece(tor_ctx *t, uint64_t idx, uint32_t plen, char *err,
-              size_t errlen) {
+commit_verified_piece(tor_ctx *t, uint64_t idx, uint32_t plen,
+                      const unsigned char *buf, char *err,
+                      size_t errlen) {
   uint64_t ps = idx * t->meta.piece_length;
   uint64_t ss = t->sel->offset;
   uint64_t se = ss + t->sel->length;
   uint64_t is = ps > ss ? ps : ss;
   uint64_t ie = ps + plen < se ? ps + plen : se;
+  uint64_t done_now;
+  int rc = 0;
 
+  pthread_mutex_lock(&t->lock);
+  if(idx >= t->npieces || t->pstate[idx] == PS_DONE) {
+    if(idx < t->npieces && t->claims[idx] > 0) {
+      t->claims[idx]--;
+    }
+    pthread_mutex_unlock(&t->lock);
+    return 2;
+  }
+  if(t->pstate[idx] != PS_INFLIGHT) {
+    pthread_mutex_unlock(&t->lock);
+    return 2;
+  }
   if(ie > is) {
     size_t n = (size_t)(ie - is);
-    ssize_t w = pwrite(t->stage_fd, t->piece_buf + (is - ps), n,
-                      (off_t)(is - ss));
+    ssize_t w = pwrite(t->stage_fd, buf + (is - ps), n, (off_t)(is - ss));
     if(w != (ssize_t)n) {
-      set_err(err, errlen, "Cannot write torrent staging file: %s",
-              strerror(errno));
+      int e = errno;
+      t->fatal = 1;
+      snprintf(t->fatal_err, sizeof(t->fatal_err),
+               "Cannot write torrent staging file: %s", strerror(e));
+      set_err(err, errlen, "%s", t->fatal_err);
+      pthread_mutex_unlock(&t->lock);
+      dl_force_cancel(&t->dl);
       return -1;
     }
     t->done += n;
-    t->dl.done = t->done;
   }
-  mark_not_needed(t, idx);
-  if(t->needed_count) {
-    t->needed_count--;
+  t->pstate[idx] = PS_DONE;
+  t->claims[idx] = 0;
+  if(t->inflight_count > 0) {
+    t->inflight_count--;
   }
+  done_now = t->done;
+  pthread_cond_broadcast(&t->cond);
+  pthread_mutex_unlock(&t->lock);
+
+  dl_set_done(&t->dl, done_now);
   if(dl_check(&t->dl, 0)) {
-    return 1;
+    rc = 1;
   }
-  return 0;
+  return rc;
+}
+
+static void
+sched_release_claim(tor_ctx *t, uint64_t idx) {
+  pthread_mutex_lock(&t->lock);
+  release_claim_locked(t, idx);
+  pthread_mutex_unlock(&t->lock);
+}
+
+/* A peer sent a piece whose hash did not match: count the failure
+ * against the piece and return it to the pool for another peer. */
+static void
+sched_hash_fail(tor_ctx *t, uint64_t idx) {
+  pthread_mutex_lock(&t->lock);
+  if(idx < t->npieces) {
+    t->fails[idx]++;
+  }
+  release_claim_locked(t, idx);
+  pthread_mutex_unlock(&t->lock);
+}
+
+/* Claim the next piece this peer offers.  Primary claims take pending
+ * pieces in cursor order (each worker's cursor keeps peers spread over
+ * different pieces).  When nothing is pending for this peer but other
+ * workers still hold pieces, wait; once claimable work is exhausted
+ * globally, a piece whose primary claim is older than TOR_ENDGAME_MS
+ * may be claimed once more by an idle peer so a slow holder cannot
+ * stall completion.  Returns 0 with *out set, or 1 when this worker
+ * should stop (cancelled, fatal, all done, or this peer offers none of
+ * the remaining pieces). */
+static int
+sched_claim_piece(tor_ctx *t, peer_conn *pc, uint64_t *out) {
+  pthread_mutex_lock(&t->lock);
+  for(;;) {
+    uint64_t now;
+
+    if(t->fatal || dl_is_cancelled(&t->dl)) {
+      pthread_mutex_unlock(&t->lock);
+      return 1;
+    }
+    if(t->pending_count + t->inflight_count == 0) {
+      pthread_mutex_unlock(&t->lock);
+      return 1;
+    }
+    for(uint64_t n = 0; n < t->npieces; n++) {
+      uint64_t idx = (pc->cursor + n) % t->npieces;
+      if(t->pstate[idx] == PS_PENDING && peer_has_bit(pc, idx)) {
+        t->pstate[idx] = PS_INFLIGHT;
+        t->claims[idx] = 1;
+        t->claimed_ms[idx] = now_ms();
+        t->pending_count--;
+        t->inflight_count++;
+        pc->cursor = (idx + 1) % t->npieces;
+        *out = idx;
+        pthread_mutex_unlock(&t->lock);
+        return 0;
+      }
+    }
+    if(t->inflight_count == 0) {
+      /* Remaining pending pieces are not offered by this peer. */
+      pthread_mutex_unlock(&t->lock);
+      return 1;
+    }
+    if(t->pending_count == 0) {
+      now = now_ms();
+      for(uint64_t n = 0; n < t->npieces; n++) {
+        uint64_t idx = (pc->cursor + n) % t->npieces;
+        if(t->pstate[idx] == PS_INFLIGHT && t->claims[idx] == 1 &&
+           peer_has_bit(pc, idx) &&
+           now - t->claimed_ms[idx] >= TOR_ENDGAME_MS) {
+          t->claims[idx] = 2;
+          pc->cursor = (idx + 1) % t->npieces;
+          *out = idx;
+          pthread_mutex_unlock(&t->lock);
+          return 0;
+        }
+      }
+    }
+    sched_wait_ms(t, 100);
+  }
 }
 
 static int
@@ -3185,9 +3409,22 @@ peer_download_piece(peer_conn *pc, uint64_t idx, uint32_t plen,
                        ((uint32_t)pl[6] << 8) | (uint32_t)pl[7];
       uint32_t dlen = (uint32_t)(pln - 8);
       if(pidx == (uint32_t)idx && begin % TOR_BLOCK == 0 &&
-         begin <= plen && dlen <= plen - begin) {
+         begin < plen) {
         uint32_t b = begin / TOR_BLOCK;
         if(b < nblocks && state[b] == 1) {
+          /* The block must arrive with exactly the length requested:
+           * a short or overlong answer for a pending block is a
+           * malformed peer, not data to be padded or trusted (the
+           * SHA-1 check would catch it later, but never accept a
+           * block frame that does not match the request). */
+          uint32_t want = plen - begin;
+          if(want > TOR_BLOCK) {
+            want = TOR_BLOCK;
+          }
+          if(dlen != want) {
+            set_err(err, errlen, "Malformed piece block length");
+            goto done;
+          }
           memcpy(piece + begin, pl + 8, dlen);
           state[b] = 2;
           received++;
@@ -3208,40 +3445,57 @@ done:
   return rc;
 }
 
-static uint64_t
-peer_pick_piece(const tor_ctx *t, peer_conn *pc) {
-  for(uint64_t n = 0; n < t->npieces; n++) {
-    uint64_t idx = (pc->cursor + n) % t->npieces;
-    if(needed_bit(t, idx) && peer_has_bit(pc, idx)) {
-      pc->cursor = (idx + 1) % t->npieces;
-      return idx;
-    }
-  }
-  return UINT64_MAX;
-}
+/* One peer connection's work.  Runs either on its own thread (bounded
+ * by torrent_fetch_round) or inline on the calling thread when only a
+ * single worker is used / thread creation failed, so the single-peer
+ * path keeps its original sequential semantics.  All mutable wire and
+ * piece state (peer_conn, msg_buf, the piece buffer) is private to
+ * the worker; the only shared state is the scheduler in tor_ctx and the
+ * mutex-guarded dl_ctx.  buf is a caller-allocated private piece
+ * buffer of meta.piece_length bytes. */
+typedef struct {
+  tor_ctx *t;
+  const peer_addr *addr;
+  unsigned char *buf;
+  int rc;        /* 1 cancelled, 0 otherwise */
+  int progressed;
+  char perr[256];
+} peer_worker;
 
 /* Download from one peer until it runs out of useful pieces or fails.
  * Returns 1 on cancellation; 0 otherwise (progress is reported through
- * *progressed, and perr carries a non-fatal diagnostic). */
+ * w->progressed, and w->perr carries a non-fatal diagnostic). */
 static int
-peer_run(tor_ctx *t, const peer_addr *addr, int *progressed, char *perr,
-         size_t perrlen) {
+peer_worker_run(peer_worker *w) {
+  tor_ctx *t = w->t;
   dl_ctx *c = &t->dl;
+  char *perr = w->perr;
+  size_t perrlen = sizeof(w->perr);
   peer_conn pc;
   msg_buf mb = {0};
   int rc = 0;
   char where[64] = "";
 
-  peer_format(addr, where, sizeof(where));
+  peer_format(w->addr, where, sizeof(where));
   perr[0] = '\0';
-  TDBG("peer_run %s: connecting", where);
-  int fd = tcp_connect_addr((const struct sockaddr *)&addr->addr, addr->addrlen,
-                           deadline_in(TOR_CONNECT_TIMEOUT), c, perr, perrlen);
+  TDBG("peer_worker %s: connecting", where);
+  int fd = tcp_connect_addr((const struct sockaddr *)&w->addr->addr,
+                            w->addr->addrlen,
+                            deadline_in(TOR_CONNECT_TIMEOUT), c, perr,
+                            perrlen);
   if(fd < 0) {
-    TDBG("peer_run %s: connect failed: %s", where, perr);
-    return fd == 1 ? 1 : 0;
+    TDBG("peer_worker %s: connect failed: %s", where, perr);
+    return dl_is_cancelled(c) ? 1 : 0;
   }
-  TDBG("peer_run %s: connected", where);
+  if(dl_is_cancelled(c)) {
+    /* tcp_connect_addr reports cancellation as the sentinel fd 1
+     * (already closed); a genuine socket must be closed here. */
+    if(fd != 1) {
+      close(fd);
+    }
+    return 1;
+  }
+  TDBG("peer_worker %s: connected", where);
   pc.fd = fd;
   if(peer_handshake(&pc, t->meta.info_hash, t->peer_id, 0, t->npieces, c, perr,
                     perrlen) != 0) {
@@ -3249,16 +3503,17 @@ peer_run(tor_ctx *t, const peer_addr *addr, int *progressed, char *perr,
     snprintf(why, sizeof(why), "%s", perr);
     set_err(perr, perrlen, "Peer %s: %s", where,
             why[0] ? why : "handshake failed");
-    TDBG("peer_run %s: %s", where, perr);
+    TDBG("peer_worker %s: %s", where, perr);
     peer_close(&pc);
     return 0;
   }
   if(peer_prime(&pc, &mb, c, perr, perrlen) != 0) {
-    TDBG("peer_run %s: prime failed: %s", where, perr);
-    if(c->cancelled) {
+    TDBG("peer_worker %s: prime failed: %s", where, perr);
+    if(dl_is_cancelled(c)) {
       rc = 1;
     }
     peer_close(&pc);
+    msg_buf_free(&mb);
     return rc;
   }
 
@@ -3268,40 +3523,45 @@ peer_run(tor_ctx *t, const peer_addr *addr, int *progressed, char *perr,
       rc = 1;
       break;
     }
-    uint64_t idx = peer_pick_piece(t, &pc);
-    if(idx == UINT64_MAX) {
+    uint64_t idx;
+    if(sched_claim_piece(t, &pc, &idx) != 0) {
       break;
     }
     if(!interested) {
       uint64_t deadline = deadline_in(TOR_IO_TIMEOUT);
       if(peer_send_msg(&pc, MSG_INTERESTED, NULL, 0, deadline, c) != 0) {
+        sched_release_claim(t, idx);
         break;
       }
       interested = 1;
     }
     uint64_t plen64 = torrent_piece_len(&t->meta, idx);
     uint32_t plen = (uint32_t)plen64;
-    TDBG("peer_run %s: downloading piece %llu (%u bytes)", where,
+    TDBG("peer_worker %s: downloading piece %llu (%u bytes)", where,
          (unsigned long long)idx, plen);
-    int r = peer_download_piece(&pc, idx, plen, t->piece_buf, &mb, c, perr,
+    int r = peer_download_piece(&pc, idx, plen, w->buf, &mb, c, perr,
                                 perrlen);
     if(r == 1) {
+      sched_release_claim(t, idx);
       rc = 1;
       break;
     }
     if(r < 0) {
-      TDBG("peer_run %s: piece %llu failed: %s", where,
+      TDBG("peer_worker %s: piece %llu failed: %s", where,
            (unsigned long long)idx, perr);
+      sched_release_claim(t, idx);
       break;
     }
+    /* Full-piece SHA-1 verification completes before any byte of this
+     * piece reaches the staging file. */
     unsigned char hash[20];
-    sha1_buf(t->piece_buf, plen, hash);
+    sha1_buf(w->buf, plen, hash);
     if(memcmp(hash, t->meta.pieces + idx * 20, 20) != 0) {
-      t->fails[idx]++;
+      sched_hash_fail(t, idx);
       set_err(perr, perrlen, "Peer %s sent a piece with a bad hash", where);
       break;
     }
-    int cr = commit_piece(t, idx, plen, perr, perrlen);
+    int cr = commit_verified_piece(t, idx, plen, w->buf, perr, perrlen);
     if(cr == 1) {
       rc = 1;
       break;
@@ -3309,14 +3569,75 @@ peer_run(tor_ctx *t, const peer_addr *addr, int *progressed, char *perr,
     if(cr < 0) {
       break;
     }
-    *progressed = 1;
-    TDBG("peer_run %s: piece %llu committed (%llu/%llu)", where,
-         (unsigned long long)idx, (unsigned long long)t->done,
+    if(cr == 0) {
+      w->progressed = 1;
+    }
+    TDBG("peer_worker %s: piece %llu committed (%llu/%llu)", where,
+         (unsigned long long)idx,
+         (unsigned long long)tor_done_snapshot(t),
          (unsigned long long)t->total);
   }
   peer_close(&pc);
   msg_buf_free(&mb);
   return rc;
+}
+
+static void *
+peer_worker_main(void *arg) {
+  peer_worker *w = arg;
+
+  w->rc = peer_worker_run(w);
+  return NULL;
+}
+
+/* How many peer workers may run this round: bounded by the configured
+ * cap, the number of known peers, the outstanding piece count, and a
+ * total private-buffer budget derived from the piece length. */
+static int
+bounded_worker_count(tor_ctx *t) {
+  int want = TOR_DEFAULT_WORKERS;
+  const char *env = getenv("ETCHER_TORRENT_WORKERS");
+  uint64_t by_budget, outstanding;
+  int n;
+
+  if(env && *env) {
+    long v = strtol(env, NULL, 10);
+    if(v < 1) {
+      want = 1;
+    } else if(v > TOR_MAX_WORKERS) {
+      want = TOR_MAX_WORKERS;
+    } else {
+      want = (int)v;
+    }
+  }
+  by_budget = t->meta.piece_length
+                  ? TOR_WORKER_BUF_BUDGET / t->meta.piece_length
+                  : 1;
+  if(by_budget < 1) {
+    by_budget = 1;
+  }
+  if(by_budget > TOR_MAX_WORKERS) {
+    by_budget = TOR_MAX_WORKERS;
+  }
+  n = want;
+  if(n > t->peers.count) {
+    n = t->peers.count;
+  }
+  if((uint64_t)n > by_budget) {
+    n = (int)by_budget;
+  }
+  pthread_mutex_lock(&t->lock);
+  outstanding = t->pending_count + t->inflight_count;
+  pthread_mutex_unlock(&t->lock);
+  if(outstanding > 0 && (uint64_t)n > outstanding) {
+    n = outstanding > TOR_MAX_WORKERS ? TOR_MAX_WORKERS : (int)outstanding;
+  }
+  if(n < 1) {
+    n = 1;
+  }
+  TDBG("bounded_worker_count: %d (peers=%d cap=%d budget=%d env=%s)", n,
+       t->peers.count, want, (int)by_budget, env ? env : "");
+  return n;
 }
 
 static int
@@ -3335,30 +3656,162 @@ cancel_sleep(dl_ctx *c, int ms) {
   return 0;
 }
 
+/* Run one wave of concurrent peer workers for peers[start..start+n).
+ * *attempted receives how many peer slots were actually run (fewer
+ * than n if buffer allocation failed partway).  Returns 1 on
+ * cancellation, -1 on a fatal local error (err set), 0 otherwise. */
+static int
+torrent_fetch_wave(tor_ctx *t, int start, int nworkers, int *progressed,
+                   int *attempted, char *err, size_t errlen) {
+  peer_worker *workers = calloc((size_t)nworkers, sizeof(*workers));
+  pthread_t *threads = calloc((size_t)nworkers, sizeof(*threads));
+  unsigned char *spawned = calloc((size_t)nworkers, 1);
+  int allocated = 0;
+  int rc = 0;
+
+  if(!workers || !threads || !spawned) {
+    set_err(err, errlen, "Out of memory preparing torrent download");
+    free(workers);
+    free(threads);
+    free(spawned);
+    return -1;
+  }
+  for(int i = 0; i < nworkers; i++) {
+    workers[i].buf = malloc((size_t)t->meta.piece_length);
+    if(!workers[i].buf) {
+      break;
+    }
+    workers[i].t = t;
+    workers[i].addr = &t->peers.items[start + i];
+    allocated++;
+  }
+  if(allocated == 0) {
+    set_err(err, errlen, "Out of memory preparing torrent download");
+    free(workers);
+    free(threads);
+    free(spawned);
+    return -1;
+  }
+  nworkers = allocated;
+  *attempted = nworkers;
+
+  if(nworkers == 1) {
+    workers[0].rc = peer_worker_run(&workers[0]);
+  } else {
+    for(int i = 0; i < nworkers; i++) {
+      if(pthread_create(&threads[i], NULL, peer_worker_main,
+                        &workers[i]) == 0) {
+        spawned[i] = 1;
+      }
+    }
+    /* Fall back to running unspawned workers inline while the others
+     * proceed concurrently; never lose a peer slot to a failed
+     * pthread_create. */
+    for(int i = 0; i < nworkers; i++) {
+      if(!spawned[i]) {
+        workers[i].rc = peer_worker_run(&workers[i]);
+      }
+    }
+    for(int i = 0; i < nworkers; i++) {
+      if(spawned[i]) {
+        pthread_join(threads[i], NULL);
+      }
+    }
+  }
+
+  pthread_mutex_lock(&t->lock);
+  if(t->fatal) {
+    if(t->fatal_err[0] && (errlen == 0 || !err[0])) {
+      set_err(err, errlen, "%s", t->fatal_err);
+    }
+    rc = -1;
+  }
+  pthread_mutex_unlock(&t->lock);
+
+  for(int i = 0; i < nworkers; i++) {
+    if(workers[i].progressed) {
+      *progressed = 1;
+    }
+    if(workers[i].perr[0] && tor_done_snapshot(t) < t->total && !err[0]) {
+      set_err(err, errlen, "%s", workers[i].perr);
+    }
+    if(workers[i].rc == 1 && rc == 0) {
+      rc = 1;
+    }
+    free(workers[i].buf);
+  }
+  if(rc == 0 && dl_is_cancelled(&t->dl)) {
+    rc = 1;
+  }
+  free(workers);
+  free(threads);
+  free(spawned);
+  return rc;
+}
+
+/* Run one round over the current peer list in waves of at most
+ * bounded_worker_count(t) concurrent workers.  Every peer is attempted
+ * within the round (as with the previous sequential loop), so a piece
+ * only offered by a later peer is still reached; the caller's
+ * re-announce/DHT/no-progress logic between rounds is unchanged.
+ * Returns 1 on cancellation, -1 on a fatal local error (err set),
+ * 0 otherwise; *progressed reports whether any worker committed a
+ * piece this round.  Diagnostics from the first failing peer are
+ * copied to err when err is still empty. */
+static int
+torrent_fetch_round(tor_ctx *t, int *progressed, char *err,
+                    size_t errlen) {
+  int rc = 0;
+
+  *progressed = 0;
+  for(int start = 0; start < t->peers.count;) {
+    int nworkers = bounded_worker_count(t);
+    int wave_progressed = 0;
+
+    if(start + nworkers > t->peers.count) {
+      nworkers = t->peers.count - start;
+    }
+    if(nworkers < 1) {
+      break;
+    }
+    int attempted = 0;
+    rc = torrent_fetch_wave(t, start, nworkers, &wave_progressed,
+                            &attempted, err, errlen);
+    if(wave_progressed) {
+      *progressed = 1;
+    }
+    start += attempted > 0 ? attempted : nworkers;
+    if(rc != 0 || tor_done_snapshot(t) >= t->total) {
+      break;
+    }
+    /* The wave's workers all exited (e.g. they offered none of the
+     * remaining pieces); move on to the next wave of peers. */
+  }
+  return rc;
+}
+
 static int
 torrent_fetch_pieces(tor_ctx *t, char *err, size_t errlen) {
   int rounds = 0;
   int no_progress = 0;
 
-  while(t->done < t->total) {
+  while(tor_done_snapshot(t) < t->total) {
     int progressed = 0;
+    int rc;
     if(dl_check(&t->dl, 0)) {
       return 1;
     }
     TDBG("round %d: %d peer(s), %llu/%llu", rounds, t->peers.count,
-         (unsigned long long)t->done, (unsigned long long)t->total);
-    for(int i = 0; i < t->peers.count && t->done < t->total; i++) {
-      char perr[256] = "";
-      int rc = peer_run(t, &t->peers.items[i], &progressed, perr,
-                        sizeof(perr));
-      if(rc == 1) {
-        return 1;
-      }
-      if(perr[0] && t->done < t->total && !err[0]) {
-        set_err(err, errlen, "%s", perr);
-      }
+         (unsigned long long)tor_done_snapshot(t),
+         (unsigned long long)t->total);
+    rc = torrent_fetch_round(t, &progressed, err, errlen);
+    if(rc == 1) {
+      return 1;
     }
-    if(t->done >= t->total) {
+    if(rc < 0) {
+      return -1;
+    }
+    if(tor_done_snapshot(t) >= t->total) {
       break;
     }
     rounds++;
@@ -3375,9 +3828,10 @@ torrent_fetch_pieces(tor_ctx *t, char *err, size_t errlen) {
     }
     if(!progressed) {
       int interval = t->interval;
+      uint64_t done = tor_done_snapshot(t);
       if(t->meta.ntrackers > 0) {
         int ar = announce_all(&t->dl, &t->meta, t->peer_id, t->port,
-                              t->meta.total_length - t->done, 0, &t->peers,
+                              t->meta.total_length - done, 0, &t->peers,
                               &interval, err, errlen);
         if(ar == 1) {
           return 1;
@@ -3560,6 +4014,28 @@ download_torrent(const char *source, const char *directory, const char *name,
   t.port = 6881;
   t.dl.progress = progress;
   t.dl.progress_ctx = context;
+  {
+    int inited = 0;
+    if(pthread_mutex_init(&t.dl.lock, NULL) == 0) {
+      inited = 1;
+    }
+    if(inited == 1 && pthread_mutex_init(&t.lock, NULL) == 0) {
+      inited = 2;
+    }
+    if(inited == 2 && pthread_cond_init(&t.cond, NULL) == 0) {
+      inited = 3;
+    }
+    if(inited != 3) {
+      if(inited >= 2) {
+        pthread_mutex_destroy(&t.lock);
+      }
+      if(inited >= 1) {
+        pthread_mutex_destroy(&t.dl.lock);
+      }
+      set_err(err, errlen, "Cannot initialize torrent download synchronization");
+      return -1;
+    }
+  }
   random_bytes(t.peer_id, sizeof(t.peer_id));
   memcpy(t.peer_id, "-SQ0100-", 8);
 
@@ -3601,21 +4077,22 @@ download_torrent(const char *source, const char *directory, const char *name,
     goto out;
   }
   t.npieces = t.meta.pieces_len / 20;
-  t.needed = calloc((size_t)((t.npieces + 7) / 8), 1);
+  t.pstate = calloc((size_t)t.npieces, 1);
+  t.claims = calloc((size_t)t.npieces, 1);
+  t.claimed_ms = calloc((size_t)t.npieces, sizeof(*t.claimed_ms));
   t.fails = calloc((size_t)t.npieces, sizeof(*t.fails));
-  t.piece_buf = malloc((size_t)t.meta.piece_length);
-  if(!t.needed || !t.fails || !t.piece_buf) {
+  if(!t.pstate || !t.claims || !t.claimed_ms || !t.fails) {
     set_err(err, errlen, "Out of memory preparing torrent download");
     rc = -1;
     goto out;
   }
   for(uint64_t i = 0; i < t.npieces; i++) {
     if(piece_intersection(&t, i)) {
-      t.needed[i / 8] |= (unsigned char)(1u << (7 - (i % 8)));
-      t.needed_count++;
+      t.pstate[i] = PS_PENDING;
+      t.pending_count++;
     }
   }
-  if(t.needed_count == 0) {
+  if(t.pending_count == 0) {
     set_err(err, errlen, "Selected torrent image is not covered by pieces");
     rc = -1;
     goto out;
@@ -3682,10 +4159,14 @@ download_torrent(const char *source, const char *directory, const char *name,
 out:
   stage_close(&t);
   peers_free(&t.peers);
-  free(t.needed);
+  free(t.pstate);
+  free(t.claims);
+  free(t.claimed_ms);
   free(t.fails);
-  free(t.piece_buf);
   meta_free(&t.meta);
+  pthread_cond_destroy(&t.cond);
+  pthread_mutex_destroy(&t.lock);
+  pthread_mutex_destroy(&t.dl.lock);
   if(rc == 1 && errlen) {
     snprintf(err, errlen, "%s", "Download cancelled");
   }

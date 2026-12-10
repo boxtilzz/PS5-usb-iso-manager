@@ -22,6 +22,15 @@
  * per-case corruptions -- digest/tag/draft/duplicate/missing/malformed
  * metadata and asset-size mismatch must all fail closed before commit.
  *
+ * One-click latest coverage (update_start_latest): the mock also
+ * serves the fixed api.github.com .../releases/latest document for a
+ * chosen tag; a newer stable tag must download from the rebuilt fixed
+ * URL, verify the staged ELF against exactly the metadata digest and
+ * size, and install/bind like a manual update, while the running (or
+ * a newer) version must end "up-to-date" / "Already up to date" with
+ * no payload request and no write, and every corrupted-metadata case
+ * must fail closed before commit.
+ *
  * P2 durability coverage: ETCHER_UPDATE_FAULT injection at the install
  * rename, the directory flushes around it, installed-file
  * verification, rollback, and post-install backup cleanup, asserting
@@ -95,10 +104,21 @@ enum mock_meta_mode {
   META_URL_MISMATCH,
   META_SIZE_MISMATCH,
   META_FAIL,
-  META_OVERSIZE
+  META_OVERSIZE,
+  META_PRERELEASE
 };
 
 static enum mock_meta_mode mock_meta_mode = META_NORMAL;
+/* Tag the mock /releases/latest document presents ("vX.Y.Z"); empty
+ * means the running version.  Manual-mode metadata ignores this. */
+static char mock_latest_tag[64] = "";
+/* One-shot race hook: when set, serving a payload first creates this
+ * path with sentinel text (simulating another actor installing an
+ * eboot.elf while the download is in flight), then clears itself. */
+static char mock_create_payload_dest[512] = "";
+static int  mock_meta_requests;
+static int  mock_payload_requests;
+static char mock_last_meta_url[1024] = "";
 
 static int hash_file(const char *path, char out[65]); /* defined below */
 
@@ -119,26 +139,44 @@ mock_write_all(int fd, const void *buf, size_t len) {
   }
 }
 
-/* Serve a generated api.github.com release-metadata document for the
- * tag in url, derived from the current fixture's real hash and size
- * (field order and nested objects mimic GitHub's, including braces
- * inside a string value), with mock_meta_mode corruptions applied.
- * Honours the progress/cancel contract like the payload path. */
+/* Serve a generated api.github.com release-metadata document: for a
+ * /releases/tags/<tag> URL the tag comes from the URL, for the fixed
+ * /releases/latest URL it is mock_latest_tag.  Derived from the
+ * current fixture's real hash and size (field order and nested
+ * objects mimic GitHub's, including braces inside a string value),
+ * with mock_meta_mode corruptions applied.  Honours the
+ * progress/cancel contract like the payload path. */
 static int
 mock_serve_metadata(const char *url, int out_fd,
                     download_progress_fn progress, void *context, char *err,
                     size_t errlen) {
   char         tag[64], sha[65], digest[80], asset_url[512], name[64];
-  char         draft[8], tag_name[64], asset[2048], json[4096];
+  char         draft[8], prerelease[8], tag_name[64], asset[2048], json[4096];
   char         padbuf[8192];
   const char  *slash = strrchr(url, '/');
+  const char   latest_suffix[] = "/releases/latest";
+  size_t       url_len = strlen(url);
+  int          is_latest = url_len >= strlen(latest_suffix) &&
+              !strcmp(url + url_len - strlen(latest_suffix), latest_suffix);
   struct stat  st;
   uint64_t     size, total, done;
   int          n, pad = 0;
 
-  if(!slash || !slash[1] || snprintf(tag, sizeof(tag), "%s", slash + 1) >=
-                                  (int)sizeof(tag) ||
-     hash_file(mock_fixture, sha) != 0 || stat(mock_fixture, &st) != 0) {
+  if(is_latest) {
+    if(mock_latest_tag[0] &&
+       snprintf(tag, sizeof(tag), "%s", mock_latest_tag) >= (int)sizeof(tag)) {
+      snprintf(err, errlen, "mock metadata fixture unavailable");
+      return -1;
+    }
+    if(!mock_latest_tag[0]) {
+      snprintf(tag, sizeof(tag), "v%s", ETCHER_VERSION);
+    }
+  } else if(!slash || !slash[1] ||
+            snprintf(tag, sizeof(tag), "%s", slash + 1) >= (int)sizeof(tag)) {
+    snprintf(err, errlen, "mock metadata fixture unavailable");
+    return -1;
+  }
+  if(hash_file(mock_fixture, sha) != 0 || stat(mock_fixture, &st) != 0) {
     snprintf(err, errlen, "mock metadata fixture unavailable");
     return -1;
   }
@@ -149,6 +187,7 @@ mock_serve_metadata(const char *url, int out_fd,
            "/releases/download/%s/" UPDATE_ASSET_NAME,
            tag);
   snprintf(draft, sizeof(draft), "false");
+  snprintf(prerelease, sizeof(prerelease), "false");
   snprintf(tag_name, sizeof(tag_name), "%s", tag);
   size = (uint64_t)st.st_size;
   switch(mock_meta_mode) {
@@ -173,8 +212,13 @@ mock_serve_metadata(const char *url, int out_fd,
   case META_DRAFT:
     snprintf(draft, sizeof(draft), "true");
     break;
+  case META_PRERELEASE:
+    snprintf(prerelease, sizeof(prerelease), "true");
+    break;
   case META_TAG_MISMATCH:
-    snprintf(tag_name, sizeof(tag_name), "v9.9.9");
+    /* Manual: a different well-formed tag.  Latest: a tag that is not
+     * exactly "vX.Y.Z" (missing the "v"), which its parser rejects. */
+    snprintf(tag_name, sizeof(tag_name), "%s", is_latest ? "9.9.9" : "v9.9.9");
     break;
   case META_OVERSIZE:
     pad = 300000;
@@ -204,16 +248,16 @@ mock_serve_metadata(const char *url, int out_fd,
   }
   if(mock_meta_mode == META_DUPLICATE) {
     n = snprintf(json, sizeof(json),
-                 "{\"tag_name\":\"%s\",\"draft\":%s,\"prerelease\":false,"
+                 "{\"tag_name\":\"%s\",\"draft\":%s,\"prerelease\":%s,"
                  "\"assets\":[%s,%s],\"body\":\"notes with } brace and "
                  "{ brace\",\"tarball_url\":\"https://api.github.com/x\"}",
-                 tag_name, draft, asset, asset);
+                 tag_name, draft, prerelease, asset, asset);
   } else {
     n = snprintf(json, sizeof(json),
-                 "{\"tag_name\":\"%s\",\"draft\":%s,\"prerelease\":false,"
+                 "{\"tag_name\":\"%s\",\"draft\":%s,\"prerelease\":%s,"
                  "\"assets\":[%s],\"body\":\"notes with } brace and "
                  "{ brace\",\"tarball_url\":\"https://api.github.com/x\"}",
-                 tag_name, draft, asset);
+                 tag_name, draft, prerelease, asset);
   }
   if(n < 0 || n >= (int)sizeof(json)) {
     snprintf(err, errlen, "mock metadata too large");
@@ -244,7 +288,8 @@ mock_serve_metadata(const char *url, int out_fd,
 
 /* Local transport mock: copies the fixture file to out_fd, honouring
  * the progress/cancel contract of download_http().  Release-metadata
- * URLs (…/releases/tags/…) are served generated JSON instead. */
+ * URLs (…/releases/tags/… and the fixed …/releases/latest) are served
+ * generated JSON instead. */
 static int
 mock_download(const char *url, int out_fd, download_progress_fn progress,
               void *context, char *err, size_t errlen, int json_mode) {
@@ -258,7 +303,14 @@ mock_download(const char *url, int out_fd, download_progress_fn progress,
   if(err && errlen) {
     err[0] = '\0';
   }
-  is_meta = url && strstr(url, "/releases/tags/") != NULL;
+  is_meta = url && (strstr(url, "/releases/tags/") != NULL ||
+                    strstr(url, "/releases/latest") != NULL);
+  if(is_meta) {
+    mock_meta_requests++;
+    snprintf(mock_last_meta_url, sizeof(mock_last_meta_url), "%s", url);
+  } else {
+    mock_payload_requests++;
+  }
   if(mock_mode == MOCK_FAIL) {
     snprintf(err, errlen, "mock transport failure");
     return -1;
@@ -330,6 +382,18 @@ mock_download(const char *url, int out_fd, download_progress_fn progress,
     }
   }
   close(fd);
+  if(mock_create_payload_dest[0]) {
+    char create_path[512];
+    int  cfd;
+
+    snprintf(create_path, sizeof(create_path), "%s", mock_create_payload_dest);
+    mock_create_payload_dest[0] = '\0';
+    cfd = open(create_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if(cfd >= 0) {
+      mock_write_all(cfd, "APPEARED-EBOOT", strlen("APPEARED-EBOOT"));
+      close(cfd);
+    }
+  }
   return 0;
 }
 
@@ -601,6 +665,27 @@ dir_has_eboot_and_backup(const char *dir) {
   return count == 2 && saw_eboot && saw_backup;
 }
 
+/* No entries at all: the state install-if-missing must return to
+ * after a refused/rolled-back attempt that started from "absent". */
+static int
+dir_is_empty(const char *dir) {
+  DIR           *d = opendir(dir);
+  struct dirent *dp;
+  int            count = 0;
+
+  if(!d) {
+    return 0;
+  }
+  while((dp = readdir(d)) != NULL) {
+    if(!strcmp(dp->d_name, ".") || !strcmp(dp->d_name, "..")) {
+      continue;
+    }
+    count++;
+  }
+  closedir(d);
+  return count == 0;
+}
+
 static int
 wait_idle(void) {
   int i;
@@ -721,6 +806,58 @@ run_and_wait(const char *version, const char *sha) {
   return wait_idle();
 }
 
+static int
+run_latest_and_wait(void) {
+  char err[256] = "";
+
+  if(update_start_latest(err, sizeof(err)) != 0) {
+    printf("  latest start failed: %s\n", err);
+    return -1;
+  }
+  return wait_idle();
+}
+
+static int
+run_running_and_wait(void) {
+  char err[256] = "";
+
+  if(update_install_running_if_missing(err, sizeof(err)) != 0) {
+    printf("  running-if-missing start failed: %s\n", err);
+    return -1;
+  }
+  return wait_idle();
+}
+
+static void
+reset_mock_counts(void) {
+  mock_meta_requests    = 0;
+  mock_payload_requests = 0;
+  mock_last_url[0]      = '\0';
+  mock_last_meta_url[0] = '\0';
+}
+
+/* One corrupted-latest-metadata attempt against the OLD-EBOOT
+ * sentinel: must fail closed with the named error, fetch no payload,
+ * and leave sentinel/binding untouched. */
+static void
+latest_meta_reject_case(enum mock_meta_mode mode, const char *latest_tag,
+                        const char *substr, const char *label,
+                        const char *installed, const char *install_dir,
+                        const char *want_latest_url) {
+  mock_meta_mode = mode;
+  snprintf(mock_latest_tag, sizeof(mock_latest_tag), "%s", latest_tag);
+  reset_mock_counts();
+  check(run_latest_and_wait() == 0, label);
+  mock_meta_mode = META_NORMAL;
+  expect_meta_rejected(substr, label);
+  check(mock_meta_requests == 1 && mock_payload_requests == 0 &&
+            !strcmp(mock_last_meta_url, want_latest_url),
+        label);
+  check(file_equals_text(installed, "OLD-EBOOT"), label);
+  check(dir_has_only_eboot(install_dir), label);
+  expect_no_bound(label);
+}
+
 /* One corrupted-metadata attempt against the OLD-EBOOT sentinel: must
  * fail closed with the named metadata error, sentinel intact, no
  * temp/backup left, and no restart binding. */
@@ -751,6 +888,9 @@ main(void) {
    * keeps working when the payload version is bumped. */
   char          ver_next[24], ver_next_v[25], ver_next2[24], ver_next3[24];
   char          ver_same_v[25], ver_older[24], want_url[256], want_meta_url[256];
+  char          latest_tag_next[32], latest_tag_next2[32], latest_tag_older[32];
+  char          want_latest_url[256], want_url2[256];
+  char          want_running_url[256], want_running_meta_url[256];
   unsigned      vmaj = 0, vmin = 0, vpat = 0;
   struct stat   st;
   update_status_t s;
@@ -799,6 +939,24 @@ main(void) {
            "https://api.github.com/repos/boxtilzz/PS5-usb-iso-manager/"
            "releases/tags/v%s",
            ver_next);
+  snprintf(latest_tag_next, sizeof(latest_tag_next), "v%s", ver_next);
+  snprintf(latest_tag_next2, sizeof(latest_tag_next2), "v%s", ver_next2);
+  snprintf(latest_tag_older, sizeof(latest_tag_older), "v%s", ver_older);
+  snprintf(want_latest_url, sizeof(want_latest_url),
+           "https://api.github.com/repos/boxtilzz/PS5-usb-iso-manager/"
+           "releases/latest");
+  snprintf(want_url2, sizeof(want_url2),
+           "https://github.com/boxtilzz/PS5-usb-iso-manager/releases/"
+           "download/v%s/ps5_iso_manager.elf",
+           ver_next2);
+  snprintf(want_running_url, sizeof(want_running_url),
+           "https://github.com/boxtilzz/PS5-usb-iso-manager/releases/"
+           "download/v%s/ps5_iso_manager.elf",
+           ETCHER_VERSION);
+  snprintf(want_running_meta_url, sizeof(want_running_meta_url),
+           "https://api.github.com/repos/boxtilzz/PS5-usb-iso-manager/"
+           "releases/tags/v%s",
+           ETCHER_VERSION);
   printf("running version %s; testing updates to %s / %s / %s\n",
          ETCHER_VERSION, ver_next, ver_next2, ver_next3);
 
@@ -1272,6 +1430,385 @@ main(void) {
                  "failed later attempt does not steal the binding");
     check(dir_has_only_eboot(install_dir), "post-success failure removed temp file");
   }
+
+  printf("== one-click latest update ==\n");
+  check(write_text(installed, "OLD-EBOOT") == 0, "sentinel reset for latest cases");
+  expect_no_bound("latest sentinel reset drops previous binding");
+  snprintf(mock_fixture, sizeof(mock_fixture), "%s", good);
+  snprintf(mock_latest_tag, sizeof(mock_latest_tag), "%s", latest_tag_next);
+  mock_meta_mode = META_NORMAL;
+
+  printf("== latest busy + cancellation via update_shutdown() ==\n");
+  {
+    char err[256] = "";
+
+    mock_mode = MOCK_SLOW;
+    check(update_start_latest(err, sizeof(err)) == 0, "slow latest accepted");
+    check(update_start_latest(NULL, 0) == -2,
+          "second concurrent latest -> -2 busy (NULL err safe)");
+    check(update_start(ver_next2, good_sha, err, sizeof(err)) == -2,
+          "manual start while latest checking -> -2 busy");
+    update_shutdown(); /* cancels and waits */
+    mock_mode       = MOCK_SERVE;
+    s               = status_now();
+    check(!s.busy && !strcmp(s.state, "error"),
+          "cancelled latest ends in error state, not busy");
+    check(strstr(s.error, "cancel") != NULL, "cancelled latest reports cancellation");
+    check(file_equals_text(installed, "OLD-EBOOT"),
+          "cancelled latest preserved installed payload");
+    check(dir_has_only_eboot(install_dir), "cancelled latest left no temp files");
+    expect_no_bound("cancelled latest");
+  }
+
+  printf("== latest already up to date (same version) ==\n");
+  snprintf(mock_latest_tag, sizeof(mock_latest_tag), "%s", ver_same_v);
+  reset_mock_counts();
+  check(run_latest_and_wait() == 0, "same-version latest check ran");
+  s = status_now();
+  check(!s.busy && !strcmp(s.state, "up-to-date") &&
+            strstr(s.error, "Already up to date") != NULL &&
+            !strcmp(s.version, ETCHER_VERSION) && s.bytes == 0,
+        "same version -> clear up-to-date state/message/version");
+  check(stat(good, &st) == 0 && s.total == (uint64_t)st.st_size,
+        "up-to-date status total is the latest metadata asset size");
+  check(mock_meta_requests == 1 && mock_payload_requests == 0 &&
+            !strcmp(mock_last_meta_url, want_latest_url) &&
+            !strcmp(mock_last_url, want_latest_url),
+        "up-to-date fetched only the fixed /releases/latest metadata");
+  check(file_equals_text(installed, "OLD-EBOOT"), "up-to-date wrote no payload");
+  check(dir_has_only_eboot(install_dir), "up-to-date left no temp/backup files");
+  expect_no_bound("up-to-date fabricates no restart binding");
+
+  printf("== latest already up to date (older latest) ==\n");
+  snprintf(mock_latest_tag, sizeof(mock_latest_tag), "%s", latest_tag_older);
+  reset_mock_counts();
+  check(run_latest_and_wait() == 0, "older-latest check ran");
+  s = status_now();
+  check(!s.busy && !strcmp(s.state, "up-to-date") &&
+            strstr(s.error, "Already up to date") != NULL &&
+            !strcmp(s.version, ver_older),
+        "older latest -> up-to-date (never a downgrade)");
+  check(mock_meta_requests == 1 && mock_payload_requests == 0,
+        "older latest fetched no payload");
+  check(file_equals_text(installed, "OLD-EBOOT"), "older latest preserved payload");
+  check(dir_has_only_eboot(install_dir), "older latest left no temp/backup files");
+
+  printf("== latest up-to-date creates nothing when install dir is missing ==\n");
+  {
+    char missing_dir[512];
+
+    snprintf(missing_dir, sizeof(missing_dir), "%s/missing-install", sb);
+    setenv("ETCHER_UPDATE_DIR", missing_dir, 1);
+    snprintf(mock_latest_tag, sizeof(mock_latest_tag), "%s", ver_same_v);
+    reset_mock_counts();
+    check(run_latest_and_wait() == 0, "missing-dir up-to-date check ran");
+    s = status_now();
+    check(!strcmp(s.state, "up-to-date") && mock_payload_requests == 0,
+          "missing-dir up-to-date fetched no payload");
+    check(stat(missing_dir, &st) != 0 && errno == ENOENT,
+          "up-to-date did not even create the install directory");
+    setenv("ETCHER_UPDATE_DIR", install_dir, 1);
+  }
+
+  printf("== latest newer release installs ==\n");
+  snprintf(mock_latest_tag, sizeof(mock_latest_tag), "%s", latest_tag_next);
+  reset_mock_counts();
+  check(run_latest_and_wait() == 0, "newer latest update ran");
+  s = status_now();
+  check(!s.busy && !strcmp(s.state, "done") && s.error[0] == '\0' &&
+            !strcmp(s.version, ver_next),
+        "newer latest ends done at the discovered version");
+  check(stat(good, &st) == 0 && s.bytes == (uint64_t)st.st_size &&
+            s.total == (uint64_t)st.st_size,
+        "latest done status bytes/total reflect the installed payload");
+  check(mock_meta_requests == 1 && mock_payload_requests == 1 &&
+            !strcmp(mock_last_meta_url, want_latest_url) &&
+            !strcmp(mock_last_url, want_url),
+        "latest fetched fixed metadata then the rebuilt fixed payload URL");
+  check(files_equal(installed, good), "latest installed the payload");
+  check(dir_has_only_eboot(install_dir), "latest install left no temp files");
+  expect_bound(good_sha, ver_next, "latest binds GitHub metadata digest");
+
+  printf("== latest metadata cross-check (fail closed, no payload) ==\n");
+  check(write_text(installed, "OLD-EBOOT") == 0,
+        "sentinel reset for latest metadata cases");
+  latest_meta_reject_case(META_FAIL, latest_tag_next, "mock metadata failure",
+                          "latest metadata fetch failure", installed,
+                          install_dir, want_latest_url);
+  latest_meta_reject_case(META_DRAFT, latest_tag_next, "draft release",
+                          "latest metadata is a draft", installed, install_dir,
+                          want_latest_url);
+  latest_meta_reject_case(META_PRERELEASE, latest_tag_next, "prerelease",
+                          "latest metadata is a prerelease", installed,
+                          install_dir, want_latest_url);
+  latest_meta_reject_case(META_TAG_MISMATCH, latest_tag_next, "tag mismatch",
+                          "latest metadata tag is not exactly vX.Y.Z", installed,
+                          install_dir, want_latest_url);
+  latest_meta_reject_case(META_MISSING_ASSET, latest_tag_next,
+                          "no ps5_iso_manager.elf asset",
+                          "latest metadata has no matching asset", installed,
+                          install_dir, want_latest_url);
+  latest_meta_reject_case(META_DUPLICATE, latest_tag_next, "duplicate",
+                          "latest metadata has duplicate assets", installed,
+                          install_dir, want_latest_url);
+  latest_meta_reject_case(META_NO_DIGEST, latest_tag_next,
+                          "has no SHA-256 digest",
+                          "latest metadata asset has no digest", installed,
+                          install_dir, want_latest_url);
+  latest_meta_reject_case(META_BAD_DIGEST, latest_tag_next,
+                          "malformed SHA-256 digest",
+                          "latest metadata digest malformed", installed,
+                          install_dir, want_latest_url);
+  latest_meta_reject_case(META_URL_MISMATCH, latest_tag_next,
+                          "asset URL mismatch",
+                          "latest metadata asset URL mismatch", installed,
+                          install_dir, want_latest_url);
+  latest_meta_reject_case(META_OVERSIZE, latest_tag_next,
+                          "exceeds the size limit", "latest metadata oversize",
+                          installed, install_dir, want_latest_url);
+
+  printf("== latest payload digest/size must match GitHub metadata ==\n");
+  mock_meta_mode = META_DIGEST_MISMATCH;
+  snprintf(mock_latest_tag, sizeof(mock_latest_tag), "%s", latest_tag_next);
+  reset_mock_counts();
+  check(run_latest_and_wait() == 0, "latest digest-mismatch update ran");
+  mock_meta_mode = META_NORMAL;
+  s            = status_now();
+  check(!strcmp(s.state, "error") && strstr(s.error, "SHA-256 mismatch"),
+        "payload != GitHub metadata digest -> error");
+  check(mock_meta_requests == 1 && mock_payload_requests == 1 &&
+            !strcmp(mock_last_meta_url, want_latest_url) &&
+            !strcmp(mock_last_url, want_url),
+        "digest mismatch detected on the staged payload, before commit");
+  check(file_equals_text(installed, "OLD-EBOOT"), "digest mismatch preserved payload");
+  check(dir_has_only_eboot(install_dir), "digest mismatch removed temp file");
+  expect_no_bound("latest digest mismatch");
+
+  mock_meta_mode = META_SIZE_MISMATCH;
+  reset_mock_counts();
+  check(run_latest_and_wait() == 0, "latest size-mismatch update ran");
+  mock_meta_mode = META_NORMAL;
+  expect_meta_rejected("does not match GitHub release metadata",
+                       "latest asset size mismatch");
+  check(mock_payload_requests == 1, "size mismatch detected after payload fetch");
+  check(file_equals_text(installed, "OLD-EBOOT"), "size mismatch preserved payload");
+  check(dir_has_only_eboot(install_dir), "size mismatch removed temp file");
+  expect_no_bound("latest size mismatch");
+
+  printf("== latest with loopback mock-URL seam (host only) ==\n");
+  setenv("ETCHER_UPDATE_MOCK_URL",
+         "http://127.0.0.1:18080/releases/ps5_iso_manager.elf", 1);
+  snprintf(mock_fixture, sizeof(mock_fixture), "%s", good2);
+  snprintf(mock_latest_tag, sizeof(mock_latest_tag), "%s", latest_tag_next2);
+  reset_mock_counts();
+  check(run_latest_and_wait() == 0, "mock-URL latest update ran");
+  s = status_now();
+  check(!strcmp(s.state, "done") && !strcmp(s.version, ver_next2),
+        "mock-URL latest succeeded at the discovered version");
+  check(mock_meta_requests == 1 && mock_payload_requests == 1 &&
+            !strcmp(mock_last_meta_url, want_latest_url) &&
+            !strcmp(mock_last_url,
+                    "http://127.0.0.1:18080/releases/ps5_iso_manager.elf"),
+        "latest metadata stayed fixed, payload used the loopback seam");
+  check(files_equal(installed, good2), "mock-URL latest replaced eboot.elf");
+  unsetenv("ETCHER_UPDATE_MOCK_URL");
+
+  setenv("ETCHER_UPDATE_MOCK_URL", "https://example.com/ps5_iso_manager.elf", 1);
+  reset_mock_counts();
+  {
+    char err[256] = "";
+    int  rc = update_start_latest(err, sizeof(err));
+
+    check(rc == -1 && strstr(err, "Update URL is unavailable") != NULL,
+          "non-loopback mock URL latest rejected synchronously");
+  }
+  unsetenv("ETCHER_UPDATE_MOCK_URL");
+  s = status_now();
+  check(!strcmp(s.state, "done") && !strcmp(s.version, ver_next2) &&
+            mock_meta_requests == 0 && mock_payload_requests == 0,
+        "rejected latest mock URL left previous done status untouched");
+  expect_bound(good2_sha, ver_next2, "rejected latest mock URL");
+  mock_latest_tag[0] = '\0';
+
+  printf("== install running version only if missing ==\n");
+  snprintf(mock_fixture, sizeof(mock_fixture), "%s", good);
+  check(unlink(installed) == 0, "fixture removes eboot.elf for if-missing cases");
+  expect_no_bound("absent eboot.elf drops the stale binding");
+  check(dir_is_empty(install_dir), "install dir empty before if-missing cases");
+
+  printf("== running-if-missing busy + cancellation ==\n");
+  {
+    char err[256] = "";
+
+    mock_mode = MOCK_SLOW;
+    check(update_install_running_if_missing(err, sizeof(err)) == 0,
+          "slow running-if-missing accepted");
+    check(update_install_running_if_missing(NULL, 0) == -2,
+          "second concurrent running-if-missing -> -2 busy (NULL err safe)");
+    check(update_start_latest(err, sizeof(err)) == -2,
+          "latest start while running-if-missing checking -> -2 busy");
+    update_shutdown(); /* cancels and waits */
+    mock_mode       = MOCK_SERVE;
+    s               = status_now();
+    check(!s.busy && !strcmp(s.state, "error") &&
+              strstr(s.error, "cancel") != NULL,
+          "cancelled running-if-missing ends in error with cancellation");
+    check(stat(installed, &st) != 0 && errno == ENOENT,
+          "cancelled running-if-missing installed nothing");
+    check(dir_is_empty(install_dir), "cancelled running-if-missing left no temp files");
+    expect_no_bound("cancelled running-if-missing");
+  }
+
+  printf("== running-if-missing absent installs exactly the running release ==\n");
+  reset_mock_counts();
+  check(run_running_and_wait() == 0, "running-if-missing update ran");
+  s = status_now();
+  check(!s.busy && !strcmp(s.state, "done") && s.error[0] == '\0' &&
+            !strcmp(s.version, ETCHER_VERSION),
+        "absent eboot -> done at the exact running version");
+  check(stat(good, &st) == 0 && s.bytes == (uint64_t)st.st_size &&
+            s.total == (uint64_t)st.st_size,
+        "running-if-missing status reflects the installed payload size");
+  check(mock_meta_requests == 1 && mock_payload_requests == 1 &&
+            !strcmp(mock_last_meta_url, want_running_meta_url) &&
+            !strcmp(mock_last_url, want_running_url),
+        "fetched exact running-tag metadata then its rebuilt fixed URL");
+  check(files_equal(installed, good), "running-if-missing installed the payload");
+  check(stat(installed, &st) == 0 && (st.st_mode & 0777) == 0755,
+        "running-if-missing installed eboot.elf is 0755");
+  check(dir_has_only_eboot(install_dir),
+        "running-if-missing left no staging name or backup");
+  expect_bound(good_sha, ETCHER_VERSION, "running-if-missing binds metadata digest");
+
+  printf("== running-if-missing already present refuses synchronously ==\n");
+  reset_mock_counts();
+  {
+    char err[256] = "";
+    int  rc = update_install_running_if_missing(err, sizeof(err));
+
+    check(rc == -1 && strstr(err, "already present") != NULL,
+          "present eboot -> -1 already-present refusal");
+  }
+  s = status_now();
+  check(!strcmp(s.state, "done") && !strcmp(s.version, ETCHER_VERSION) &&
+            mock_meta_requests == 0 && mock_payload_requests == 0,
+        "sync refusal fetched nothing and left done status untouched");
+  check(files_equal(installed, good), "sync refusal preserved installed payload");
+  expect_bound(good_sha, ETCHER_VERSION, "running-if-missing sync refusal");
+
+  printf("== running-if-missing: eboot appears mid-download, never replaced ==\n");
+  check(unlink(installed) == 0, "fixture removes eboot.elf for race case");
+  snprintf(mock_create_payload_dest, sizeof(mock_create_payload_dest), "%s",
+           installed);
+  reset_mock_counts();
+  check(run_running_and_wait() == 0, "race-case running-if-missing ran");
+  s = status_now();
+  check(!strcmp(s.state, "error") &&
+            strstr(s.error, "already present") != NULL &&
+            strstr(s.error, "not replaced") != NULL,
+        "appeared eboot -> refused, not replaced");
+  check(mock_create_payload_dest[0] == '\0' && mock_meta_requests == 1 &&
+            mock_payload_requests == 1,
+        "race happened during the payload download, as simulated");
+  check(file_equals_text(installed, "APPEARED-EBOOT"),
+        "appeared payload left byte-for-byte untouched");
+  check(dir_has_only_eboot(install_dir), "race refusal removed staging file");
+  expect_no_bound("race refusal");
+
+  printf("== running-if-missing fault injection: atomic link fails ==\n");
+  check(unlink(installed) == 0, "fixture removes appeared eboot.elf");
+  set_update_fault("link_install");
+  reset_mock_counts();
+  check(run_running_and_wait() == 0, "link-fault running-if-missing ran");
+  set_update_fault(NULL);
+  s = status_now();
+  check(!strcmp(s.state, "error") &&
+            strstr(s.error, "Cannot install running version") != NULL &&
+            strstr(s.error, "no payload installed") != NULL,
+        "link failure -> error, nothing installed (no copy fallback)");
+  check(stat(installed, &st) != 0 && errno == ENOENT,
+        "link failure left eboot.elf absent");
+  check(dir_is_empty(install_dir), "link failure removed staging file");
+  expect_no_bound("link failure");
+
+  printf("== running-if-missing fault injection: flush after link fails ==\n");
+  set_update_fault("dirfsync_install");
+  check(run_running_and_wait() == 0, "flush-fault running-if-missing ran");
+  set_update_fault(NULL);
+  s = status_now();
+  check(!strcmp(s.state, "error") &&
+            strstr(s.error, "Cannot commit update directory") != NULL &&
+            strstr(s.error, "no payload installed") != NULL,
+        "install flush failure -> error after unlink rollback");
+  check(stat(installed, &st) != 0 && errno == ENOENT,
+        "flush failure rolled back to absent");
+  check(dir_is_empty(install_dir), "flush failure left no staging/backup");
+  expect_no_bound("install flush failure");
+
+  printf("== running-if-missing fault injection: installed verification fails ==\n");
+  set_update_fault("verify_installed");
+  check(run_running_and_wait() == 0, "verify-fault running-if-missing ran");
+  set_update_fault(NULL);
+  s = status_now();
+  check(!strcmp(s.state, "error") &&
+            strstr(s.error, "failed verification and was rolled back") != NULL,
+        "verification failure -> error after unlink rollback");
+  check(stat(installed, &st) != 0 && errno == ENOENT,
+        "verification failure rolled back to absent");
+  check(dir_is_empty(install_dir), "verification failure left no staging/backup");
+  expect_no_bound("verification failure");
+
+  printf("== running-if-missing fault injection: flush + rollback flush fail ==\n");
+  set_update_fault("dirfsync_install,dirfsync_rollback");
+  check(run_running_and_wait() == 0, "unverified running-if-missing ran");
+  set_update_fault(NULL);
+  s = status_now();
+  check(!strcmp(s.state, "unverified") &&
+            strstr(s.error, "durability is unknown") != NULL &&
+            strstr(s.error, "do not restart") != NULL,
+        "rollback flush failure -> unverified, do not restart");
+  /* The rollback unlink landed in this directory view, but its flush
+   * could not be proven -- that unknown is exactly the unverified
+   * state above; no staging name or backup remains either way. */
+  check(stat(installed, &st) != 0 && errno == ENOENT,
+        "in-memory name was unlinked (only its durability is unknown)");
+  check(dir_is_empty(install_dir), "unverified case left no staging/backup");
+  expect_no_bound("unverified running-if-missing");
+
+  printf("== running-if-missing exact-tag metadata is strict ==\n");
+  mock_meta_mode = META_DRAFT;
+  reset_mock_counts();
+  check(run_running_and_wait() == 0, "draft running-tag update ran");
+  mock_meta_mode = META_NORMAL;
+  expect_meta_rejected("draft release", "running-tag metadata is a draft");
+  check(mock_meta_requests == 1 && mock_payload_requests == 0 &&
+            !strcmp(mock_last_meta_url, want_running_meta_url),
+        "draft running-tag rejected before any payload fetch");
+  check(stat(installed, &st) != 0 && errno == ENOENT && dir_is_empty(install_dir),
+        "draft running-tag wrote nothing");
+
+  mock_meta_mode = META_DIGEST_MISMATCH;
+  reset_mock_counts();
+  check(run_running_and_wait() == 0, "digest-mismatch running-if-missing ran");
+  mock_meta_mode = META_NORMAL;
+  s            = status_now();
+  check(!strcmp(s.state, "error") && strstr(s.error, "SHA-256 mismatch"),
+        "staged payload != running-tag metadata digest -> error");
+  check(mock_meta_requests == 1 && mock_payload_requests == 1 && dir_is_empty(install_dir),
+        "digest mismatch detected on staged bytes, before any link");
+  expect_no_bound("running-if-missing digest mismatch");
+
+  printf("== running-if-missing recovers and installs ==\n");
+  snprintf(mock_fixture, sizeof(mock_fixture), "%s", good2);
+  reset_mock_counts();
+  check(run_running_and_wait() == 0, "recovery running-if-missing ran");
+  s = status_now();
+  check(!strcmp(s.state, "done") && !strcmp(s.version, ETCHER_VERSION),
+        "recovery installs at the exact running version");
+  check(files_equal(installed, good2), "recovery installed the payload");
+  check(dir_has_only_eboot(install_dir), "recovery left no staging/backup");
+  expect_bound(good2_sha, ETCHER_VERSION, "recovery running-if-missing");
+  mock_create_payload_dest[0] = '\0';
 
   /* update_shutdown() with no worker must return promptly, twice. */
   update_shutdown();

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "download.h"
+#include "download_range.h"
 #include "download_transport.h"
 #include "platform.h"
 #include "sha256.h"
@@ -166,19 +167,24 @@ was_cancelled(void) {
 
 static int
 available_space(int fd, uint64_t *bytes) {
+  uint64_t blocks = 0, unit = 0;
 #ifdef __FreeBSD__
   struct statfs space;
   if(fstatfs(fd, &space) != 0) {
     return -1;
   }
-  *bytes = space.f_bavail > 0 ? (uint64_t)space.f_bavail * space.f_bsize : 0;
+  blocks = space.f_bavail > 0 ? (uint64_t)space.f_bavail : 0;
+  unit = space.f_bsize > 0 ? (uint64_t)space.f_bsize : 0;
 #else
   struct statvfs space;
   if(fstatvfs(fd, &space) != 0) {
     return -1;
   }
-  *bytes = (uint64_t)space.f_bavail * space.f_frsize;
+  blocks = (uint64_t)space.f_bavail;
+  unit = (uint64_t)space.f_frsize;
 #endif
+  /* Saturate instead of wrapping on very large filesystems. */
+  *bytes = (unit && blocks > UINT64_MAX / unit) ? UINT64_MAX : blocks * unit;
   return 0;
 }
 
@@ -224,6 +230,84 @@ hash_image(int fd, char *hex, char *err, size_t errlen) {
   return 0;
 }
 
+/* Publish the staged file (payload, inside a staging subdirectory of
+ * the download directory) under its final name without ever
+ * overwriting an existing image.  Returns 0 on success, -1 on error
+ * (err describes the cause) and -2 when the destination already
+ * exists.  Both paths claim the destination atomically:
+ *
+ *  1. linkat(): creates the destination name only if it does not
+ *     exist, atomically publishing the fully staged bytes.
+ *  2. Filesystems without hard-link support (some console storage
+ *     mounts answer linkat() with EOPNOTSUPP/EPERM/EXDEV) fall back
+ *     to claiming the name with openat(O_CREAT|O_EXCL) -- the same
+ *     atomic no-clobber gate -- verifying the claimed entry still
+ *     names the inode just created, then renameat()ing the staged
+ *     file over our own claim.  The claim is removed on failure
+ *     only while it still names our inode.  <name> is a validated
+ *     plain filename (no separators), and payload lives in the same
+ *     directory tree, so the rename stays on one filesystem. */
+static int
+publish_staged(int dirfd, const char *payload, const char *name, char *err,
+               size_t errlen) {
+  struct stat claimed, now;
+  int         claim_fd;
+
+  if(linkat(AT_FDCWD, payload, dirfd, name, 0) == 0) {
+    return 0;
+  }
+  if(errno == EEXIST) {
+    snprintf(err, errlen,
+             "Image '%.96s' already exists in the download directory; refusing to overwrite (choose another name)",
+             name);
+    return -2;
+  }
+
+  claim_fd = openat(dirfd, name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+  if(claim_fd < 0) {
+    int e = errno;
+    if(e == EEXIST) {
+      snprintf(err, errlen,
+               "Image '%.96s' already exists in the download directory; refusing to overwrite (choose another name)",
+               name);
+      return -2;
+    }
+    snprintf(err, errlen, "Cannot save image '%s' in the download directory: %s",
+             name, strerror(e));
+    return -1;
+  }
+  if(fstat(claim_fd, &claimed) != 0 || !S_ISREG(claimed.st_mode)) {
+    int e = errno;
+    close(claim_fd);
+    unlinkat(dirfd, name, 0);
+    snprintf(err, errlen, "Cannot save image '%s' in the download directory: %s",
+             name, strerror(e ? e : EIO));
+    return -1;
+  }
+  close(claim_fd);
+
+  if(fstatat(dirfd, name, &now, AT_SYMLINK_NOFOLLOW) != 0 ||
+     now.st_dev != claimed.st_dev || now.st_ino != claimed.st_ino) {
+    /* The name no longer names our (empty) claim: never rename over
+     * or unlink an entry that is not provably ours. */
+    snprintf(err, errlen,
+             "Image '%.96s' already exists in the download directory; refusing to overwrite (choose another name)",
+             name);
+    return -2;
+  }
+  if(renameat(AT_FDCWD, payload, dirfd, name) != 0) {
+    int e = errno;
+    if(fstatat(dirfd, name, &now, AT_SYMLINK_NOFOLLOW) == 0 &&
+       now.st_dev == claimed.st_dev && now.st_ino == claimed.st_ino) {
+      unlinkat(dirfd, name, 0);
+    }
+    snprintf(err, errlen, "Cannot save image '%s' in the download directory: %s",
+             name, strerror(e));
+    return -1;
+  }
+  return 0;
+}
+
 static void *
 worker(void *unused) {
   (void)unused;
@@ -245,20 +329,41 @@ worker(void *unused) {
     goto finish;
   }
   if(mkdir(root, 0700) != 0 && errno != EEXIST) {
-    snprintf(err, sizeof(err), "Download directory is unavailable");
+    int e = errno;
+    snprintf(err, sizeof(err),
+             "Cannot create download directory %s: %s (the payload needs write "
+             "access there; on PS5 this is under /data)",
+             root, strerror(e));
     goto finish;
   }
   dirfd = open(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   if(dirfd < 0) {
-    snprintf(err, sizeof(err), "Cannot open download directory: %s", strerror(errno));
+    int e = errno;
+    snprintf(err, sizeof(err), "Cannot open download directory %s: %s", root,
+             strerror(e));
+    goto finish;
+  }
+  if(fstat(dirfd, &st) != 0 || !S_ISDIR(st.st_mode)) {
+    snprintf(err, sizeof(err), "Download path %s is not a directory", root);
     goto finish;
   }
   if(fstatat(dirfd, request.name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
-    snprintf(err, sizeof(err), "An image with that name already exists");
+    snprintf(err, sizeof(err),
+             "Image '%.96s' already exists in the download directory; refusing to overwrite (choose another name)",
+             request.name);
+    goto finish;
+  } else if(errno != ENOENT && errno != ENOTDIR) {
+    int e = errno;
+    snprintf(err, sizeof(err),
+             "Cannot check download directory %s for an existing image: %s", root,
+             strerror(e));
     goto finish;
   }
   if(!mkdtemp(stage)) {
-    snprintf(err, sizeof(err), "Cannot create download staging directory: %s", strerror(errno));
+    int e = errno;
+    snprintf(err, sizeof(err),
+             "Cannot create download staging directory in %s: %s", root,
+             strerror(e));
     goto finish;
   }
   staged = 1;
@@ -273,11 +378,18 @@ worker(void *unused) {
    * use this budget for a separate staging copy as well as the image. */
   uint64_t free_bytes;
   if(available_space(fd, &free_bytes) != 0) {
-    snprintf(err, sizeof(err), "Cannot check download storage space");
+    int e = errno;
+    snprintf(err, sizeof(err),
+             "Cannot check free space in download directory %s: %s", root,
+             strerror(e));
     goto finish;
   }
   if(free_bytes <= DOWNLOAD_RESERVE) {
-    snprintf(err, sizeof(err), "Not enough free space in the download directory");
+    snprintf(err, sizeof(err),
+             "Not enough free space in download directory %s (%llu bytes free, "
+             "%llu bytes kept in reserve)",
+             root, (unsigned long long)free_bytes,
+             (unsigned long long)DOWNLOAD_RESERVE);
     goto finish;
   }
   transfer_limits_t limits = {
@@ -285,7 +397,11 @@ worker(void *unused) {
     .expected_size = request.expected_size,
   };
   if(limits.expected_size > limits.limit) {
-    snprintf(err, sizeof(err), "Not enough internal space for the listed image");
+    snprintf(err, sizeof(err),
+             "Not enough space in download directory %s for the listed image "
+             "(%llu bytes needed, %llu bytes usable)",
+             root, (unsigned long long)limits.expected_size,
+             (unsigned long long)limits.limit);
     goto finish;
   }
 
@@ -297,7 +413,8 @@ worker(void *unused) {
       snprintf(metadata, sizeof(metadata), "%s/source.torrent", stage);
       int mfd = open(metadata, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
       if(mfd < 0) {
-        snprintf(err, sizeof(err), "Cannot create torrent metadata file");
+        snprintf(err, sizeof(err), "Cannot create torrent metadata file: %s",
+                 strerror(errno));
         goto finish;
       }
       transfer_limits_t meta = { .limit = METADATA_LIMIT };
@@ -322,7 +439,31 @@ worker(void *unused) {
   } else
 #endif
   {
-    rc = download_http(request.url, fd, progress, &limits, err, sizeof(err));
+    /* Bounded parallel ranges only for a pinned size+digest; the
+     * range transport writes nothing when it reports fallback, in
+     * which case the existing sequential streaming path below runs
+     * unchanged (custom links, small images, servers/backends without
+     * a verified strong-ETag range, ...).  Successful parallel output
+     * still goes through the size check, fsync and hash-before-publish
+     * below before anything is saved. */
+    int range_rc = DOWNLOAD_RANGE_FALLBACK;
+
+    if(request.expected_size && request.sha256[0]) {
+      range_rc = download_range_http(request.url, fd, request.expected_size,
+                                     request.sha256, progress, &limits, err,
+                                     sizeof(err));
+    }
+    if(range_rc == DOWNLOAD_RANGE_FALLBACK) {
+      if(lseek(fd, 0, SEEK_SET) != 0 || ftruncate(fd, 0) != 0) {
+        snprintf(err, sizeof(err), "Cannot reset temporary download: %s",
+                 strerror(errno));
+        rc = -1;
+        goto finish;
+      }
+      rc = download_http(request.url, fd, progress, &limits, err, sizeof(err));
+    } else {
+      rc = range_rc;
+    }
   }
 
   if(limits.wrong_size) {
@@ -377,11 +518,12 @@ worker(void *unused) {
   pthread_mutex_lock(&lock);
   if(cancelled) {
     rc = 1;
-  } else if(linkat(AT_FDCWD, payload, dirfd, request.name, 0) != 0) {
-    snprintf(err, sizeof(err), "Cannot save image: %s", strerror(errno));
+  } else if(publish_staged(dirfd, payload, request.name, err, sizeof(err)) != 0) {
     rc = -1;
   } else if(fsync(dirfd) != 0) {
-    snprintf(err, sizeof(err), "Cannot commit download directory: %s", strerror(errno));
+    int e = errno;
+    snprintf(err, sizeof(err), "Cannot commit download directory %s: %s", root,
+             strerror(e));
     unlinkat(dirfd, request.name, 0);
     rc = -1;
   } else {

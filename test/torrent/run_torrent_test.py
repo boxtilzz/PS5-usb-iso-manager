@@ -178,15 +178,54 @@ def send_msg(sock, mid, payload=b""):
     sock.sendall(struct.pack(">I", len(payload) + 1) + bytes([mid]) + payload)
 
 
+class RequestLog:
+    """Thread-safe record of piece requests across peer servers.
+
+    ``outstanding`` counts requests whose handler has not yet sent the
+    piece response, so a delayed handler makes genuine client-side
+    parallelism observable without relying on wall-clock timing.
+    """
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.events = []  # (peer_port, piece_index)
+        self.outstanding = 0
+        self.max_outstanding = 0
+
+    def request(self, port, idx):
+        with self.lock:
+            self.events.append((port, idx))
+            self.outstanding += 1
+            if self.outstanding > self.max_outstanding:
+                self.max_outstanding = self.outstanding
+
+    def response(self, port, idx):
+        with self.lock:
+            self.outstanding -= 1
+
+    def ports_for_piece(self, idx):
+        return {port for port, i in self.events if i == idx}
+
+    def duplicated_pieces(self):
+        by_piece = {}
+        for port, idx in self.events:
+            by_piece.setdefault(idx, set()).add(port)
+        return {idx for idx, ports in by_piece.items() if len(ports) > 1}
+
+
 class PeerServer:
     def __init__(self, info_hash, info_bytes, data, piece_length,
-                 corrupt_at=None, corrupt_once=False):
+                 corrupt_at=None, corrupt_once=False, response_delay=0.0,
+                 log=None, short_at=None):
         self.info_hash = info_hash
         self.info_bytes = info_bytes
         self.data = data
         self.piece_length = piece_length
         self.corrupt_at = corrupt_at
         self.corrupt_once = corrupt_once
+        self.short_at = short_at
+        self.response_delay = response_delay
+        self.log = log
         self.sock = socket.socket()
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.bind(("127.0.0.1", 0))
@@ -255,7 +294,18 @@ class PeerServer:
                         chunk = bytes([chunk[0] ^ 0xff]) + chunk[1:]
                         if self.corrupt_once:
                             self.corrupt_at = None
-                    send_msg(conn, 7, struct.pack(">II", idx, beg) + chunk)
+                    if self.short_at is not None and idx == self.short_at \
+                            and chunk:
+                        chunk = chunk[:-1]
+                    if self.log is not None:
+                        self.log.request(self.port, idx)
+                    try:
+                        if self.response_delay:
+                            time.sleep(self.response_delay)
+                        send_msg(conn, 7, struct.pack(">II", idx, beg) + chunk)
+                    finally:
+                        if self.log is not None:
+                            self.log.response(self.port, idx)
                 elif mid == 20:  # extended
                     ext = payload[0]
                     data = payload[1:]
@@ -393,7 +443,7 @@ class DHTNode:
 def run_case(binary, label, torrent_bytes, expected, requested_name,
              tracker, peers, magnet=False, source_url=False,
              cancel_after=None, expect_rc=0, expect_err=None,
-             extra_env=None):
+             extra_env=None, verify=None):
     tmp = tempfile.mkdtemp(prefix="torrent-test-")
     stage = os.path.join(tmp, "stage")
     os.mkdir(stage)
@@ -440,6 +490,14 @@ def run_case(binary, label, torrent_bytes, expected, requested_name,
         ok = expect_err in err
         if not ok:
             detail = "missing error %r in %r" % (expect_err, err)
+    if ok and verify is not None:
+        v = verify()
+        if isinstance(v, tuple):
+            ok, vdetail = bool(v[0]), v[1]
+        else:
+            ok, vdetail = bool(v), ""
+        if not ok:
+            detail = vdetail or "verify failed"
     print("%s %-28s %s" % ("PASS" if ok else "FAIL", label,
                           "" if ok else detail))
     if not ok:
@@ -647,6 +705,91 @@ def main():
             tracker, [peer],
             extra_env={"ETCHER_DHT_BOOTSTRAP": "127.0.0.1:%d" % dht.port}))
         dht.close()
+        peer.close()
+
+        # 18. two peers with delayed responses must be asked concurrently:
+        # at least two piece requests are outstanding at once and both
+        # peers serve pieces (no wall-clock assertion)
+        data = os.urandom(piece_length * 16)
+        tb, ib, ih, blob = make_torrent([(["parallel.iso"], data)],
+                                        piece_length, tracker.url())
+        log = RequestLog()
+        p1 = PeerServer(ih, ib, blob, piece_length, response_delay=0.5,
+                        log=log)
+        p2 = PeerServer(ih, ib, blob, piece_length, response_delay=0.5,
+                        log=log)
+        tracker.httpd.peer_ports = [p1.port, p2.port]
+
+        def parallel_ok(log=log, ports={p1.port, p2.port}):
+            if log.max_outstanding < 2:
+                return False, "max concurrent requests=%d" % log.max_outstanding
+            served = {port for port, _ in log.events}
+            if not ports.issubset(served):
+                return False, "peers serving pieces: %r" % (served,)
+            return True, ""
+
+        print("  parallel observed: max_concurrent=%d requests=%d (before run)"
+              % (log.max_outstanding, len(log.events)))
+        results.append(run_case(binary, "parallel-multi-peer", tb, data,
+                                "parallel.iso", tracker, [p1, p2],
+                                verify=parallel_ok))
+        print("  parallel observed: max_concurrent=%d requests=%d"
+              % (log.max_outstanding, len(log.events)))
+        p1.close()
+        p2.close()
+
+        # 19. a peer that stalls 6s on every piece must not hold up the
+        # download: the fast peer re-requests (endgame-duplicates) the
+        # piece the slow peer is sitting on, and the output is exact
+        data = os.urandom(piece_length * 6)
+        tb, ib, ih, blob = make_torrent([(["slow-peer.iso"], data)],
+                                        piece_length, tracker.url())
+        log = RequestLog()
+        slow = PeerServer(ih, ib, blob, piece_length, response_delay=6.0,
+                          log=log)
+        fast = PeerServer(ih, ib, blob, piece_length, log=log)
+        tracker.httpd.peer_ports = [slow.port, fast.port]
+
+        def slow_ok(log=log):
+            dup = log.duplicated_pieces()
+            if not dup:
+                return False, "no piece was requested from both peers"
+            return True, ""
+
+        results.append(run_case(binary, "slow-peer-endgame", tb, data,
+                                "slow-peer.iso", tracker, [slow, fast],
+                                verify=slow_ok))
+        print("  slow-peer observed: duplicated_pieces=%r requests=%d"
+              % (sorted(log.duplicated_pieces()), len(log.events)))
+        slow.close()
+        fast.close()
+
+        # 20. cancellation with multiple active peers stops promptly,
+        # returns cancelled, and leaves no output data behind
+        data = os.urandom(piece_length * 12)
+        tb, ib, ih, blob = make_torrent([(["cancel-multi.iso"], data)],
+                                        piece_length, tracker.url())
+        p1 = PeerServer(ih, ib, blob, piece_length, response_delay=0.2)
+        p2 = PeerServer(ih, ib, blob, piece_length, response_delay=0.2)
+        tracker.httpd.peer_ports = [p1.port, p2.port]
+        results.append(run_case(binary, "cancel-multi-peer", tb, data,
+                                "cancel-multi.iso", tracker, [p1, p2],
+                                cancel_after=1, expect_rc=2,
+                                expect_err="cancelled"))
+        p1.close()
+        p2.close()
+
+        # 21. a peer answering a block request with a short block is
+        # rejected as malformed; nothing is committed from it
+        data = os.urandom(50000)
+        tb, ib, ih, blob = make_torrent([(["shortblock.iso"], data)],
+                                        piece_length, tracker.url())
+        peer = PeerServer(ih, ib, blob, piece_length, short_at=0)
+        tracker.httpd.peer_ports = [peer.port]
+        results.append(run_case(binary, "short-block", tb, b"",
+                                "shortblock.iso", tracker, [peer],
+                                expect_rc=1,
+                                expect_err="Malformed piece block length"))
         peer.close()
     finally:
         tracker.stop()

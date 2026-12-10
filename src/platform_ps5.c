@@ -5,6 +5,8 @@
 #include "platform.h"
 #include "log.h"
 #include "mount_snapshot.h"
+#include "tile_install.h"
+#include "update.h"
 #include "util.h"
 
 #include <arpa/inet.h>
@@ -182,7 +184,9 @@ platform_list_mounts_ex(mount_info_t *out, int max, char *err,
     if(err && errlen) {
       snprintf(err, errlen, "%s", reason[0] ? reason : "unknown error");
     }
-    mount_snapshot_log_failure(reason[0] ? reason : "unknown error");
+    if(e != EOVERFLOW || max == PLATFORM_MOUNT_LIMIT) {
+      mount_snapshot_log_failure(reason[0] ? reason : "unknown error");
+    }
     errno = e ? e : EIO;
     return -1;
   }
@@ -432,6 +436,237 @@ platform_open_browser(const char *url) {
   rc = sceSystemServiceLaunchWebBrowser(url, 0);
   sceUserServiceTerminate();
   return rc == 0 ? 0 : -1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Home-screen tile (first launch)                                     */
+/* ------------------------------------------------------------------ */
+/* The tile page launches the canonical installed eboot, so that file
+ * must exist before a tile is worth registering: after Quit the
+ * loader-sent copy that is running now is gone, and argv[0] is not a
+ * file on the console we may copy (loaders pass a bare name/pipe).
+ * Embedding this binary into itself is likewise impossible, so the
+ * manager path (payload=NULL in tile_install.c) never copies the
+ * running process.  Instead, when the canonical file is proven
+ * absent (ENOENT only), it asks update.c - via
+ * update_install_running_if_missing() - to download and
+ * metadata-verify the exact running official release and install it
+ * at the canonical path with its atomic no-replace commit, polls
+ * update_status() (starting no second job: an already-running
+ * update/check is awaited, never duplicated), and registers the
+ * tile only once a plausible canonical ELF is present afterwards.
+ * The standalone install-xmb.elf covers the no-network case with
+ * its own embedded manager copy as payload.elf.
+ *
+ * The check below is presence/shape only (regular file, plausible
+ * size, ELF magic/class/machine): it does not authenticate which
+ * manager build the file is.  That is deliberate - the verified
+ * update flow in update.c is what installs authenticated-by-digest
+ * bytes at this path, and a tile launch simply runs whatever
+ * canonical manager is installed then, handled by the same
+ * duplicate-launch logic as any other relaunch. */
+#define TILE_CANONICAL_MAX_BYTES (16ull * 1024 * 1024) /* mirrors UPDATE_MAX_BYTES */
+
+/* 0 = present and plausible; -1 = failure with err set.  *absent_out
+ * (when non-NULL) is set only for a proven ENOENT on open: the one
+ * case where asking the updater to install-if-missing is legitimate.
+ * A present-but-implausible file, or any other error, is a plain
+ * failure - nothing may be replaced on speculation. */
+static int
+tile_canonical_eboot_ok(char *err, size_t errlen, int *absent_out) {
+  unsigned char eh[64];
+  struct stat   st;
+  ssize_t       n;
+  int           fd, e;
+
+  if(absent_out) {
+    *absent_out = 0;
+  }
+  fd = open(PLATFORM_ETCHER_INSTALLED_PATH, O_RDONLY | O_NOFOLLOW);
+  if(fd < 0) {
+    e = errno;
+    if(e == ENOENT && absent_out) {
+      *absent_out = 1;
+    }
+    if(err && errlen) {
+      snprintf(err, errlen,
+               "canonical eboot not installed: open %s failed: %s "
+               "(errno %d)",
+               PLATFORM_ETCHER_INSTALLED_PATH, strerror(e), e);
+    }
+    return -1;
+  }
+  if(fstat(fd, &st) != 0) {
+    e = errno;
+    close(fd);
+    if(err && errlen) {
+      snprintf(err, errlen, "stat %s failed: %s (errno %d); tile not "
+               "registered",
+               PLATFORM_ETCHER_INSTALLED_PATH, strerror(e), e);
+    }
+    return -1;
+  }
+  if(!S_ISREG(st.st_mode) || st.st_size < (off_t)sizeof(eh) ||
+     (uint64_t)st.st_size > TILE_CANONICAL_MAX_BYTES) {
+    close(fd);
+    if(err && errlen) {
+      snprintf(err, errlen,
+               "%s is not a plausible manager ELF (regular-file size "
+               "%lld, expected %zu..%llu bytes); tile not registered; "
+               "reinstall the websrv package",
+               PLATFORM_ETCHER_INSTALLED_PATH, (long long)st.st_size,
+               sizeof(eh), (unsigned long long)TILE_CANONICAL_MAX_BYTES);
+    }
+    return -1;
+  }
+  n = read(fd, eh, sizeof(eh));
+  e = errno;
+  close(fd);
+  if(n != (ssize_t)sizeof(eh)) {
+    if(err && errlen) {
+      snprintf(err, errlen, "read %s header failed: %s (errno %d); tile "
+               "not registered",
+               PLATFORM_ETCHER_INSTALLED_PATH,
+               n < 0 ? strerror(e) : "short read", n < 0 ? e : EIO);
+    }
+    return -1;
+  }
+  if(eh[0] != 0x7f || eh[1] != 'E' || eh[2] != 'L' || eh[3] != 'F' ||
+     eh[4] != 2 /* ELFCLASS64 */ || eh[5] != 1 /* ELFDATA2LSB */ ||
+     (eh[16] | (eh[17] << 8)) != 3 /* ET_DYN */ ||
+     (eh[18] | (eh[19] << 8)) != 62 /* EM_X86_64 */) {
+    if(err && errlen) {
+      snprintf(err, errlen,
+               "%s is not an x86-64 little-endian ELF payload; tile "
+               "not registered; reinstall the websrv package",
+               PLATFORM_ETCHER_INSTALLED_PATH);
+    }
+    return -1;
+  }
+  return 0;
+}
+
+/* Bounded wait for the updater job this tile attempt kicked off (or
+ * found already running).  Runs only on main()'s detached tile
+ * thread, so blocking here delays nothing but the tile itself.
+ * At most ~5 minutes of polling; a still-running job at the bound
+ * is reported exactly as deferred, and the next launch re-enters
+ * this path and awaits the same job (-2) instead of starting one. */
+#define TILE_UPDATE_POLL_SECONDS 300
+
+static int
+tile_install_canonical_via_updater(char *err, size_t errlen) {
+  update_status_t st;
+  char            uerr[256] = "";
+  char            cerr[384] = "";
+  int             absent = 0, arc, waited;
+
+  arc = update_install_running_if_missing(uerr, sizeof(uerr));
+  if(arc < 0 && arc != -2) {
+    /* Refused up front (e.g. a file appeared at the canonical path
+     * after our check, so the updater correctly refuses to replace
+     * it).  If a plausible canonical ELF is present now, tile
+     * registration may legitimately proceed on that file; the tile
+     * claim must not credit the updater for it. */
+    if(tile_canonical_eboot_ok(cerr, sizeof(cerr), &absent) == 0) {
+      return 0;
+    }
+    if(err && errlen) {
+      snprintf(err, errlen,
+               "canonical eboot absent and verified install of the "
+               "running release was refused: %s "
+               "(update_install_running_if_missing: %s); tile not "
+               "registered; install the websrv package into "
+               "/data/homebrew/PS5ISOManager or use Payload updates, "
+               "then relaunch",
+               cerr, uerr[0] ? uerr : "no reason given");
+    }
+    return -1;
+  }
+
+  /* arc == 0: accepted.  arc == -2: a job this process already
+   * started (UI update/check, or an earlier tile attempt this
+   * launch) is running - await that one job, never start another. */
+  memset(&st, 0, sizeof(st));
+  for(waited = 0;; waited++) {
+    update_status(&st);
+    if(!st.busy) {
+      break;
+    }
+    if(waited >= TILE_UPDATE_POLL_SECONDS) {
+      if(err && errlen) {
+        snprintf(err, errlen,
+                 "canonical eboot still being installed after %ds "
+                 "(update state %s, version %s); tile not yet "
+                 "registered; relaunch later to finish - the running "
+                 "job will be awaited, not duplicated",
+                 TILE_UPDATE_POLL_SECONDS, st.state ? st.state : "?",
+                 st.version[0] ? st.version : "(checking)");
+      }
+      return -1;
+    }
+    sleep_ms(1000);
+  }
+
+  /* Terminal outcome: register only on a actually-present plausible
+   * canonical ELF, whatever job installed it.  "done" is the
+   * verified install-if-missing outcome; "error"/"unverified" (and
+   * any other state leaving the file absent) fail exactly with the
+   * updater's own reason, never a fabricated success. */
+  if(tile_canonical_eboot_ok(cerr, sizeof(cerr), &absent) == 0) {
+    return 0;
+  }
+  if(err && errlen) {
+    snprintf(err, errlen,
+             "canonical eboot still absent/unusable after the "
+             "verified install attempt (update state %s%s%s%s): %s; "
+             "tile not registered; install the websrv package into "
+             "/data/homebrew/PS5ISOManager or retry via Payload "
+             "updates, then relaunch",
+             st.state ? st.state : "?",
+             st.version[0] ? ", version " : "", st.version,
+             st.error[0] ? ": " : "", st.error[0] ? st.error : cerr);
+  }
+  return -1;
+}
+
+int
+platform_install_xmb_tile(char *err, size_t errlen) {
+  char absent_err[384] = "";
+  int  absent = 0;
+
+  if(err && errlen) {
+    err[0] = '\0';
+  }
+  if(tile_canonical_eboot_ok(absent_err, sizeof(absent_err), &absent) != 0) {
+    if(!absent) {
+      /* Present but implausible, or unstatable: report exactly,
+       * replace nothing, and do not ask the updater to install
+       * over a file whose state is not proven absence. */
+      if(err && errlen) {
+        snprintf(err, errlen, "%s; tile not registered; reinstall the "
+                 "websrv package into "
+                 "/data/homebrew/PS5ISOManager",
+                 absent_err);
+      }
+      return -1;
+    }
+    /* Proven absent: persist the exact running official release
+     * first (metadata-verified, no-replace), then re-check. */
+    if(tile_install_canonical_via_updater(err, errlen) != 0) {
+      return -1;
+    }
+    if(tile_canonical_eboot_ok(absent_err, sizeof(absent_err), &absent) !=
+       0) {
+      if(err && errlen) {
+        snprintf(err, errlen, "%s; tile not registered", absent_err);
+      }
+      return -1;
+    }
+  }
+  /* No payload.elf copy: the tile page's canonical launch is the
+   * mechanism, and update.c keeps that one file current. */
+  return xmb_tile_install(NULL, err, errlen);
 }
 
 /* Bounded loopback connect (5s).  Returns a blocking socket or -1 with

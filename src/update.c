@@ -10,6 +10,28 @@
  * the bytes are the ones that digest describes; it does not by itself
  * authenticate the publisher (no signature is checked here).
  *
+ * One-click latest (update_start_latest): no caller version/digest --
+ * the worker first fetches the fixed repository's
+ * api.github.com /releases/latest document through the same JSON
+ * transport and validates it with the same strict release parser
+ * (canonical "vX.Y.Z" tag derived from the document, stable-only,
+ * exactly one fixed asset, rebuilt fixed asset URL, in-range size,
+ * well-formed sha256: digest).  The metadata digest/size then bind
+ * the staged payload exactly as a caller-supplied digest does above.
+ * If that latest version is not newer than the running version, the
+ * worker stops before creating the install directory or any file and
+ * reports "up-to-date" / "Already up to date: ..." without downloading
+ * or writing anything.
+ *
+ * Install-running-if-missing (update_install_running_if_missing):
+ * same validated-metadata + staged-ELF/digest/size checks, but for
+ * the exact running tag and with an atomic no-replace commit
+ * (link() the staged file to eboot.elf, failing with EEXIST if
+ * anything appeared there in the meantime) instead of the
+ * preserve-and-rename commit below.  It can therefore never replace
+ * an already-installed payload; a post-link failure rolls back by
+ * unlinking the just-linked name back to the prior "absent" state.
+ *
  * GitHub metadata cross-check: before downloading the payload, the
  * fixed repository's api.github.com release metadata for the exact
  * tag is fetched through the transport's explicit JSON-purpose mode
@@ -40,8 +62,9 @@
  * directory, and ETCHER_UPDATE_MOCK_URL may point the transport at a
  * loopback http:// URL ending in /ps5_iso_manager.elf so host tests can
  * serve a fixture locally.  ETCHER_UPDATE_FAULT may name a comma-
- * separated list of commit fault points (link_backup, dirfsync_backup,
- * rename_install, dirfsync_install, verify_installed, rename_rollback,
+ * separated list of commit fault points (link_backup, link_install,
+ * dirfsync_backup, rename_install, dirfsync_install, verify_installed,
+ * rename_rollback,
  * dirfsync_rollback, unlink_backup_cleanup, dirfsync_cleanup) at which
  * the corresponding commit syscall fails once per call site with EIO,
  * so host tests can inject faults at rename, directory flush and
@@ -85,7 +108,13 @@
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  finished = PTHREAD_COND_INITIALIZER;
 static update_status_t status = {.state = "idle"};
+/* Worker modes (request.mode). */
+#define UPDATE_MODE_MANUAL             0 /* caller version + digest */
+#define UPDATE_MODE_LATEST             1 /* discover from /releases/latest */
+#define UPDATE_MODE_RUNNING_IF_MISSING 2 /* exact running tag, no-replace */
+
 static struct {
+  int  mode;
   char version[24];
   char sha256[65];
   char url[UPDATE_URL_MAX];
@@ -147,6 +176,7 @@ was_cancelled(void) {
 typedef enum {
   FAULT_NONE = 0,
   FAULT_LINK_BACKUP,
+  FAULT_LINK_INSTALL,
   FAULT_DIRFSYNC_BACKUP,
   FAULT_RENAME_INSTALL,
   FAULT_DIRFSYNC_INSTALL,
@@ -161,6 +191,7 @@ static const char *
 fault_name(fault_point_t point) {
   switch(point) {
   case FAULT_LINK_BACKUP:           return "link_backup";
+  case FAULT_LINK_INSTALL:          return "link_install";
   case FAULT_DIRFSYNC_BACKUP:       return "dirfsync_backup";
   case FAULT_RENAME_INSTALL:        return "rename_install";
   case FAULT_DIRFSYNC_INSTALL:      return "dirfsync_install";
@@ -233,7 +264,8 @@ commit_link(const char *oldpath, const char *newpath, fault_point_t point) {
   if(fault_is_armed(point)) {
     /* EPERM, not EIO: this fault simulates a filesystem without
      * hardlink support, which is exactly the case preserve_previous()
-     * falls back to copying for. */
+     * falls back to copying for.  The install-if-missing link has no
+     * copy fallback (it must stay atomic) and fails closed instead. */
     errno = EPERM;
     return -1;
   }
@@ -442,10 +474,30 @@ mock_url_is_loopback(const char *url) {
   return 1;
 }
 
+/* Host-test mock-URL override: ignored on PS5 (platform_is_ps5() is 1
+ * there), and even on the host restricted to loopback http URLs.
+ * Returns 1 when an override was copied to out, 0 when there is none,
+ * -1 when one is set but invalid/too long. */
+static int
+mock_url_override(char *out, size_t outsz) {
+  const char *mock;
+
+  if(platform_is_ps5()) {
+    return 0;
+  }
+  mock = getenv("ETCHER_UPDATE_MOCK_URL");
+  if(!mock || !*mock) {
+    return 0;
+  }
+  if(!mock_url_is_loopback(mock) || snprintf(out, outsz, "%s", mock) >= (int)outsz) {
+    return -1;
+  }
+  return 1;
+}
+
 static int
 build_url(const char *canonical_version, char *out, size_t outsz) {
-  int         n;
-  const char *mock;
+  int n;
 
   n = snprintf(out, outsz,
                "https://github.com/" UPDATE_RELEASE_REPO
@@ -454,16 +506,8 @@ build_url(const char *canonical_version, char *out, size_t outsz) {
   if(n < 0 || (size_t)n >= outsz) {
     return -1;
   }
-  /* Host-test seam only: ignored on PS5 (platform_is_ps5() is 1 there),
-   * and even on the host restricted to loopback http URLs. */
-  if(!platform_is_ps5()) {
-    mock = getenv("ETCHER_UPDATE_MOCK_URL");
-    if(mock && *mock) {
-      if(!mock_url_is_loopback(mock) ||
-         snprintf(out, outsz, "%s", mock) >= (int)outsz) {
-        return -1;
-      }
-    }
+  if(mock_url_override(out, outsz) < 0) {
+    return -1;
   }
   return 0;
 }
@@ -711,6 +755,7 @@ verify_sha256(int fd, const char *expected, char *err, size_t errlen,
 #define UPDATE_METADATA_MAX_BYTES (256ull * 1024)
 
 typedef struct {
+  char     version[24]; /* canonical X.Y.Z from the (validated) tag */
   char     sha256[65]; /* normalized digest from the API metadata */
   uint64_t size;       /* asset size from the API metadata */
 } release_asset_meta_t;
@@ -919,26 +964,74 @@ meta_json_uint_field(const char *s, size_t n, const char *key,
 }
 
 /* Validate the release document and extract the one asset this
- * updater may install.  expected_asset_url is built by the caller
- * from the fixed repo/tag/asset name, never taken from the document.
- * Returns 0 on success (out filled, metadata digest already compared
- * equal to caller_sha), -1 with err set on any problem. */
+ * updater may install.  expected_asset_url is built from the fixed
+ * repo/tag/asset name (by the caller, or here from the validated
+ * tag), never taken from the document.
+ *
+ * Two modes share this one strict parser:
+ *  - manual (canonical_version and caller_sha non-NULL): the tag must
+ *    be exactly "v<canonical_version>" and the metadata digest must
+ *    equal caller_sha;
+ *  - latest (both NULL): the tag is derived from the document but
+ *    must itself be exactly "v<canonical X.Y.Z>" (strict semver: a
+ *    lower-case "v", no leading zeros, no suffixes), and the metadata
+ *    digest is adopted as the expected digest (out->version then
+ *    holds the discovered canonical version);
+ *  - install-if-missing (canonical_version non-NULL, caller_sha NULL):
+ *    the tag must be exactly "v<canonical_version>" (the running
+ *    version) and the metadata digest is likewise adopted.
+ * Either way: draft/prerelease must be present and false, exactly
+ * one UPDATE_ASSET_NAME asset, its browser_download_url must equal
+ * the fixed URL for that tag, its size must be in
+ * 1..UPDATE_MAX_BYTES and its "sha256:<64-hex>" digest well-formed.
+ * Returns 0 on success (out filled), -1 with err set on any problem. */
 static int
 parse_release_metadata(const char *doc, size_t len,
                        const char *canonical_version,
                        const char *expected_asset_url,
                        const char *caller_sha, release_asset_meta_t *out,
                        char *err, size_t errlen) {
-  char        expect_tag[32], tag[64];
-  const char *arr;
+  char        expect_tag[32], tag[64], canonical_buf[24];
+  char        derived_asset_url[UPDATE_URL_MAX];
+  const char *arr, *effective_version = canonical_version;
+  const char *effective_asset_url = expected_asset_url;
   size_t      arrlen, idx;
   int         is_str, draft, prerelease, found = 0, terminated = 0;
 
-  snprintf(expect_tag, sizeof(expect_tag), "v%s", canonical_version);
-  if(!meta_json_string_field(doc, len, "tag_name", tag, sizeof(tag)) ||
-     strcmp(tag, expect_tag) != 0) {
-    snprintf(err, errlen, "GitHub release metadata tag mismatch");
-    return -1;
+  memset(out, 0, sizeof(*out));
+  if(canonical_version) {
+    snprintf(expect_tag, sizeof(expect_tag), "v%s", canonical_version);
+    if(!meta_json_string_field(doc, len, "tag_name", tag, sizeof(tag)) ||
+       strcmp(tag, expect_tag) != 0) {
+      snprintf(err, errlen, "GitHub release metadata tag mismatch");
+      return -1;
+    }
+  } else {
+    semver_t discovered;
+    int      n;
+
+    if(!meta_json_string_field(doc, len, "tag_name", tag, sizeof(tag)) ||
+       parse_semver(tag, &discovered, canonical_buf) != 0) {
+      snprintf(err, errlen, "GitHub release metadata tag mismatch");
+      return -1;
+    }
+    n = snprintf(expect_tag, sizeof(expect_tag), "v%s", canonical_buf);
+    if(n < 0 || n >= (int)sizeof(expect_tag) || strcmp(tag, expect_tag) != 0) {
+      snprintf(err, errlen, "GitHub release metadata tag mismatch");
+      return -1;
+    }
+    effective_version = canonical_buf;
+  }
+  snprintf(out->version, sizeof(out->version), "%s", effective_version);
+  if(!effective_asset_url) {
+    if(snprintf(derived_asset_url, sizeof(derived_asset_url),
+                "https://github.com/" UPDATE_RELEASE_REPO
+                "/releases/download/v%s/" UPDATE_ASSET_NAME,
+                effective_version) >= (int)sizeof(derived_asset_url)) {
+      snprintf(err, errlen, "GitHub release metadata asset URL mismatch");
+      return -1;
+    }
+    effective_asset_url = derived_asset_url;
   }
   if(!meta_json_bool_field(doc, len, "draft", &draft)) {
     snprintf(err, errlen, "GitHub release metadata is malformed (draft flag)");
@@ -1020,6 +1113,11 @@ parse_release_metadata(const char *doc, size_t len,
                    "GitHub release metadata asset is missing required fields");
           return -1;
         }
+        if(out->size == 0 || out->size > UPDATE_MAX_BYTES) {
+          snprintf(err, errlen,
+                   "GitHub release metadata asset size is out of range");
+          return -1;
+        }
         if(strlen(digest_raw) != 71 || strncmp(digest_raw, "sha256:", 7) != 0) {
           snprintf(err, errlen,
                    "GitHub release metadata asset has a malformed SHA-256 digest");
@@ -1041,7 +1139,7 @@ parse_release_metadata(const char *doc, size_t len,
           }
         }
         out->sha256[64] = '\0';
-        if(strcmp(asset_url, expected_asset_url) != 0) {
+        if(strcmp(asset_url, effective_asset_url) != 0) {
           snprintf(err, errlen, "GitHub release metadata asset URL mismatch");
           return -1;
         }
@@ -1058,7 +1156,7 @@ parse_release_metadata(const char *doc, size_t len,
              "GitHub release metadata has no " UPDATE_ASSET_NAME " asset");
     return -1;
   }
-  if(!sha256_text_equal(out->sha256, caller_sha)) {
+  if(caller_sha && !sha256_text_equal(out->sha256, caller_sha)) {
     snprintf(err, errlen,
              "GitHub release metadata SHA-256 mismatch with supplied "
              "digest (metadata %.64s)",
@@ -1086,15 +1184,24 @@ metadata_progress(void *ctx, uint64_t bytes, uint64_t total) {
   return stop;
 }
 
-/* Fetch the fixed repository's metadata for v<canonical_version> from
- * api.github.com over HTTPS (the transport enforces TLS verification
- * and https-only redirects for https URLs) and validate it against
- * the caller-supplied digest.  Returns 0 on success, 1 when
- * cancelled, -1 on any failure with err set. */
+/* Fetch a fixed api.github.com release-metadata URL over HTTPS (the
+ * transport enforces TLS verification and https-only redirects for
+ * https URLs) and validate it with parse_release_metadata().
+ * canonical_version/caller_sha are the manual mode's expected tag
+ * version and digest, both NULL in latest mode (tag and digest are
+ * then derived from, and strictly validated in, the document), or
+ * canonical_version set with caller_sha NULL in
+ * install-if-missing mode (exact running tag, digest adopted from
+ * the document).
+ * Returns 0 on success, 1 when cancelled, -1 on failure. */
 static int
-fetch_release_metadata(const char *canonical_version, const char *caller_sha,
-                       release_asset_meta_t *out, char *err, size_t errlen) {
-  char              meta_url[UPDATE_URL_MAX], asset_url[UPDATE_URL_MAX];
+fetch_release_metadata_from_url(const char *meta_url,
+                                const char *canonical_version,
+                                const char *caller_sha,
+                                release_asset_meta_t *out, char *err,
+                                size_t errlen) {
+  char              asset_url[UPDATE_URL_MAX];
+  const char       *expected_asset_url = NULL;
   char              merr[256] = "";
   transfer_limits_t limits = {0};
   FILE             *mf;
@@ -1102,16 +1209,15 @@ fetch_release_metadata(const char *canonical_version, const char *caller_sha,
   char             *doc;
   int               fd, rc;
 
-  if(snprintf(meta_url, sizeof(meta_url),
-              "https://api.github.com/repos/" UPDATE_RELEASE_REPO
-              "/releases/tags/v%s",
-              canonical_version) >= (int)sizeof(meta_url) ||
-     snprintf(asset_url, sizeof(asset_url),
-              "https://github.com/" UPDATE_RELEASE_REPO
-              "/releases/download/v%s/" UPDATE_ASSET_NAME,
-              canonical_version) >= (int)sizeof(asset_url)) {
-    snprintf(err, errlen, "Update URL is unavailable");
-    return -1;
+  if(canonical_version) {
+    if(snprintf(asset_url, sizeof(asset_url),
+                "https://github.com/" UPDATE_RELEASE_REPO
+                "/releases/download/v%s/" UPDATE_ASSET_NAME,
+                canonical_version) >= (int)sizeof(asset_url)) {
+      snprintf(err, errlen, "Update URL is unavailable");
+      return -1;
+    }
+    expected_asset_url = asset_url;
   }
   mf = tmpfile();
   if(!mf) {
@@ -1174,9 +1280,38 @@ fetch_release_metadata(const char *canonical_version, const char *caller_sha,
   }
   doc[st.st_size] = '\0';
   rc = parse_release_metadata(doc, (size_t)st.st_size, canonical_version,
-                              asset_url, caller_sha, out, err, errlen);
+                              expected_asset_url, caller_sha, out, err,
+                              errlen);
   free(doc);
   return rc;
+}
+
+/* Manual mode: metadata for the exact requested tag, digest bound to
+ * the caller-supplied SHA-256. */
+static int
+fetch_release_metadata(const char *canonical_version, const char *caller_sha,
+                       release_asset_meta_t *out, char *err, size_t errlen) {
+  char meta_url[UPDATE_URL_MAX];
+
+  if(snprintf(meta_url, sizeof(meta_url),
+              "https://api.github.com/repos/" UPDATE_RELEASE_REPO
+              "/releases/tags/v%s",
+              canonical_version) >= (int)sizeof(meta_url)) {
+    snprintf(err, errlen, "Update URL is unavailable");
+    return -1;
+  }
+  return fetch_release_metadata_from_url(meta_url, canonical_version,
+                                         caller_sha, out, err, errlen);
+}
+
+/* Latest mode: the fixed repository's latest-release document.  The
+ * discovered tag/digest/size come only from this validated document. */
+static int
+fetch_latest_release_metadata(release_asset_meta_t *out, char *err,
+                              size_t errlen) {
+  return fetch_release_metadata_from_url(
+      "https://api.github.com/repos/" UPDATE_RELEASE_REPO "/releases/latest",
+      NULL, NULL, out, err, errlen);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1574,10 +1709,12 @@ cleanup_backup_after_install(int dirfd, const char *backup, int has_prev,
 /* Worker outcomes, mapped onto update_status_t.state in the finish
  * block: DONE -> "done" (installed/verified), ERROR -> "error"
  * (not changed), UNKNOWN -> "unverified" (replaced, durability
- * unknown). */
-#define UPDATE_OUT_DONE    0
-#define UPDATE_OUT_ERROR   1
-#define UPDATE_OUT_UNKNOWN 2
+ * unknown), UP_TO_DATE -> "up-to-date" (latest check only: nothing
+ * downloaded or written). */
+#define UPDATE_OUT_DONE     0
+#define UPDATE_OUT_ERROR    1
+#define UPDATE_OUT_UNKNOWN  2
+#define UPDATE_OUT_UP_TO_DATE 3
 
 static void *
 worker(void *unused) {
@@ -1597,15 +1734,135 @@ worker(void *unused) {
   struct stat       st;
   char              github_sha[65] = ""; /* verified metadata digest */
   uint64_t          meta_size = 0;       /* metadata asset size */
+  int               mode, latest, if_missing;
 
   /* Copy the request under the lock so the commit phase below works
    * from stable locals (finish clears the shared request). */
   memset(&prev_bound, 0, sizeof(prev_bound));
   pthread_mutex_lock(&lock);
+  mode       = request.mode;
+  latest     = mode == UPDATE_MODE_LATEST;
+  if_missing = mode == UPDATE_MODE_RUNNING_IF_MISSING;
   snprintf(url, sizeof(url), "%s", request.url);
   snprintf(sha, sizeof(sha), "%s", request.sha256);
   snprintf(version, sizeof(version), "%s", request.version);
   pthread_mutex_unlock(&lock);
+
+  /* Latest / install-if-missing: discover and validate the release
+   * metadata BEFORE creating the install directory or any staged
+   * file, so an "already up to date" (or a failed check) downloads no
+   * payload and writes nothing.  version/sha/url for the rest of this
+   * worker then come solely from that validated metadata and the
+   * rebuilt fixed URL.  Latest uses the fixed /releases/latest
+   * document; install-if-missing the exact running tag's document. */
+  if(mode != UPDATE_MODE_MANUAL) {
+    release_asset_meta_t release_meta;
+    semver_t             latest_ver, current_ver;
+    char                 current_canonical[24] = "";
+    char                 latest_canonical[24] = "";
+
+    memset(&release_meta, 0, sizeof(release_meta));
+    if(latest) {
+      rc = fetch_latest_release_metadata(&release_meta, err, sizeof(err));
+    } else {
+      char meta_url[UPDATE_URL_MAX];
+
+      if(parse_semver(ETCHER_VERSION, &current_ver, current_canonical) != 0) {
+        snprintf(err, sizeof(err),
+                 "Running PS5 USB ISO Manager version is invalid");
+        goto finish;
+      }
+      if(snprintf(meta_url, sizeof(meta_url),
+                  "https://api.github.com/repos/" UPDATE_RELEASE_REPO
+                  "/releases/tags/v%s",
+                  current_canonical) >= (int)sizeof(meta_url)) {
+        snprintf(err, sizeof(err), "Update URL is unavailable");
+        goto finish;
+      }
+      /* Exact running tag, but no caller digest exists in this mode:
+       * the parser adopts the metadata digest as the expected one. */
+      rc = fetch_release_metadata_from_url(meta_url, current_canonical, NULL,
+                                           &release_meta, err, sizeof(err));
+    }
+    if(rc != 0) {
+      goto finish;
+    }
+    memcpy(version, release_meta.version, sizeof(version));
+    memcpy(sha, release_meta.sha256, sizeof(sha));
+    memcpy(github_sha, release_meta.sha256, sizeof(github_sha));
+    meta_size = release_meta.size;
+    if(parse_semver(ETCHER_VERSION, &current_ver, current_canonical) != 0) {
+      snprintf(err, sizeof(err),
+               "Running PS5 USB ISO Manager version is invalid");
+      goto finish;
+    }
+    if(parse_semver(version, &latest_ver, latest_canonical) != 0) {
+      /* Unreachable: the parser already validated this canonical
+       * tag.  Fail closed rather than guess. */
+      snprintf(err, sizeof(err), "GitHub release metadata tag mismatch");
+      goto finish;
+    }
+    pthread_mutex_lock(&lock);
+    snprintf(status.version, sizeof(status.version), "%s", version);
+    status.bytes = 0;
+    status.total = meta_size;
+    pthread_mutex_unlock(&lock);
+    if(was_cancelled()) {
+      snprintf(err, sizeof(err), "Update cancelled");
+      goto finish;
+    }
+    if(latest && semver_cmp(&latest_ver, &current_ver) <= 0) {
+      if(!strcmp(version, current_canonical)) {
+        snprintf(
+            err, sizeof(err),
+            "Already up to date: PS5 USB ISO Manager %s is the latest "
+            "release",
+            current_canonical);
+      } else {
+        snprintf(err, sizeof(err),
+                 "Already up to date: running PS5 USB ISO Manager %s is "
+                 "newer than the latest release v%s",
+                 current_canonical, version);
+      }
+      outcome = UPDATE_OUT_UP_TO_DATE;
+      goto finish;
+    }
+    if(if_missing) {
+      /* Refuse before downloading anything if any entry already sits
+       * at eboot.elf.  This is only the early check: the atomic
+       * link() at commit time is the final no-replace guarantee. */
+      char        pre_dir[UPDATE_DIR_MAX], pre_dest[UPDATE_PATH_MAX];
+      struct stat pre_st;
+      int         pre_errno;
+
+      if(install_dir(pre_dir, sizeof(pre_dir)) != 0 ||
+         snprintf(pre_dest, sizeof(pre_dest), "%s/eboot.elf", pre_dir) >=
+             (int)sizeof(pre_dest)) {
+        snprintf(err, sizeof(err), "Update directory path is too long");
+        goto finish;
+      }
+      if(lstat(pre_dest, &pre_st) == 0) {
+        snprintf(err, sizeof(err),
+                 "Refusing to install running version %s: eboot.elf "
+                 "already present; existing payload not replaced",
+                 version);
+        goto finish;
+      }
+      pre_errno = errno;
+      if(pre_errno != ENOENT) {
+        snprintf(err, sizeof(err), "Cannot stat installed payload: %s",
+                 strerror(pre_errno));
+        goto finish;
+      }
+    }
+    if(build_url(version, url, sizeof(url)) != 0) {
+      snprintf(err, sizeof(err), "Update URL is unavailable");
+      goto finish;
+    }
+    pthread_mutex_lock(&lock);
+    status.state = "installing";
+    pthread_mutex_unlock(&lock);
+  }
 
   if(install_dir(dir, sizeof(dir)) != 0 ||
      snprintf(dest, sizeof(dest), "%s/eboot.elf", dir) >= (int)sizeof(dest) ||
@@ -1633,8 +1890,9 @@ worker(void *unused) {
   }
 
   /* mkstemp: an unpredictable name created O_EXCL with mode 0600 in the
-   * destination directory itself, so the final rename stays on one
-   * filesystem and is atomic. */
+   * destination directory itself, so the final rename (or, in
+   * install-if-missing mode, link) stays on one filesystem and is
+   * atomic. */
   fd = mkstemp(tmp);
   if(fd < 0) {
     snprintf(err, sizeof(err), "Cannot create temporary update file: %s",
@@ -1643,10 +1901,12 @@ worker(void *unused) {
   }
   has_tmp = 1;
 
-  /* Cross-check fixed-repo GitHub metadata before downloading any
-   * payload bytes: its asset digest must equal the caller-supplied
-   * digest (fail closed otherwise, previous payload untouched). */
-  {
+  /* Manual mode: cross-check fixed-repo GitHub metadata before
+   * downloading any payload bytes: its asset digest must equal the
+   * caller-supplied digest (fail closed otherwise, previous payload
+   * untouched).  Latest/install-if-missing already fetched and
+   * validated their metadata above, before any file was created. */
+  if(mode == UPDATE_MODE_MANUAL) {
     release_asset_meta_t release_meta;
 
     memset(&release_meta, 0, sizeof(release_meta));
@@ -1744,6 +2004,145 @@ worker(void *unused) {
     goto finish;
   }
   fd = -1;
+
+  /* Install-if-missing commit: never replace anything.  link() is
+   * the atomic no-replace commit (EEXIST if any entry appeared at
+   * dest in the meantime); everything after it is driven to a proven
+   * state (verified+flushed, rolled back to "absent" by unlinking
+   * the just-linked name, or explicitly "unverified"), and the
+   * restart binding is made only at the very end. */
+  if(if_missing) {
+    struct stat pre_st;
+    int         pre_errno;
+
+    if(was_cancelled()) {
+      snprintf(err, sizeof(err), "Update cancelled");
+      goto finish;
+    }
+    if(lstat(dest, &pre_st) == 0) {
+      snprintf(err, sizeof(err),
+               "Refusing to install running version %s: eboot.elf "
+               "already present; existing payload not replaced",
+               version);
+      goto finish;
+    }
+    pre_errno = errno;
+    if(pre_errno != ENOENT) {
+      snprintf(err, sizeof(err), "Cannot stat installed payload: %s",
+               strerror(pre_errno));
+      goto finish;
+    }
+    /* A stale dotfile backup from an earlier attempt is not the
+     * installed payload; drop it best-effort (the directory flushes
+     * below make the removal durable together with this install). */
+    (void)commit_unlink(backup, FAULT_NONE);
+    if(commit_link(tmp, dest, FAULT_LINK_INSTALL) != 0) {
+      int e = errno;
+
+      if(e == EEXIST) {
+        snprintf(err, sizeof(err),
+                 "Refusing to install running version %s: eboot.elf "
+                 "appeared during install; existing payload not "
+                 "replaced",
+                 version);
+      } else {
+        snprintf(err, sizeof(err),
+                 "Cannot install running version %s without replacing "
+                 "an existing payload: %s; no payload installed",
+                 version, strerror(e));
+      }
+      goto finish; /* finish removes the staged name; dest untouched */
+    }
+    /* dest now names the staged inode.  From here a failure rolls
+     * back by unlinking dest (back to the prior "absent" state); the
+     * staged name is removed by finish, or explicitly below. */
+    if(commit_fsync_dir(dirfd, FAULT_DIRFSYNC_INSTALL) != 0) {
+      int  e = errno;
+      char rb_err[256] = "";
+
+      if(rollback_install(dirfd, dest, backup, 0, &backup_present, rb_err,
+                          sizeof(rb_err)) != 0) {
+        snprintf(err, sizeof(err),
+                 "Linked running payload but its durability is unknown "
+                 "(%s) and rollback failed (%.100s); do not restart",
+                 strerror(e), rb_err);
+        outcome = UPDATE_OUT_UNKNOWN;
+        goto finish;
+      }
+      snprintf(err, sizeof(err),
+               "Cannot commit update directory: %s; no payload installed",
+               strerror(e));
+      goto finish;
+    }
+    if(commit_unlink(tmp, FAULT_NONE) != 0 && errno != ENOENT) {
+      int  e = errno;
+      char rb_err[256] = "";
+
+      if(rollback_install(dirfd, dest, backup, 0, &backup_present, rb_err,
+                          sizeof(rb_err)) != 0) {
+        snprintf(err, sizeof(err),
+                 "Linked running payload but removing its staging name "
+                 "failed (%s) and rollback failed (%.100s); durability "
+                 "unknown; do not restart",
+                 strerror(e), rb_err);
+        outcome = UPDATE_OUT_UNKNOWN;
+        goto finish;
+      }
+      snprintf(err, sizeof(err),
+               "Cannot remove staging file after linking running "
+               "payload: %s; no payload installed",
+               strerror(e));
+      goto finish;
+    }
+    has_tmp = 0; /* the staging name is gone; dest is the only name */
+    if(commit_fsync_dir(dirfd, FAULT_DIRFSYNC_INSTALL) != 0) {
+      int  e = errno;
+      char rb_err[256] = "";
+
+      if(rollback_install(dirfd, dest, backup, 0, &backup_present, rb_err,
+                          sizeof(rb_err)) != 0) {
+        snprintf(err, sizeof(err),
+                 "Linked running payload but its durability is unknown "
+                 "(%s) and rollback failed (%.100s); do not restart",
+                 strerror(e), rb_err);
+        outcome = UPDATE_OUT_UNKNOWN;
+        goto finish;
+      }
+      snprintf(err, sizeof(err),
+               "Cannot commit update directory: %s; no payload installed",
+               strerror(e));
+      goto finish;
+    }
+    {
+      char verr[256] = "";
+
+      if(verify_installed_file(dest, payload_dev, payload_ino, payload_size,
+                               sha, verr, sizeof(verr)) != 0) {
+        char rb_err[256] = "";
+
+        if(rollback_install(dirfd, dest, backup, 0, &backup_present, rb_err,
+                            sizeof(rb_err)) != 0) {
+          snprintf(err, sizeof(err),
+                   "Installed running payload failed verification "
+                   "(%.50s) and rollback failed (%.50s); durability "
+                   "unknown; do not restart",
+                   verr, rb_err);
+          outcome = UPDATE_OUT_UNKNOWN;
+          goto finish;
+        }
+        snprintf(err, sizeof(err),
+                 "Installed running payload failed verification and was "
+                 "rolled back: %.140s; no payload installed",
+                 verr);
+        goto finish;
+      }
+    }
+    bind_artifact(dest, version, sha, github_sha, payload_size, payload_dev,
+                  payload_ino);
+    err[0]  = '\0';
+    outcome = UPDATE_OUT_DONE;
+    goto finish;
+  }
 
   /* Commit phase.  Everything before the install rename leaves the
    * installed payload untouched; the rename is the point of no
@@ -1867,14 +2266,20 @@ finish:
     close(dirfd);
   }
   pthread_mutex_lock(&lock);
-  status.state = outcome == UPDATE_OUT_DONE    ? "done"
-                 : outcome == UPDATE_OUT_UNKNOWN ? "unverified"
-                                                 : "error";
+  status.state = outcome == UPDATE_OUT_DONE     ? "done"
+                 : outcome == UPDATE_OUT_UNKNOWN  ? "unverified"
+                 : outcome == UPDATE_OUT_UP_TO_DATE ? "up-to-date"
+                                                    : "error";
   /* On "done" this copies a cleanup warning when there is one and the
-   * empty string otherwise; on the other outcomes it is the reason. */
+   * empty string otherwise; on the other outcomes it is the reason
+   * (for "up-to-date", the "Already up to date: ..." message). */
   snprintf(status.error, sizeof(status.error), "%s",
            err[0] ? err : (outcome == UPDATE_OUT_DONE ? "" : "Update failed"));
-  backup_retained = backup_present;
+  /* An up-to-date check touched no backup, so leave the retained flag
+   * (and any stale backup it describes) exactly as it was. */
+  if(outcome != UPDATE_OUT_UP_TO_DATE) {
+    backup_retained = backup_present;
+  }
   memset(&request, 0, sizeof(request));
   status.busy = 0;
   pthread_cond_broadcast(&finished);
@@ -1886,12 +2291,15 @@ finish:
 /* public API                                                          */
 /* ------------------------------------------------------------------ */
 
+static int start_update_worker(int mode, const char *canonical,
+                               const char *sha_norm, const char *url,
+                               char *err, size_t errlen);
+
 int
 update_start(const char *version, const char *sha, char *err, size_t errlen) {
   semver_t    want, current;
   char        canonical[24], sha_norm[65], url[UPDATE_URL_MAX];
   char        dummy[24];
-  pthread_t   thread;
 
   /* Parse the running version with the same strict parser; a build
    * whose own version does not parse must fail closed, not guess. */
@@ -1919,6 +2327,19 @@ update_start(const char *version, const char *sha, char *err, size_t errlen) {
     set_err(err, errlen, "Update URL is unavailable");
     return -1;
   }
+  return start_update_worker(UPDATE_MODE_MANUAL, canonical, sha_norm, url, err,
+                             errlen);
+}
+
+/* Shared worker launch for all entry points.  Callers have already
+ * validated their inputs (so a rejected start disturbs no status);
+ * canonical/sha_norm/url are NULL in latest mode, where the worker
+ * derives them from the fixed /releases/latest metadata, and the
+ * running version in install-if-missing mode. */
+static int
+start_update_worker(int mode, const char *canonical, const char *sha_norm,
+                    const char *url, char *err, size_t errlen) {
+  pthread_t thread;
 
   pthread_mutex_lock(&lock);
   if(status.busy) {
@@ -1926,18 +2347,22 @@ update_start(const char *version, const char *sha, char *err, size_t errlen) {
     set_err(err, errlen, "An update is already running");
     return -2;
   }
-  snprintf(request.version, sizeof(request.version), "%s", canonical);
-  snprintf(request.sha256, sizeof(request.sha256), "%s", sha_norm);
-  snprintf(request.url, sizeof(request.url), "%s", url);
+  request.mode = mode;
+  snprintf(request.version, sizeof(request.version), "%s",
+           canonical ? canonical : "");
+  snprintf(request.sha256, sizeof(request.sha256), "%s",
+           sha_norm ? sha_norm : "");
+  snprintf(request.url, sizeof(request.url), "%s", url ? url : "");
   /* The restart binding is deliberately not cleared here: until a new
    * payload actually replaces eboot.elf, the previously verified
    * artifact is still exactly what is installed.  The worker drops
-   * and remakes it at the rename; see update.h. */
-  snprintf(status.version, sizeof(status.version), "%s", canonical);
+   * and remakes it at the commit; see update.h. */
+  snprintf(status.version, sizeof(status.version), "%s",
+           canonical ? canonical : "");
   status.error[0] = '\0';
   status.bytes    = 0;
   status.total    = 0;
-  status.state    = "installing";
+  status.state    = mode != UPDATE_MODE_MANUAL ? "checking" : "installing";
   status.busy     = 1;
   cancelled       = 0;
   if(pthread_create(&thread, NULL, worker, NULL) != 0) {
@@ -1954,6 +2379,74 @@ update_start(const char *version, const char *sha, char *err, size_t errlen) {
   pthread_detach(thread);
   pthread_mutex_unlock(&lock);
   return 0;
+}
+
+int
+update_start_latest(char *err, size_t errlen) {
+  semver_t current;
+  char     dummy[24], seam_url[UPDATE_URL_MAX];
+
+  /* Same fail-closed running-version check as update_start(), plus
+   * the host-test URL seam check build_url() would apply to the
+   * payload URL the worker builds from the discovered tag.  Which
+   * release is latest is only known inside the worker. */
+  dummy[0] = '\0';
+  if(parse_semver(ETCHER_VERSION, &current, dummy) != 0) {
+    set_err(err, errlen, "Running PS5 USB ISO Manager version is invalid");
+    return -1;
+  }
+  (void)current;
+  if(mock_url_override(seam_url, sizeof(seam_url)) < 0) {
+    set_err(err, errlen, "Update URL is unavailable");
+    return -1;
+  }
+  return start_update_worker(UPDATE_MODE_LATEST, NULL, NULL, NULL, err,
+                             errlen);
+}
+
+int
+update_install_running_if_missing(char *err, size_t errlen) {
+  semver_t    current;
+  char        canonical[24], seam_url[UPDATE_URL_MAX];
+  char        dir[UPDATE_DIR_MAX], dest[UPDATE_PATH_MAX];
+  struct stat st;
+  int         e;
+
+  /* The installed artifact must be exactly the running release, so
+   * its version has to parse strictly (fail closed, like the other
+   * entry points), and the payload URL seam must be acceptable. */
+  if(parse_semver(ETCHER_VERSION, &current, canonical) != 0) {
+    set_err(err, errlen, "Running PS5 USB ISO Manager version is invalid");
+    return -1;
+  }
+  (void)current;
+  if(mock_url_override(seam_url, sizeof(seam_url)) < 0) {
+    set_err(err, errlen, "Update URL is unavailable");
+    return -1;
+  }
+  /* Up-front refusal only (the worker re-checks, and its atomic
+   * link() commit is the real guarantee): if anything already sits
+   * at eboot.elf, do not even start -- and leave status untouched. */
+  if(install_dir(dir, sizeof(dir)) != 0 ||
+     snprintf(dest, sizeof(dest), "%s/eboot.elf", dir) >= (int)sizeof(dest)) {
+    set_err(err, errlen, "Update directory path is too long");
+    return -1;
+  }
+  if(lstat(dest, &st) == 0) {
+    set_err(err, errlen,
+            "eboot.elf already present; refusing to replace installed "
+            "payload");
+    return -1;
+  }
+  e = errno;
+  if(e != ENOENT) {
+    if(err && errlen) {
+      snprintf(err, errlen, "Cannot stat installed payload: %s", strerror(e));
+    }
+    return -1;
+  }
+  return start_update_worker(UPDATE_MODE_RUNNING_IF_MISSING, canonical, NULL,
+                             NULL, err, errlen);
 }
 
 void

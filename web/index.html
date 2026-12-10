@@ -36,7 +36,7 @@
       <div id="images" class="list"></div>
       <div id="images-empty" class="empty">
         No images found. Put an <b>.iso</b>, <b>.img</b> or <b>.pup</b> on a USB
-        stick or in <span class="mono">/data</span> on the console, or download one below.
+        stick or in <span class="mono">/data/PS5ISOManagerDownloads</span>, or download one below.
       </div>
       <details class="download" open>
         <summary>Download an image</summary>
@@ -108,7 +108,7 @@
     <label class="opt">
       <input id="pc-recovery-preset" type="checkbox" disabled>
       <span>Clean Linux recovery USB</span>
-      <em class="hint">Requires the publisher’s SHA-256. Wipes the entire USB, preserves the boot image’s layout and IDs, and verifies the result.</em>
+      <em class="hint">Wipes the entire USB and verifies the installer without changing its layout or IDs. Listed Bluefin images use their built-in checksum.</em>
     </label>
     <fieldset id="custom-flash-options" class="custom-flash-options" aria-label="Custom flash options">
     <label class="opt"><input type="checkbox" id="opt-verify" checked>
@@ -170,20 +170,10 @@
   <details class="card download">
     <summary>Payload updates</summary>
     <p id="update-current" class="hint"></p>
-    <p class="hint">Open the <a href="https://github.com/boxtilzz/PS5-usb-iso-manager/releases"
-      target="_blank" rel="noopener noreferrer">official GitHub releases</a> and copy the
-      new tag and the published <code>ps5_iso_manager.elf</code> SHA-256.</p>
+    <p class="hint">The app checks for the latest release, downloads it and restarts if your loader is available.</p>
     <form id="update-form">
-      <label>Release tag
-        <input id="update-version" type="text" required maxlength="23"
-               placeholder="vX.Y.Z" spellcheck="false" autocomplete="off">
-      </label>
-      <label>ELF SHA-256
-        <input id="update-sha" type="text" required maxlength="64"
-               pattern="[0-9a-fA-F]{64}" spellcheck="false" autocomplete="off">
-      </label>
       <div class="diag-actions">
-        <button id="update-install" class="btn small" disabled>Install update</button>
+        <button id="update-install" class="btn small" disabled>Update to latest</button>
         <button id="update-restart" type="button" class="btn small" hidden>Restart via elfldr</button>
         <button id="update-stop" type="button" class="btn small" hidden>Stop for manual relaunch</button>
       </div>

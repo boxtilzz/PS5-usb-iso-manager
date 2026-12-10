@@ -6,6 +6,14 @@
 
 #define DOWNLOAD_MAX_URL 4096
 #define DOWNLOAD_MAX_NAME 128
+/* PS5 download root: a single directory level under /data.  /data is
+ * writable by the payload (the updater and flash staging use it the
+ * same way), the directory is created with plain mkdir() once the
+ * real filesystem root has been switched to, and scan.c scans /data
+ * recursively (depth-limited, dot-entries skipped) as well as listing
+ * this directory explicitly, so published images are discoverable.
+ * Staging happens in a .download-* subdirectory here and is published
+ * without overwriting (see publish_staged() in download.c). */
 #define DOWNLOAD_PS5_DIR "/data/PS5ISOManagerDownloads"
 
 /* Built-in pinned presets (table in download.c).

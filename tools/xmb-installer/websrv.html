@@ -24,12 +24,16 @@
         let ok = false;
 
         // Prefer the canonical installed copy so that in-app payload
-        // updates apply to tile launches automatically.
+        // updates apply to tile launches automatically.  This is the
+        // only copy a manager-first-launch tile writes (the manager
+        // refuses to register a tile without it, because argv[0] of
+        // a loader-sent ELF is not a persistent file).
         try {
           ok = await deploy('file:///data/homebrew/PS5ISOManager/eboot.elf');
         } catch (error) {
         }
-        // Fall back to the copy embedded by the tile installer.
+        // Fall back to the copy embedded by the standalone tile
+        // installer (install-xmb.elf), if that installer wrote one.
         if (!ok) {
           try {
             ok = await deploy('file:///user/app/ISOM00001/payload.elf');
@@ -43,7 +47,9 @@
             'the console. If it does not, use the address in its startup notification.';
         } else {
           msg.textContent =
-            'Could not start PS5 USB ISO Manager. Make sure the ' +
+            'Could not start PS5 USB ISO Manager. Tried ' +
+            '/data/homebrew/PS5ISOManager/eboot.elf and ' +
+            '/user/app/ISOM00001/payload.elf. Make sure the ' +
             'jailbreak stack is running (ELF loader and websrv on ' +
             'port 8080), then try again — or reinstall the homebrew ' +
             'package into /data/homebrew/PS5ISOManager.';

@@ -4,25 +4,30 @@
  */
 #pragma once
 
+#include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 
-/* PS5/FreeBSD 11 statfs name fields are only MNAMELEN (88) / MFSNAMELEN
- * (16) bytes - not the 1024-byte _MNAMELEN of newer ABIs.  The
- * destinations below are deliberately larger than the kernel fields
- * so a valid kernel name is never rejected for destination size; a
- * name that does not fit here (or is unterminated in the kernel
- * field) rejects the whole snapshot fail-closed. */
+/* PS5/FreeBSD 11 uses MNAMELEN (88) and MFSNAMELEN (16). Keep the
+ * larger host destination for Linux paths without inflating thousands
+ * of PS5 mount entries. */
+#ifdef __PROSPERO__
+#define PLATFORM_MOUNT_FIELD_MAX 88
+#define PLATFORM_MOUNT_TYPE_MAX 16
+#else
 #define PLATFORM_MOUNT_FIELD_MAX 1024
+#define PLATFORM_MOUNT_TYPE_MAX 64
+#endif
 
 typedef struct {
   char source[PLATFORM_MOUNT_FIELD_MAX];
   char mountpoint[PLATFORM_MOUNT_FIELD_MAX];
-  char fstype[64];
+  char fstype[PLATFORM_MOUNT_TYPE_MAX];
 } mount_info_t;
 
 /* The single allowed-USB-mountpoint policy, shared by scan.c
@@ -87,6 +92,38 @@ int platform_list_mounts(mount_info_t *out, int max);
  * platform_list_mounts. */
 int platform_list_mounts_ex(mount_info_t *out, int max, char *err,
                             size_t errlen);
+
+#define PLATFORM_MOUNT_LIMIT 8192
+
+/* Obtain one complete snapshot. EOVERFLOW means the caller's buffer
+ * was too small, so retry with more entries. Other errors fail closed. */
+static inline mount_info_t *
+platform_read_mounts(int *count, char *err, size_t errlen) {
+  *count = -1;
+  for(int cap = 256; cap <= PLATFORM_MOUNT_LIMIT; cap *= 2) {
+    mount_info_t *mounts = malloc((size_t)cap * sizeof(*mounts));
+    if(!mounts) {
+      if(err && errlen) {
+        snprintf(err, errlen, "Not enough memory for the mount table");
+      }
+      errno = ENOMEM;
+      return NULL;
+    }
+    int n = platform_list_mounts_ex(mounts, cap, err, errlen);
+    if(n >= 0) {
+      *count = n;
+      return mounts;
+    }
+    int failure = errno;
+    free(mounts);
+    if(failure != EOVERFLOW || cap == PLATFORM_MOUNT_LIMIT) {
+      errno = failure;
+      return NULL;
+    }
+  }
+  return NULL;
+}
+
 int platform_list_disks(char names[][16], int max);
 int platform_disk_path(const char *name, char *out, size_t outsz);
 
@@ -153,6 +190,41 @@ void platform_log(const char *msg);
  * scoped to this call only.  Returns 0 on success, -1 on failure.  The
  * host build is headless: it launches nothing and always returns -1. */
 int platform_open_browser(const char *url);
+
+/* Home-screen (XMB) tile, single-title AppInstUtil registration (see
+ * tools/xmb-installer/tile_install.h for the mechanism and limits).
+ * PS5: requires the canonical installed eboot
+ * (PLATFORM_ETCHER_INSTALLED_PATH below) to exist as a plausible ELF
+ * by registration time (or installs the verified running release
+ * there first, below) - a tile pointing at argv[0] would be dead
+ * after Quit because loaders do not reliably back argv[0] by a real
+ * file - then registers title ISOM00001 exactly once via the
+ * documented single-title call.
+ * Idempotent (already-registered is a no-op), never unregisters or
+ * overwrites an existing title/file, changes no credentials, and is
+ * meant to be called in the background: main() runs it on a detached
+ * thread after the listeners are bound so it can neither delay nor
+ * fail startup.  When the canonical eboot is absent (proven ENOENT)
+ * the PS5 implementation first asks the updater, via
+ * update_install_running_if_missing(), to fetch + metadata-verify
+ * the exact running release into that path (accepted/already-running
+ * are polled via update_status() to a bounded terminal outcome; no
+ * second job is ever started) and registers the tile only once a
+ * plausible canonical ELF is actually present afterwards.  Returns
+ * PLATFORM_XMB_TILE_INSTALLED (registered by this call, verified in
+ * appmeta), PLATFORM_XMB_TILE_ALREADY (registered previously,
+ * nothing changed), PLATFORM_XMB_TILE_PENDING (submitted, appmeta
+ * not yet visible), or -1 with err holding the exact failure
+ * (failing call/path/errno/SCE code/update state).  Host build:
+ * always -1, "PS5 only" (main() does not call it there). */
+#define PLATFORM_XMB_TILE_INSTALLED 0
+#define PLATFORM_XMB_TILE_ALREADY   1
+/* Registration submitted successfully but appmeta was not visible
+ * within the bounded verification poll: submitted, NOT verified
+ * installed.  The next launch verifies via the already-registered
+ * check; callers must not report this as installed. */
+#define PLATFORM_XMB_TILE_PENDING   2
+int platform_install_xmb_tile(char *err, size_t errlen);
 
 /* Fixed self-restart target: the installed homebrew eboot and the
  * ps5-payload-elfldr socket-server port (see PLATFORM_ELFLDR_PORT). */

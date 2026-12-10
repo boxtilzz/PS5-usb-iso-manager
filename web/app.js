@@ -590,7 +590,9 @@ function renderUpdate(st) {
 
   var text = "";
   if (job.busy) {
-    text = "Downloading and verifying " + job.version + "…";
+    text = job.version ? "Downloading and verifying " + job.version + "…" : "Checking for the latest release…";
+  } else if (job.state === "up-to-date") {
+    text = job.error || "You already have the latest release.";
   } else if (job.state === "unverified") {
     text = "Install durability could not be confirmed. Restart is disabled. " + job.error;
     if (job.backup_retained) text += " The previous ELF is retained for recovery.";
@@ -607,18 +609,24 @@ function renderUpdate(st) {
     if (job.error) text += " " + job.error;
   }
   $("update-status").textContent = text;
+  if (S.restartAfterUpdate && S.restartAfterUpdate === job.request_id &&
+      !job.busy && job.state !== "idle") {
+    S.restartAfterUpdate = false;
+    if (job.state === "done" && job.can_restart && !st.view_only) {
+      stopForUpdate(true);
+    }
+  }
 }
 
 function installUpdate(event) {
   event.preventDefault();
   $("update-error").textContent = "";
   $("update-install").disabled = true;
-  api("/api/update", {
-    version: $("update-version").value.trim(),
-    sha256: $("update-sha").value.trim()
-  }).then(function (r) {
+  return api("/api/update/latest", {}).then(function (r) {
     if (r.status !== 202) {
       $("update-error").textContent = r.json.error || "Could not install update.";
+    } else {
+      S.restartAfterUpdate = r.json.request_id;
     }
     poll();
   }).catch(function () {
@@ -727,7 +735,8 @@ function loadDiag() {
         + (scan && scan.mount_reason ? " " + scan.mount_reason : "");
     } else if (drives.length === 1) {
       summary.textContent = drives[0].path + ": " + drives[0].diagnosis_label
-        + " · " + (drives[0].size_known ? fmtBytes(drives[0].size) : "size unknown");
+        + " · " + (drives[0].size_known ? fmtBytes(drives[0].size) : "size unknown")
+        + " · " + r.json.mount_count + " mounts checked";
     } else {
       summary.textContent = drives.length ? drives.length + " USB drives detected." : "No USB drive detected.";
     }

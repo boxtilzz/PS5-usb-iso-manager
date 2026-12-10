@@ -20,15 +20,16 @@ BUILD := build
 ELF   := ps5_iso_manager.elf
 
 SRCS := main.c api.c http.c flash.c image.c fat32.c scan.c log.c util.c sha256.c \
-        platform_ps5.c download.c download_http.c update.c
+        platform_ps5.c download.c download_http.c download_range.c update.c
 
-CFLAGS := -O2 -g -Wall -Wextra -Isrc -I$(BUILD)
+CFLAGS := -O2 -g -Wall -Wextra -Isrc -I$(BUILD) -Itools/xmb-installer
 SRCS += download_torrent.c
 CFLAGS += -DETCHER_TORRENT
-OBJS := $(addprefix $(BUILD)/,$(SRCS:.c=.o)) $(BUILD)/web_assets.o
+OBJS := $(addprefix $(BUILD)/,$(SRCS:.c=.o)) $(BUILD)/web_assets.o \
+        $(BUILD)/tile_install.o $(BUILD)/tile_assets.o
 
 include download_http.mk
-LDLIBS += -lSceSystemService -lSceUserService
+LDLIBS += -lSceSystemService -lSceUserService -lSceAppInstUtil -lSceIpmi
 ifeq ($(DOWNLOAD_HTTP_BACKEND),curl)
 CFLAGS += $(DOWNLOAD_HTTP_PS5_CURL_CFLAGS)
 LDLIBS += $(DOWNLOAD_HTTP_PS5_CURL_LDLIBS)
@@ -52,6 +53,15 @@ $(BUILD)/web_assets.c $(BUILD)/web_assets.h &: tools/embed.py $(wildcard web/*.h
 
 $(BUILD)/web_assets.o: $(BUILD)/web_assets.c $(BUILD)/web_assets.h
 	$(CC) $(CFLAGS) -MMD -MP -c -o $@ $<
+
+# Home-screen tile: shared registration logic + embedded assets
+# (param.json / icon0.png / websrv.html).  tile_assets.S incbin paths
+# are repository-root relative, like the standalone installer's.
+$(BUILD)/tile_install.o: tools/xmb-installer/tile_install.c tools/xmb-installer/tile_install.h | $(BUILD)
+	$(CC) $(CFLAGS) -MMD -MP -c -o $@ $<
+
+$(BUILD)/tile_assets.o: tools/xmb-installer/tile_assets.S tools/xmb-installer/param.json tools/xmb-installer/websrv.html tools/xmb-installer/websrv-legacy-v0.2.2.html sce_sys/icon0.png | $(BUILD)
+	$(CC) $(CFLAGS) -c -o $@ $<
 
 $(BUILD)/%.o: src/%.c | $(BUILD)
 	$(CC) $(CFLAGS) -MMD -MP -c -o $@ $<

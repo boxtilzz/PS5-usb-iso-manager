@@ -16,7 +16,7 @@ PS5_SDK ?= /opt/ps5-payload-sdk
 PS5_CC  := $(PS5_SDK)/bin/prospero-clang
 BUILD   := build-torrent
 
-HOST_CFLAGS := -O2 -g -Wall -Wextra -Wno-unused-parameter -D_GNU_SOURCE -Isrc
+HOST_CFLAGS := -O2 -g -Wall -Wextra -Wno-unused-parameter -pthread -D_GNU_SOURCE -Isrc
 PS5_CFLAGS  := -O2 -g -Wall -Wextra -Wno-unused-parameter -Isrc
 
 .PHONY: all check ps5 clean

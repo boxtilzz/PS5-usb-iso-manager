@@ -152,6 +152,65 @@ set_fake_mounts(const char *content) {
   }
 }
 
+static int fixture_write_error, fixture_unmounts;
+
+int __real_platform_open_media(const char *, int, int *, platform_media_info_t *);
+int __real_platform_unmount(const char *);
+
+int
+__wrap_platform_open_media(const char *path, int writable, int *fd,
+                           platform_media_info_t *info) {
+  if(writable && fixture_write_error) {
+    return -fixture_write_error;
+  }
+  return __real_platform_open_media(path, writable, fd, info);
+}
+
+int
+__wrap_platform_unmount(const char *path) {
+  int rc = __real_platform_unmount(path);
+  if(!rc && fixture_write_error && !strcmp(path, "/mnt/usb0")) {
+    fixture_unmounts++;
+    if(fixture_write_error == EBUSY) {
+      fixture_write_error = 0;
+      set_fake_mounts("");
+    }
+  }
+  return rc;
+}
+
+static void
+test_busy_usb_retry(flash_job_t *job) {
+  char path[640], err[256];
+  flash_snapshot_t result;
+  dev_path("da6", path, sizeof(path));
+  check(write_file(path, 'Q', 2 * 1024 * 1024) == 0, "busy USB fixture initialized");
+  set_fake_mounts("/dev/da6p1 /mnt/usb0 msdosfs rw 0 0\n");
+  fixture_unmounts = 0;
+  fixture_write_error = EROFS;
+  int rc = flash_start(job, FJ_MODE_RESET, "", path, 1, 0, 0, 0, 1,
+                       IMAGE_UUID_KEEP, NULL, NULL, "RESET da6", err, sizeof(err));
+  check(rc == 0, "read-only USB recovery request passed initial preview");
+  flash_wait(job);
+  flash_snapshot(job, &result);
+  check(result.state == FJ_ERROR && !result.target_may_be_modified &&
+        fixture_unmounts == 0 && file_all_byte(path, 'Q'),
+        "write-protected USB remained untouched");
+
+  fixture_write_error = EBUSY;
+  rc = flash_start(job, FJ_MODE_RESET, "", path, 1, 0, 0, 0, 1,
+                   IMAGE_UUID_KEEP, NULL, NULL, "RESET da6", err, sizeof(err));
+  check(rc == 0, "busy USB recovery request accepted");
+  flash_wait(job);
+  flash_snapshot(job, &result);
+  check(result.state == FJ_DONE && result.target_may_be_modified &&
+        fixture_unmounts == 1 && !file_all_byte(path, 'Q'),
+        "ordinary USB volume unmounted and retry recovered the disk");
+  fixture_write_error = 0;
+  set_fake_mounts("");
+  unlink(path);
+}
+
 static int
 start_flash(flash_job_t *job, int mode, const char *source,
             const char *device, int fill, int overwrite, char *err,
@@ -214,7 +273,7 @@ test_mount_enumeration(void) {
     FILE *f = fopen(mounts_file, "w");
     check(f != NULL, "created oversized fake mounts file");
     if(f) {
-      for(int i = 0; i < 300; i++) {
+      for(int i = 0; i <= PLATFORM_MOUNT_LIMIT; i++) {
         fprintf(f, "tmpfs /mnt/x%d tmpfs rw 0 0\n", i);
       }
       fclose(f);
@@ -1174,6 +1233,7 @@ main(void) {
   test_mount_enumeration();
   test_pinned_descriptor();
   test_unmount_failure(&job);
+  test_busy_usb_retry(&job);
   test_source_on_target_fd(&job);
   test_target_replacement(&job);
   test_protected_mount_during_hash(&job);

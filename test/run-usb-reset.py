@@ -529,7 +529,11 @@ def main():
     targets = (da0, da1, da2, da3, da4, da5, da6)
     fake_mounts = sb / "fake-mounts"
     # da1 is a system/extended-storage disk: mounted outside /mnt/usbN.
-    fake_mounts.write_text("/dev/da1s1 /data ext4 rw 0 0\n")
+    # The console that reported the recovery bug had 1,105 mounts. A
+    # protected target at the very end must still be detected.
+    fake_mounts.write_text(
+        "".join(f"tmpfs /system/fixture{i} tmpfs rw 0 0\n" for i in range(1104))
+        + "/dev/da1s1 /data ext4 rw 0 0\n")
     print("sandbox: %s" % sb)
     check("targets are sandbox regular daN files (no real hardware, "
           "paths fit the API device field)",
@@ -709,6 +713,11 @@ def main():
 
         print("=== corrupt partition metadata: diagnose and recover ===")
         code, diag, raw = api("GET", "/api/diag")
+        check("all 1,105 mounts were checked, including the protected tail entry",
+              code == 200 and diag.get("mount_count") == 1105
+              and diag.get("mounts_known") is True
+              and any(m.get("source") == "/dev/da1s1" for m in diag.get("mounts", [])),
+              raw[:400])
         d5 = by_name(diag.get("disks") if diag else [], "da5")
         check("corrupt GPT is diagnosed separately and eligible for recovery",
               code == 200 and d5 and d5.get("diagnosis") == "metadata_corrupt"

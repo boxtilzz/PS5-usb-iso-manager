@@ -17,6 +17,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -441,12 +442,84 @@ handle_existing_instance(int port, probe_kind_t kind,
   return 0;
 }
 
+/* ------------------------------------------------------------------ */
+/* Home-screen tile: default first-launch attempt                      */
+/* ------------------------------------------------------------------ */
+/* Runs on a detached thread after the listeners are bound and the
+ * browser launch has been requested, so tile registration can
+ * neither delay startup nor fail it: the manager always serves.
+ * platform_install_xmb_tile() is idempotent, so on every launch
+ * after the first successful registration this is a couple of stats
+ * and a log line.  A duplicate launch (handle_existing_instance)
+ * never reaches this: the running copy already made its attempt.
+ * Outcomes are reported exactly: installed/failed are notified on
+ * screen (the notification buffer is far larger than the 300-byte
+ * log line) and always logged for Diagnostics. */
+static void *
+xmb_tile_thread(void *unused) {
+  char note[1024];
+  char err[640] = "";
+  int  rc;
+
+  (void)unused;
+  rc = platform_install_xmb_tile(err, sizeof(err));
+  if(rc == PLATFORM_XMB_TILE_INSTALLED) {
+    log_msg("home-screen tile: %s", err[0] ? err : "installed");
+    platform_notify("PS5 USB ISO Manager: home-screen icon added\n"
+                    "Return to the PS5 home screen to use it. The tile "
+                    "needs websrv (port 8080) and an ELF loader "
+                    "running, and launches the installed manager at "
+                    "/data/homebrew/PS5ISOManager/eboot.elf.");
+  } else if(rc == PLATFORM_XMB_TILE_ALREADY) {
+    log_msg("home-screen tile: %s", err[0] ? err : "already installed");
+  } else if(rc == PLATFORM_XMB_TILE_PENDING) {
+    /* Submitted but not verified: say exactly that.  A later launch
+     * verifies via the appmeta check (or retries registration on
+     * the identical files if the submission never landed). */
+    log_msg("home-screen tile: %s", err[0] ? err : "pending");
+    snprintf(note, sizeof(note),
+             "PS5 USB ISO Manager: home-screen icon submitted\n"
+             "Registration was accepted but not yet verified on the "
+             "home screen. %s\n"
+             "Relaunch the manager later to verify it.",
+             err[0] ? err : "Verification pending.");
+    platform_notify(note);
+  } else {
+    log_msg("home-screen tile not installed: %s",
+            err[0] ? err : "unknown error");
+    snprintf(note, sizeof(note),
+             "PS5 USB ISO Manager: home-screen icon not added\n"
+             "%s\n"
+             "The manager is running normally without it.",
+             err[0] ? err : "platform_install_xmb_tile failed without "
+                            "a reason");
+    platform_notify(note);
+  }
+  return NULL;
+}
+
+static void
+start_xmb_tile_thread(void) {
+  pthread_t thread;
+  int       rc = pthread_create(&thread, NULL, xmb_tile_thread, NULL);
+
+  if(rc != 0) {
+    log_msg("home-screen tile: could not start the background "
+            "installer thread (error %d); manager continues without "
+            "a tile attempt this launch",
+            rc);
+    return;
+  }
+  pthread_detach(thread);
+}
+
 static void
 usage(void) {
   fprintf(stderr,
           "PS5 USB ISO Manager " ETCHER_VERSION "\n"
           "usage: ps5_iso_manager [--port N] [--key HEX] [--bind localhost] "
-          "[--view-port N --view-key HEX] [--no-browser]\n"
+          "[--view-port N --view-key HEX] [--no-browser] "
+          "[--no-xmb-tile]\n"
           "\n"
           "Serves a web UI and flashes images / builds PS5\n"
           "recovery USB sticks on a jailbroken console.\n"
@@ -487,7 +560,27 @@ usage(void) {
           "All API calls require the per-run key shown in the startup\n"
           "notification unless --key provides a fixed one. The key is\n"
           "accepted only in the X-UsbIsoKey header (never in the URL\n"
-          "or request body); static UI assets are served without it.\n");
+          "or request body); static UI assets are served without it.\n"
+          "\n"
+          "On a PS5, a successful first start also tries - in the\n"
+          "background, never blocking or failing startup - to add the\n"
+          "PS5 home-screen tile (title ISOM00001) through the SDK's\n"
+          "single-title AppInstUtil registration. It is idempotent\n"
+          "(already-registered is a no-op), never unregisters or\n"
+          "overwrites an existing title, and requires the canonical\n"
+          "installed eboot at /data/homebrew/PS5ISOManager/eboot.elf\n"
+          "because the tile relaunches that file after Quit. If that\n"
+          "file is absent, the background attempt first installs the\n"
+          "exact running official release there through the verified\n"
+          "update path (only if still absent, never replacing a file)\n"
+          "and registers only once it is present; every outcome\n"
+          "(installed / already present / submitted-but-unverified /\n"
+          "exact failure reason) is notified and logged. Pass\n"
+          "--no-xmb-tile to skip the attempt entirely. The\n"
+          "flag is not forwarded by a self-restart handoff; a\n"
+          "restarted copy simply finds the tile already registered.\n"
+          "Using the tile still requires websrv (port 8080) and an ELF\n"
+          "loader running on the console.\n");
 }
 
 static int
@@ -512,6 +605,7 @@ main(int argc, char **argv) {
   int  effective_view_port = 0;
   int  loopback = 1; /* control is loopback-only; kept for restart args */
   int  no_browser = 0;
+  int  no_xmb_tile = 0;
   char view_key[65] = "";
   char err[256];
   char verr[256];
@@ -553,6 +647,8 @@ main(int argc, char **argv) {
       }
     } else if(!strcmp(argv[i], "--no-browser")) {
       no_browser = 1;
+    } else if(!strcmp(argv[i], "--no-xmb-tile")) {
+      no_xmb_tile = 1;
     } else if(!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
       usage();
       return 0;
@@ -745,6 +841,16 @@ main(int argc, char **argv) {
     } else {
       log_msg("opened PS5 browser at %s", url);
     }
+  }
+
+  /* Default first-launch home-screen tile attempt: background and
+   * best-effort only (see xmb_tile_thread).  api_init() has already
+   * switched to the real filesystem root, the listeners are bound
+   * and the ready notification/browser launch above used the
+   * effective ports, so nothing here may delay or undo them.
+   * Duplicate launches returned earlier and never reach this. */
+  if(!no_xmb_tile && platform_is_ps5()) {
+    start_xmb_tile_thread();
   }
 
   http_serve_pair_forever(lfd, view_lfd, api_handle);

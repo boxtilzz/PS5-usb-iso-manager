@@ -20,12 +20,6 @@
 #define SCAN_MAX_DEPTH 3
 #define SCAN_MAX_FILES 4096
 
-static const char *default_roots[] = {
-    "/mnt/usb0", "/mnt/usb1", "/mnt/usb2", "/mnt/usb3",
-    "/mnt/usb4", "/mnt/usb5", "/mnt/usb6", "/mnt/usb7",
-    "/mnt/ext0", "/mnt/ext1", "/mnt/ext2", "/mnt/ext3",
-    "/data", "/user/data", "/user/homebrew", NULL};
-
 const char *
 image_kind_name(int kind) {
   switch(kind) {
@@ -107,13 +101,15 @@ scan_dir(struct scan_ctx *s, const char *base) {
     return;
   }
 
-  while((dp = readdir(dir))) {
+  while(*s->count < s->max && (dp = readdir(dir))) {
     if(!strcmp(dp->d_name, ".") || !strcmp(dp->d_name, "..") ||
        dp->d_name[0] == '.') {
       continue;
     }
 
-    snprintf(path, sizeof(path), "%s/%s", base, dp->d_name);
+    if(snprintf(path, sizeof(path), "%s/%s", base, dp->d_name) >= (int)sizeof(path)) {
+      continue;
+    }
 
     if(lstat(path, &st) != 0) {
       continue;
@@ -145,12 +141,13 @@ scan_dir(struct scan_ctx *s, const char *base) {
 int
 scan_images(image_info_t *out, int max, char *err, size_t errlen) {
   (void)errlen;
-  const char *roots_env = getenv("ETCHER_ROOTS");
+  const char *roots_env = platform_is_ps5() ? NULL : getenv("ETCHER_ROOTS");
   struct scan_ctx s = {out, NULL, max, 0};
   int    count = 0;
   int    nroots = 0;
   char   roots_copy[1024];
-  char  *roots[32];
+  const char *roots[32];
+  mount_info_t *mounts = NULL;
 
   s.count = &count;
 
@@ -169,9 +166,17 @@ scan_images(image_info_t *out, int max, char *err, size_t errlen) {
         downloads = "downloads";
       }
     }
-    roots[nroots++] = (char *)downloads;
-    for(int i = 0; default_roots[i] && nroots < 32; i++) {
-      roots[nroots++] = (char *)default_roots[i];
+    roots[nroots++] = downloads;
+    if(platform_is_ps5()) {
+      int nmounts;
+      mounts = platform_read_mounts(&nmounts, NULL, 0);
+      for(int i = 0; i < nmounts && nroots < 32; i++) {
+        char disk[16];
+        if(platform_usb_mountpoint(mounts[i].mountpoint) &&
+           extract_disk(mounts[i].source, disk, sizeof(disk)) == 0) {
+          roots[nroots++] = mounts[i].mountpoint;
+        }
+      }
     }
   }
 
@@ -188,33 +193,10 @@ scan_images(image_info_t *out, int max, char *err, size_t errlen) {
   if(count > 1) {
     qsort(out, (size_t)count, sizeof(image_info_t), cmp_image);
   }
+  free(mounts);
 
   err[0] = '\0';
   return count;
-}
-
-/* Large enough that truncation is implausible, but checked: if the
- * mount list still does not fit, platform_list_mounts reports -1 and
- * every caller below fails closed rather than trusting a partial list. */
-#define SCAN_MOUNT_MAX 256
-
-static mount_info_t *
-list_mounts_checked(int *n_out) {
-  mount_info_t *mounts = malloc(SCAN_MOUNT_MAX * sizeof(*mounts));
-  int           n;
-
-  if(!mounts) {
-    *n_out = -1;
-    return NULL;
-  }
-  n = platform_list_mounts(mounts, SCAN_MOUNT_MAX);
-  if(n < 0) {
-    free(mounts);
-    *n_out = -1;
-    return NULL;
-  }
-  *n_out = n;
-  return mounts;
 }
 
 /* ------------------------------------------------------------------ */
@@ -655,7 +637,7 @@ device_protected(const char *disk, char *why, size_t whylen) {
     why[0] = '\0';
   }
 
-  mounts = list_mounts_checked(&n);
+  mounts = platform_read_mounts(&n, NULL, 0);
   if(!mounts) {
     if(why && whylen) {
       snprintf(why, whylen, "cannot enumerate mounts: refusing to touch %s",
@@ -696,7 +678,7 @@ image_on_disk(const char *path, const char *disk) {
 int
 scan_drives(drive_info_t *out, int max) {
   int nmounts;
-  mount_info_t *mounts = list_mounts_checked(&nmounts);
+  mount_info_t *mounts = platform_read_mounts(&nmounts, NULL, 0);
   int count = scan_drives_snapshot(out, max, mounts, nmounts, 1);
   free(mounts);
   return count;

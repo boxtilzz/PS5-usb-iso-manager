@@ -15,6 +15,7 @@
 #include "download_transport.h"
 #include "sha256.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -35,6 +36,11 @@
 static unsigned char canned[8192];
 static char seen_url[DOWNLOAD_MAX_URL];
 static int seen_url_set;
+/* When set, the stub transport creates this destination file (with
+ * sentinel bytes) mid-download, simulating a file that appears
+ * between the worker's up-front existence check and publish. */
+static char race_path[600];
+#define RACE_SENTINEL "SENTINEL-pre-existing-image-must-survive\n"
 
 static void
 fail(const char *what) {
@@ -69,6 +75,15 @@ download_http(const char *url, int out_fd, download_progress_fn progress,
   (void)errlen;
   snprintf(seen_url, sizeof(seen_url), "%s", url);
   seen_url_set = 1;
+  if(race_path[0]) {
+    int rfd = open(race_path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if(rfd >= 0) {
+      ssize_t wr = write(rfd, RACE_SENTINEL, strlen(RACE_SENTINEL));
+      (void)wr;
+      close(rfd);
+    }
+    race_path[0] = '\0';
+  }
   size_t done = 0;
 
   while(done < sizeof(canned)) {
@@ -99,6 +114,24 @@ wait_idle(download_status_t *out) {
     usleep(10000);
   }
   fail("download worker never went idle");
+}
+
+static int
+staging_present(const char *dirpath) {
+  DIR *d = opendir(dirpath);
+  struct dirent *dp;
+  int found = 0;
+
+  if(!d) {
+    return 0;
+  }
+  while((dp = readdir(d)) != NULL) {
+    if(!strncmp(dp->d_name, ".download-", 10)) {
+      found = 1;
+    }
+  }
+  closedir(d);
+  return found;
 }
 
 static void
@@ -243,6 +276,52 @@ main(void) {
     expect(!strcmp(st.state, "error") && !st.sha_checked && access(published, F_OK) != 0 &&
                strstr(st.error, "SHA-256 mismatch") != NULL,
            "custom digest mismatch publishes nothing");
+  }
+
+  /* A destination that appears mid-download (after the up-front
+   * existence check) must never be overwritten at publish time,
+   * whichever publish mechanism the filesystem supports, and the
+   * staging directory must still be cleaned up.  Run under
+   * test/linkat_fail_preload.c (LD_PRELOAD) this same case proves
+   * the O_EXCL-claim fallback refuses identically. */
+  snprintf(race_path, sizeof(race_path), "%s/race.iso", dir);
+  expect(download_start("https://example.invalid/race.iso", "race.iso", want, 0,
+                        err, sizeof(err)) == 0,
+         "race download accepted");
+  wait_idle(&st);
+  {
+    char sink[600], buf[128] = "";
+    int fd2;
+    snprintf(sink, sizeof(sink), "%s/race.iso", dir);
+    fd2 = open(sink, O_RDONLY);
+    expect(fd2 >= 0 && read(fd2, buf, sizeof(buf) - 1) > 0 && close(fd2) == 0 &&
+               !strcmp(buf, RACE_SENTINEL),
+           "mid-download destination bytes are untouched (no clobber)");
+    expect(!strcmp(st.state, "error") &&
+               strstr(st.error, "already exists") != NULL,
+           "mid-download destination is refused by name at publish");
+    expect(!staging_present(dir), "refused publish cleaned its staging directory");
+  }
+
+  /* Download root that is a regular file: the error must name the
+   * path and the OS reason, not a bare "unavailable". */
+  {
+    char notadir[600];
+    int fd2;
+    snprintf(notadir, sizeof(notadir), "%s/notadir", dir);
+    fd2 = open(notadir, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    expect(fd2 >= 0 && close(fd2) == 0, "regular-file fixture created");
+    setenv("ETCHER_DOWNLOAD_DIR", notadir, 1);
+    expect(download_start("https://example.invalid/badroot.iso", "badroot.iso",
+                          want, 0, err, sizeof(err)) == 0,
+           "bad-root download accepted");
+    wait_idle(&st);
+    expect(!strcmp(st.state, "error") &&
+               strstr(st.error, "Not a directory") != NULL &&
+               strstr(st.error, "notadir") != NULL,
+           "non-directory download root reports path + reason");
+    setenv("ETCHER_DOWNLOAD_DIR", dir, 1);
+    unlink(notadir);
   }
 
   download_shutdown();

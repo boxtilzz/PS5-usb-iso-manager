@@ -9,7 +9,7 @@
 #         nothing is downloaded or executed on the console.
 #
 # Pinned inputs (SHA-256 verified before unpacking):
-#   mbedTLS 3.6.2   curl 8.10.1   Mozilla CA bundle via curl.se cacert.pem
+#   mbedTLS 3.6.8   curl 8.24.0   Mozilla CA bundle via curl.se cacert.pem
 # cacert.pem is a rolling file, so its pin must be updated deliberately
 # when curl.se rotates it (the script then stops, fail-closed).
 #
@@ -28,14 +28,14 @@ SDK="${PS5_PAYLOAD_SDK:-/opt/ps5-payload-sdk}"
 OUT="${1:-build-download}"
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
-MBEDTLS_VER=3.6.2
+MBEDTLS_VER=3.6.8
 MBEDTLS_TAR="mbedtls-${MBEDTLS_VER}.tar.bz2"
 MBEDTLS_URL="https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-${MBEDTLS_VER}/${MBEDTLS_TAR}"
-MBEDTLS_SHA="8b54fb9bcf4d5a7078028e0520acddefb7900b3e66fec7f7175bb5b7d85ccdca"
-CURL_VER=8.10.1
+MBEDTLS_SHA="bc54b818e87f49c0b3281dd85d24adaede0e63b4e822e3fbd49c005a38b9595b"
+CURL_VER=8.24.0
 CURL_TAR="curl-${CURL_VER}.tar.xz"
-CURL_URL="https://curl.se/download/${CURL_TAR}"
-CURL_SHA="73a4b0e99596a09fa5924a4fb7e4b995a85fda0d18a2c02ab9cf134bebce04ee"
+CURL_URL="https://github.com/curl/curl/releases/download/curl-${CURL_VER//./_}/${CURL_TAR}"
+CURL_SHA="fc2186817a3966cc99567da5d7284bcd5ed0538d654a634f666ebeeeebe4b174"
 CA_URL="https://curl.se/ca/cacert.pem"
 # Mozilla bundle as of 2026-12-03 (update deliberately on rotation):
 CA_SHA="e356a5219f234da64b8589947e3a6f1ed9fc0906358c8d354d804bf3c0ff2f12"
@@ -77,6 +77,7 @@ extract "$OUT/dist/$MBEDTLS_TAR" "mbedtls-${MBEDTLS_VER}"
 extract "$OUT/dist/$CURL_TAR" "curl-${CURL_VER}"
 
 TOOLCHAIN="$SDK/toolchain/prospero.cmake"
+JOBS="${PS5_BUILD_JOBS:-$(nproc)}"
 
 echo ">> building mbedTLS ${MBEDTLS_VER}"
 cmake -S "$OUT/src/mbedtls-${MBEDTLS_VER}" -B "$OUT/build/mbedtls" \
@@ -84,7 +85,7 @@ cmake -S "$OUT/src/mbedtls-${MBEDTLS_VER}" -B "$OUT/build/mbedtls" \
   -DENABLE_PROGRAMS=OFF -DENABLE_TESTING=OFF \
   -DUSE_SHARED_MBEDTLS_LIBRARY=OFF -DUSE_STATIC_MBEDTLS_LIBRARY=ON \
   -DCMAKE_BUILD_TYPE=Release >/dev/null
-cmake --build "$OUT/build/mbedtls" -j"$(nproc)" >/dev/null
+cmake --build "$OUT/build/mbedtls" -j"$JOBS" >/dev/null
 make -C "$OUT/build/mbedtls" install DESTDIR="$OUT/rootfs" >/dev/null
 HB="$OUT/rootfs/user/homebrew"
 
@@ -100,7 +101,7 @@ cmake -S "$OUT/src/curl-${CURL_VER}" -B "$OUT/build/curl" \
   -DCURL_ZLIB=OFF -DCURL_BROTLI=OFF -DCURL_ZSTD=OFF \
   -DCURL_USE_LIBPSL=OFF -DENABLE_ARES=OFF -DCURL_DISABLE_HSTS=ON \
   -DCMAKE_BUILD_TYPE=Release >/dev/null
-cmake --build "$OUT/build/curl" -j"$(nproc)" --target libcurl_static >/dev/null
+cmake --build "$OUT/build/curl" -j"$JOBS" --target libcurl_static >/dev/null
 
 echo ">> assembling $OUT/deps"
 cp "$HB"/lib/libmbedtls.a "$HB"/lib/libmbedx509.a "$HB"/lib/libmbedcrypto.a \
@@ -109,6 +110,9 @@ cp "$OUT/build/curl/lib/libcurl.a" "$OUT/deps/lib/"
 cp -r "$HB/include/mbedtls" "$HB/include/psa" "$OUT/deps/include/" 2>/dev/null || \
   cp -r "$HB/include/." "$OUT/deps/include/"
 cp -r "$OUT/src/curl-${CURL_VER}/include/curl" "$OUT/deps/include/"
+mkdir -p "$OUT/deps/licenses"
+cp "$OUT/src/curl-${CURL_VER}/COPYING" "$OUT/deps/licenses/curl-COPYING.txt"
+cp "$OUT/src/mbedtls-${MBEDTLS_VER}/LICENSE" "$OUT/deps/licenses/mbedtls-LICENSE.txt"
 
 echo ">> generating $OUT/ca_blob.c (embedded CA bundle)"
 python3 - "$OUT/dist/cacert.pem" "$OUT/ca_blob.c" <<'PYEOF'

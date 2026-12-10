@@ -19,6 +19,6 @@ cc -O1 -g -Wall -Wextra -Wno-unused-parameter -Isrc -I"$ROOT/build-host" \
   "$ROOT/build-host/fat32.o" "$ROOT/build-host/scan.o" \
   "$ROOT/build-host/log.o" "$ROOT/build-host/util.o" \
   "$ROOT/build-host/sha256.o" "$ROOT/build-host/platform_host.o" \
-  -lpthread
+  -Wl,--wrap=platform_open_media -Wl,--wrap=platform_unmount -lpthread
 
 timeout 300 "$BIN"

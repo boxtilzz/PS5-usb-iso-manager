@@ -193,7 +193,7 @@ main(void) {
   sentinel(out, 2);
   rc = platform_mount_snapshot(fake_getfsstat, NULL, out, 2, err,
                                sizeof(err));
-  CHECK(rc == -1 && errno == ENOMEM &&
+  CHECK(rc == -1 && errno == EOVERFLOW &&
             strstr(err, "exceeds caller capacity"),
         "count > capacity fails closed with reason");
   CHECK(sentinel_intact(out), "capacity refusal leaves out untouched");

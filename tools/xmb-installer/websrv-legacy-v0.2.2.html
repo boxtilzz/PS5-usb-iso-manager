@@ -1,0 +1,54 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8">
+    <!-- dont request favicon -->
+    <link rel="icon" href="data:,">
+    <title>PS5 USB ISO Manager</title>
+  </head>
+  <body style="background:#111;color:#eee;font-family:sans-serif">
+    <h1>PS5 USB ISO Manager</h1>
+    <p id="msg">Starting…</p>
+    <script>
+      async function deploy(uri) {
+        const params = new URLSearchParams({
+          elf: uri,
+          pipe: "0"
+        });
+        const response = await fetch('/elfldr?' + params);
+        return response.ok;
+      }
+
+      (async function () {
+        const msg = document.getElementById('msg');
+        let ok = false;
+
+        // Prefer the canonical installed copy so that in-app payload
+        // updates apply to tile launches automatically.
+        try {
+          ok = await deploy('file:///data/homebrew/PS5ISOManager/eboot.elf');
+        } catch (error) {
+        }
+        // Fall back to the copy embedded by the tile installer.
+        if (!ok) {
+          try {
+            ok = await deploy('file:///user/app/ISOM00001/payload.elf');
+          } catch (error) {
+          }
+        }
+
+        if (ok) {
+          msg.textContent =
+            'Starting PS5 USB ISO Manager — its window will open on ' +
+            'the console. If it does not, use the address in its startup notification.';
+        } else {
+          msg.textContent =
+            'Could not start PS5 USB ISO Manager. Make sure the ' +
+            'jailbreak stack is running (ELF loader and websrv on ' +
+            'port 8080), then try again — or reinstall the homebrew ' +
+            'package into /data/homebrew/PS5ISOManager.';
+        }
+      })();
+    </script>
+  </body>
+</html>

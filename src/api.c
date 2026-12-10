@@ -35,7 +35,7 @@
 #define IMAGE_CACHE_MS 2000
 #define DRIVE_CACHE_MS 1000
 #define SCAN_SLOW_MS 5000
-#define APPROVAL_MOUNT_MAX 256
+#define DIAG_MOUNT_SAMPLE 128
 
 static void refresh_scans(int force);
 
@@ -48,8 +48,9 @@ static uint64_t      g_images_at;
 static drive_info_t  g_drives[ETCHER_MAX_DRIVES];
 static int           g_ndrives;
 static uint64_t      g_drives_at;
-static mount_info_t  g_mounts[APPROVAL_MOUNT_MAX];
+static mount_info_t  g_mounts[DIAG_MOUNT_SAMPLE];
 static int           g_nmounts = -1;
+static int           g_mounts_sampled;
 static int           g_mount_error;
 static char          g_mount_reason[256];
 static int           g_async_scan;
@@ -61,6 +62,7 @@ static int           g_port;
 static char          g_ip[64];
 static uint64_t      g_started;
 static int           g_restart;
+static unsigned      g_update_request;
 static char          g_rootmsg[256];
 
 void
@@ -270,26 +272,35 @@ static void *
 scan_drives_task(void *unused) {
   (void)unused;
   drive_info_t *drives = calloc(ETCHER_MAX_DRIVES, sizeof(*drives));
-  mount_info_t *mounts = calloc(APPROVAL_MOUNT_MAX, sizeof(*mounts));
   char reason[sizeof(g_mount_reason)] = "";
-  errno = 0;
-  int nm = mounts ? platform_list_mounts_ex(mounts, APPROVAL_MOUNT_MAX,
-                                            reason, sizeof(reason)) : -1;
-  int mount_error = nm >= 0 ? 0 : (mounts ? errno : ENOMEM);
+  int nm;
+  mount_info_t *mounts = platform_read_mounts(&nm, reason, sizeof(reason));
+  int mount_error = mounts ? 0 : errno;
   int nd = drives ? scan_drives_snapshot(drives, ETCHER_MAX_DRIVES, mounts, nm,
                                         !platform_is_ps5()) : 0;
   pthread_mutex_lock(&g_scan_lock);
   if(nd > 0) {
     memcpy(g_drives, drives, (size_t)nd * sizeof(*drives));
   }
-  if(nm > 0) {
+  g_mounts_sampled = 0;
+  if(nm > 0 && nm <= DIAG_MOUNT_SAMPLE) {
     memcpy(g_mounts, mounts, (size_t)nm * sizeof(*mounts));
+    g_mounts_sampled = nm;
+  } else if(nm > DIAG_MOUNT_SAMPLE) {
+    /* Display USB-related entries first. Safety checks use the complete
+     * list above and never consult this bounded diagnostic sample. */
+    for(int i = 0; i < nm && g_mounts_sampled < DIAG_MOUNT_SAMPLE; i++) {
+      char disk[16];
+      if(extract_disk(mounts[i].source, disk, sizeof(disk)) == 0) {
+        g_mounts[g_mounts_sampled++] = mounts[i];
+      }
+    }
   }
   g_ndrives = nd;
   g_nmounts = nm;
   g_mount_error = mount_error;
   snprintf(g_mount_reason, sizeof(g_mount_reason), "%s", reason);
-  g_scan_error = drives && mounts ? 0 : ENOMEM;
+  g_scan_error = drives ? 0 : ENOMEM;
   g_drives_at = now_ms();
   g_drive_scan_started = 0;
   pthread_mutex_unlock(&g_scan_lock);
@@ -563,10 +574,10 @@ update_json(sbuf_t *b) {
   sbuf_puts(b, ",\"github_sha256\":");
   sbuf_json_string(b, s.github_sha256);
   sbuf_printf(b, ",\"github_digest_match\":%s,\"restart_ready\":%s,"
-                 "\"backup_retained\":%s",
+                 "\"backup_retained\":%s,\"request_id\":%u",
               s.github_digest_match ? "true" : "false",
               s.restart_ready ? "true" : "false",
-              s.backup_retained ? "true" : "false");
+              s.backup_retained ? "true" : "false", g_update_request);
   sbuf_putc(b, '}');
 }
 
@@ -619,9 +630,10 @@ diag_json(sbuf_t *b) {
   pthread_mutex_lock(&g_scan_lock);
   sbuf_putc(b, ',');
   scan_state_json(b);
-  sbuf_printf(b, ",\"mounts_known\":%s,\"mounts\":[",
-              g_nmounts >= 0 && !drive_scan_stalled() ? "true" : "false");
-  for(int i = 0; i < g_nmounts; i++) {
+  sbuf_printf(b, ",\"mounts_known\":%s,\"mount_count\":%d,\"mounts\":[",
+              g_nmounts >= 0 && !drive_scan_stalled() ? "true" : "false",
+              g_nmounts);
+  for(int i = 0; i < g_mounts_sampled; i++) {
     if(i) {
       sbuf_putc(b, ',');
     }
@@ -928,14 +940,12 @@ static int
 approval_inventory(unsigned char digest[32]) {
   char names[ETCHER_MAX_DRIVES + 1][16];
   int nd = platform_list_disks(names, ETCHER_MAX_DRIVES + 1);
-  mount_info_t *mounts = malloc(APPROVAL_MOUNT_MAX * sizeof(*mounts));
-  if(nd <= 0 || nd > ETCHER_MAX_DRIVES || !mounts) {
-    free(mounts);
+  if(nd <= 0 || nd > ETCHER_MAX_DRIVES) {
     return -1;
   }
-  int nm = platform_list_mounts(mounts, APPROVAL_MOUNT_MAX);
-  if(nm < 0) {
-    free(mounts);
+  int nm;
+  mount_info_t *mounts = platform_read_mounts(&nm, NULL, 0);
+  if(!mounts) {
     return -1;
   }
   sha256_ctx_t hash;
@@ -958,9 +968,13 @@ approval_inventory(unsigned char digest[32]) {
       sha256_update(&hash, &st.st_mode, sizeof(st.st_mode));
     }
   }
-  sha256_update(&hash, &nm, sizeof(nm));
   for(int i = 0; i < nm; i++) {
+    char disk[16];
     const mount_info_t *m = &mounts[i];
+    if(extract_disk(m->source, disk, sizeof(disk)) != 0 &&
+       !platform_usb_mountpoint(m->mountpoint)) {
+      continue;
+    }
     sha256_update(&hash, m->source, strlen(m->source) + 1);
     sha256_update(&hash, m->mountpoint, strlen(m->mountpoint) + 1);
     sha256_update(&hash, m->fstype, strlen(m->fstype) + 1);
@@ -1239,6 +1253,27 @@ h_quit(http_req_t *req) {
 }
 
 static void
+h_update_latest(http_req_t *req) {
+  char err[256];
+  if(operations_busy()) {
+    flash_result(req, -2, "Wait for the current operation to finish");
+    return;
+  }
+  int rc = update_start_latest(err, sizeof(err));
+  if(rc != 0) {
+    flash_result(req, rc, err);
+    return;
+  }
+  if(++g_update_request == 0) {
+    ++g_update_request;
+  }
+  char body[64];
+  int len = snprintf(body, sizeof(body), "{\"ok\":true,\"request_id\":%u}",
+                     g_update_request);
+  http_reply(req, 202, "application/json", body, (size_t)len);
+}
+
+static void
 h_update(http_req_t *req) {
   char version[24], sha[65], err[256];
   const char *busy = "Wait for the current operation to finish";
@@ -1255,6 +1290,9 @@ h_update(http_req_t *req) {
     return;
   }
   int rc = update_start(version, sha, err, sizeof(err));
+  if(rc == 0) {
+    ++g_update_request;
+  }
   flash_result(req, rc, err);
 }
 
@@ -1401,6 +1439,10 @@ api_handle(http_req_t *req) {
   }
   if(!strcmp(req->method, "POST") && !strcmp(p, "/api/update")) {
     h_update(req);
+    return;
+  }
+  if(!strcmp(req->method, "POST") && !strcmp(p, "/api/update/latest")) {
+    h_update_latest(req);
     return;
   }
   if(!strcmp(req->method, "POST") && !strcmp(p, "/api/update/restart")) {

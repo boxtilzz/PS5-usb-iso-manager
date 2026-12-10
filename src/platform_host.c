@@ -67,8 +67,10 @@ platform_list_mounts(mount_info_t *out, int max) {
   char *line = NULL;
   size_t cap = 0;
   int   count = 0;
+  int   failure = 0;
 
   if(!out || max <= 0) {
+    errno = EINVAL;
     return -1;
   }
 
@@ -86,11 +88,15 @@ platform_list_mounts(mount_info_t *out, int max) {
     /* Fail closed on truncation: more entries than fit, or a field
      * that does not fit its buffer, must not look like a complete
      * list that happens to miss the mount the caller cares about. */
-    if(!src || !mp || !fs || count >= max ||
+    if(count >= max) {
+      failure = EOVERFLOW;
+      break;
+    }
+    if(!src || !mp || !fs ||
        strlen(src) >= sizeof(out[0].source) ||
        strlen(mp) >= sizeof(out[0].mountpoint) ||
        strlen(fs) >= sizeof(out[0].fstype)) {
-      count = -1;
+      failure = EINVAL;
       break;
     }
 
@@ -102,12 +108,16 @@ platform_list_mounts(mount_info_t *out, int max) {
     count++;
   }
 
-  if(ferror(f) || !feof(f)) {
-    count = -1;
+  if(!failure && (ferror(f) || !feof(f))) {
+    failure = errno ? errno : EIO;
   }
 
   free(line);
   fclose(f);
+  if(failure) {
+    errno = failure;
+    return -1;
+  }
   return count;
 }
 
@@ -335,6 +345,18 @@ platform_open_browser(const char *url) {
   /* Headless host build: never spawn a browser (no xdg-open etc.).
    * main() only calls this on PS5 anyway; report unsupported. */
   (void)url;
+  return -1;
+}
+
+int
+platform_install_xmb_tile(char *err, size_t errlen) {
+  /* Host stub: home-screen tiles are PS5-only (AppInstUtil).
+   * main() only calls this on PS5 anyway; report unsupported. */
+  if(err && errlen) {
+    snprintf(err, errlen,
+             "home-screen tile registration is available only on PS5 "
+             "(host build)");
+  }
   return -1;
 }
 
@@ -587,16 +609,11 @@ platform_disk_for_path(const char *path, char *disk, size_t outsz) {
   size_t        best_len = 0;
   char          best_src[256] = "";
 
-  mounts = malloc(256 * sizeof(*mounts));
+  mounts = platform_read_mounts(&n, NULL, 0);
   if(!mounts) {
     return -2;
   }
 
-  n = platform_list_mounts(mounts, 256);
-  if(n < 0) {
-    free(mounts);
-    return -2;
-  }
 
   for(int i = 0; i < n; i++) {
     size_t len = strlen(mounts[i].mountpoint);
@@ -713,16 +730,11 @@ platform_disk_for_fd(int fd, char *disk, size_t outsz) {
     return -2;
   }
 
-  mounts = malloc(256 * sizeof(*mounts));
+  mounts = platform_read_mounts(&n, NULL, 0);
   if(!mounts) {
     return -2;
   }
 
-  n = platform_list_mounts(mounts, 256);
-  if(n < 0) {
-    free(mounts);
-    return -2;
-  }
 
   /* The descriptor's filesystem is the (deepest) mount whose
    * mountpoint lives on the same st_dev.  An equal-depth tie between

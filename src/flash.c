@@ -356,28 +356,7 @@ verify_fill(flash_job_t *j, int devfd, uint64_t start, uint64_t end,
 /* mount handling                                                      */
 /* ------------------------------------------------------------------ */
 
-/* Generous, but checked: if the complete mount list does not fit,
- * platform_list_mounts fails and we refuse to touch the target. */
-#define FLASH_MOUNT_MAX 256
-
-static mount_info_t *
-list_mounts_checked(int *n_out) {
-  mount_info_t *mounts = malloc(FLASH_MOUNT_MAX * sizeof(*mounts));
-  int           n;
-
-  if(!mounts) {
-    *n_out = -1;
-    return NULL;
-  }
-  n = platform_list_mounts(mounts, FLASH_MOUNT_MAX);
-  if(n < 0) {
-    free(mounts);
-    *n_out = -1;
-    return NULL;
-  }
-  *n_out = n;
-  return mounts;
-}
+#define FLASH_UNMOUNT_ATTEMPTS 256
 
 static int
 mount_disk(const mount_info_t *m, char *disk, size_t outsz) {
@@ -430,7 +409,7 @@ unmount_target(const char *disk, char *warn, size_t warnlen) {
 
   warn[0] = '\0';
 
-  for(int iter = 0; iter < FLASH_MOUNT_MAX; iter++) {
+  for(int iter = 0; iter < FLASH_UNMOUNT_ATTEMPTS; iter++) {
     mount_info_t *mounts;
     mount_info_t *again;
     mount_info_t  selected;
@@ -439,7 +418,7 @@ unmount_target(const char *disk, char *warn, size_t warnlen) {
     size_t        cand_len = 0;
     int           r;
 
-    mounts = list_mounts_checked(&n);
+    mounts = platform_read_mounts(&n, NULL, 0);
     if(!mounts) {
       snprintf(warn, warnlen, "cannot enumerate mounts");
       goto out;
@@ -476,7 +455,7 @@ unmount_target(const char *disk, char *warn, size_t warnlen) {
     /* Revalidate all mounts immediately before unmounting this one:
      * the full second snapshot must also be policy-clean across every
      * mount for disk, not just re-confirm the candidate. */
-    again = list_mounts_checked(&n2);
+    again = platform_read_mounts(&n2, NULL, 0);
     if(!again) {
       snprintf(warn, warnlen, "cannot enumerate mounts");
       goto out;
@@ -528,7 +507,6 @@ unmount_target(const char *disk, char *warn, size_t warnlen) {
            disk);
 
 out:
-  platform_sync();
   return rc;
 }
 
@@ -538,7 +516,7 @@ still_mounted(const char *disk) {
   int           n;
   int           found = 0;
 
-  mounts = list_mounts_checked(&n);
+  mounts = platform_read_mounts(&n, NULL, 0);
   if(!mounts) {
     return -1;
   }
@@ -2938,7 +2916,7 @@ worker(void *arg) {
         mount_info_t *mounts;
         int           n;
 
-        mounts = list_mounts_checked(&n);
+        mounts = platform_read_mounts(&n, NULL, 0);
         if(!mounts) {
           set_error(j, "could not unmount %s: cannot enumerate mounts",
                     j->disk);
@@ -2959,7 +2937,7 @@ worker(void *arg) {
         goto out;
       }
 
-      /* Promote with BOTH descriptors open: open O_RDWR once while the
+      /* Promote with BOTH descriptors open: open O_RDWR while the
        * read-only inspect fd (ownedfd, held since bound submission)
        * stays open, re-check that held descriptor (fstat/ioctl
        * geometry) while both are open, then compare writable vs held
@@ -2967,6 +2945,30 @@ worker(void *arg) {
        * old inspect fd closed - no close/open reuse window.  (The API
        * likewise holds its own preview O_RDONLY fd through approval.) */
       rc = platform_open_media(j->device, 1, &devfd, &winfo);
+      if(rc == -EBUSY && still_mounted(j->disk) > 0) {
+        /* Some USB drivers refuse a writable raw handle while the
+         * normal data volume is mounted. The confirmed job may unmount
+         * it using the same protected-mount checks, then retry once. */
+        if(!target_path_matches(j->device, &pinned) ||
+           platform_media_info_fd(ownedfd, &now) != 0 ||
+           !platform_media_identity_equal(&now, &pinned) ||
+           now.size != pinned.size || now.sector != pinned.sector) {
+          set_error(j, "The busy USB changed before it could be unmounted");
+          goto out;
+        }
+        if(unmount_target(j->disk, warn, sizeof(warn)) != 0 ||
+           still_mounted(j->disk) != 0) {
+          set_error(j, "could not safely unmount busy USB %s%s%s",
+                    j->disk, warn[0] ? ": " : "", warn);
+          goto out;
+        }
+        if(check_cancel(j)) {
+          set_state(j, FJ_CANCELLED, "Cancelled",
+                    "Cancelled before writing - target untouched");
+          goto out;
+        }
+        rc = platform_open_media(j->device, 1, &devfd, &winfo);
+      }
       if(rc != 0) {
         devfd = -1;
         set_error(j, "cannot open target %s for writing (%s, errno %d) - "

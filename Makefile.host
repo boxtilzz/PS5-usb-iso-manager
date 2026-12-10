@@ -14,7 +14,7 @@ BUILD   := build-host
 BIN     := $(BUILD)/etcher-host
 
 SRCS    := main.c api.c http.c flash.c image.c fat32.c scan.c log.c util.c sha256.c \
-           platform_host.c download.c download_http.c update.c
+           platform_host.c download.c download_http.c download_range.c update.c
 OBJS    := $(addprefix $(BUILD)/,$(SRCS:.c=.o)) $(BUILD)/web_assets.o
 
 CFLAGS  := -O1 -g -Wall -Wextra -Wno-unused-parameter -Isrc -I$(BUILD) \

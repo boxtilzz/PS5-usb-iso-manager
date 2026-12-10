@@ -15,7 +15,9 @@ read-back verification when *Verify after write* is on.
 
 **Image mode (raw flash)**
 
-- scans USB sticks and `/data` for `.iso`, `.img`, `.dmg`, `.raw` files
+- scans regular USB data mounts and `/data/PS5ISOManagerDownloads` for
+  `.iso`, `.img`, `.dmg`, `.raw` and `.pup` files. System and homebrew
+  directories are excluded.
 - raw-writes the image sector-by-sector to a whole USB disk (`/dev/daN`)
 - **rewrites drive IDs** (optional): GPT disk GUID + partition GUIDs,
   MBR disk signature, FAT/FAT32/exFAT volume serials (+ valid exFAT boot
@@ -70,7 +72,7 @@ off, leftover space is deliberately left untouched.)
   (port 9021) or [ps5-payload-websrv](https://github.com/ps5-payload-dev/websrv)
 - a PC/phone on the same network (or the PS5's built-in browser) for the UI
 - USB drive(s) formatted exFAT/FAT32 so the console mounts them (images and
-  PUPs can also be placed in `/data` via FTP)
+  PUPs can also be placed in `/data/PS5ISOManagerDownloads` via FTP)
 
 ## Build
 
@@ -85,10 +87,9 @@ $ export PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk
 $ make                      # -> ps5_iso_manager.elf
 ```
 
-The default PS5 download transport uses the SDK's native networking and
-TLS libraries. If native HTTPS cannot access its CA store in your launcher's
-process mode, there is an
-alternative cross-build with an embedded CA bundle:
+The source build defaults to the SDK's native networking and TLS libraries.
+Release builds use a cross-built libcurl and mbedTLS with an embedded CA
+bundle to support parallel HTTP ranges on compatible image servers. Build it with
 `tools/bootstrap-download-ps5.sh`, then `make -B DOWNLOAD_HTTP_BACKEND=curl`.
 If you pass a custom output directory to the script, pass the same path as
 `DOWNLOAD_HTTP_PS5_CURL_ROOT` to `make`.
@@ -135,18 +136,18 @@ relaunching it from websrv sends the ELF again, and if a copy is still
 running the new launch simply reopens the running copy's UI instead of
 failing to bind the port.
 
-**Optional — PS5 home-screen tile (experimental).** The release includes
-`xmb/install-xmb.elf`, a one-time installer following the same pattern
-ps5-payload-dev's ftpsrv installer uses: it registers a title
-(`ISOM00001`, "PS5 USB ISO Manager") with that icon and a link that opens
-a small websrv page (`xmb/websrv.html`) which starts the manager as a
-daemon. Send `install-xmb.elf` once with your compatible ELF loader,
-then return to the PS5 home screen. Using the tile requires websrv on
-port 8080 and the ELF loader to be running. This is a homebrew browser
-shortcut, and registration has not been verified on physical hardware.
-It launches `/data/homebrew/PS5ISOManager/eboot.elf` if installed or uses
-the embedded copy. The installer refuses to overwrite an existing title
-or remove an app.
+**PS5 home-screen tile (experimental).** The manager attempts to add its
+tile in the background on first launch. If it was sent as a raw ELF and
+there is no installed copy, the payload can download and verify the
+matching official release to `/data/homebrew/PS5ISOManager/eboot.elf`
+without replacing an existing file. The tile uses the SDK's single-title
+registration interface and requires websrv on port 8080 and the ELF
+loader when opened. If registration is unavailable or denied, the
+manager continues and shows the exact result in Diagnostics.
+
+The release also includes a standalone `install-xmb.elf` with an embedded
+fallback copy. `--no-xmb-tile` skips the automatic attempt. Tile
+registration has not been verified on a physical console.
 
 **Option C — another payload manager:** use `ps5_iso_manager.elf` as a raw ELF
 with any manager that supports your installed loader and SDK payloads.
@@ -176,6 +177,7 @@ ps5_iso_manager [--port N] [--key HEX] [--bind localhost] [--no-browser]
 - The control listener always binds to loopback. `--bind localhost` is
   accepted for compatibility with existing launchers.
 - `--no-browser` leaves the server running without opening the native browser.
+- `--no-xmb-tile` skips the automatic home-screen shortcut setup.
 - `--view-port N --view-key KEY` optionally opens a separate, loopback-only
   read-only listener with its own random key of at least 32 characters.
   To view from a phone, point an HTTPS proxy or encrypted tunnel terminating
@@ -188,19 +190,19 @@ ps5_iso_manager [--port N] [--key HEX] [--bind localhost] [--no-browser]
 
 ### Update the payload
 
-Open **Payload updates**. Get the new release tag and the
-`ps5_iso_manager.elf` SHA-256 from the official release notes. The updater
-fetches that tagged asset from this project's GitHub repository and compares
-its size and SHA-256 with GitHub's release metadata and the supplied digest.
-This is an HTTPS metadata check; it does not verify an author signature.
+Open **Payload updates** and choose **Update to latest**. No browser
+download, version, URL or checksum entry is needed. The payload fetches
+the latest stable tag and fixed ELF asset from this project's GitHub
+repository and verifies its size and SHA-256 against the release
+metadata over HTTPS. This does not verify an author signature.
 The updater keeps the previous payload recoverable during replacement of
 `/data/homebrew/PS5ISOManager/eboot.elf` and enables restart only after
 reopening and verifying the installed ELF. If GitHub rate-limits the metadata
 check, retry later or use the release's direct ELF in your sender.
 
-Once installed, use **Restart via elfldr** if the official loader is
-listening on the console's loopback port 9021. The current listener is
-closed before handing the local file to elfldr. If you use another
+Once installed, the update page requests a restart through elfldr on
+loopback port 9021. The current listener closes before the handoff.
+If you use another
 loader, choose **Stop for manual relaunch**, then load that file with a
 compatible manager or send the new release's direct ELF again. A websrv
 installation keeps its icon and launcher script; the updater replaces
@@ -236,6 +238,14 @@ Use a URL that serves the image itself, rather than a download page, and
 prefer HTTPS with the checksum from the publisher. Downloads need space on
 the console's internal storage. The PS5 build also accepts magnet links
 and HTTP(S) `.torrent` links in the same form.
+Listed images can download over up to four HTTP range connections when
+the server returns a consistent strong ETag and the exact expected ranges.
+If the server does not support this, the app downloads normally over one
+connection. The image still has to match its full SHA-256 before it appears
+in the library.
+Torrent downloads fetch pieces from up to four peers by default, limited
+by peer availability and memory. Each full piece is checked before it is
+written to staging; a single useful peer can finish the download by itself.
 Use the torrent checkbox for a metadata link that doesn't end in `.torrent`.
 
 ### Flash an image
@@ -275,7 +285,8 @@ and media after patching the clean installation; do not restore the old
 boot partitions, system image, startup scripts, or packages.
 
 1. **Choose image** — every matching file found on mounted USB drives and
-   `/data` is listed. `PS5 PUP` badges switch the UI into recovery mode.
+   `/data/PS5ISOManagerDownloads` is listed. `PS5 PUP` badges switch the
+   UI into recovery mode.
 2. **Select drive** — only whole USB disks (`/dev/daN`) are offered.
    System/extended-storage disks are listed but blocked.
 3. **Options**
@@ -335,6 +346,14 @@ retrying. Corrupt metadata alone does not block rebuilding the drive. A
 read-only probe does not establish writability; the erase job checks access
 again and only writes after verifying the drive is unmounted. If the job
 fails during writes or read-back, it reports the USB as possibly incomplete.
+If the confirmed target is busy because its ordinary USB data volume is
+mounted, the job can unmount it and retry write access once. Drives that
+reject write access after that still cannot be erased.
+
+The mount scan grows its buffer until it can read a complete table, including
+PS5 configurations with more than a thousand entries. Diagnostics may show
+only a sample of mount entries; write safety checks always use the complete
+table. An actual mount-table failure still blocks writes.
 
 ## Safety model
 
