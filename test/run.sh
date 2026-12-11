@@ -202,11 +202,20 @@ code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/")
 
 say "=== 2. discovery ==="
 python3 - "$PORT" "$KEY" <<'EOF'
-import json, sys, urllib.request
+import json, sys, time, urllib.request
 port, key = sys.argv[1], sys.argv[2]
-st = json.load(urllib.request.urlopen(urllib.request.Request(
-    "http://127.0.0.1:%s/api/status" % port,
-    headers={"X-UsbIsoKey": key})))
+def fetch_status():
+    return json.load(urllib.request.urlopen(urllib.request.Request(
+        "http://127.0.0.1:%s/api/status" % port,
+        headers={"X-UsbIsoKey": key})))
+# Scan is async: wait for readiness instead of racing it (slower
+# filesystems made this flaky).
+st = fetch_status()
+for _ in range(100):
+    if st.get("scan", {}).get("ready"):
+        break
+    time.sleep(0.1)
+    st = fetch_status()
 imgs = {i["name"]: i for i in st["images"]}
 assert {"gpt.iso", "mbr.iso", "PS5UPDATE.PUP", "big.iso"} <= set(imgs), imgs
 assert imgs["PS5UPDATE.PUP"]["kind"] == "pup"

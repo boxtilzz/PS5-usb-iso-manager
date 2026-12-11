@@ -21,11 +21,15 @@ cd "$ROOT"
 # Stale core sandboxes from previous/aborted gate runs each hold
 # ~1.2GB of fake devices; the preset suite needs ~6GB free for
 # its size-gate fixture. They are disposable test fixtures.
-rm -rf /tmp/opencode/etcher-test-* "${TMPDIR:-/tmp/opencode}"/etcher-test-* 2>/dev/null || true
+rm -rf /tmp/opencode/etcher-test-* "${TMPDIR:-/tmp/opencode}"/etcher-test-* \
+  /workspace/home/.c/etcher-test-* /workspace/home/.check-tmp/*/tmp/etcher-test-* \
+  2>/dev/null || true
 # Prefer the roomy workspace filesystem for gate temp dirs when
 # present (the overlay root can be nearly full on shared boxes).
+# Keep the prefix SHORT: product device paths are capped at 64
+# bytes (/dev/daN on PS5), so sandbox dev paths must stay short.
 if [ -z "${TMPDIR:-}" ] && [ -d /workspace/home ]; then
-  TMPDIR=/workspace/home/.check-tmp
+  TMPDIR=/workspace/home/.c
   mkdir -p "$TMPDIR"
   export TMPDIR
 fi
@@ -47,7 +51,7 @@ if [ "$MODE" != asan ] && ! command -v chromium >/dev/null && ! command -v googl
   exit 1
 fi
 
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/ps5iso-check-XXXXXX")"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/g-XXXXXX")"
 [ -n "$WORK" ] && [ -d "$WORK" ] || { echo "FAIL: cannot create temp root" >&2; exit 1; }
 export TMPDIR="$WORK/tmp"
 mkdir -p "$TMPDIR" "$WORK/logs"
