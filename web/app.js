@@ -1322,6 +1322,57 @@ function loadDiag() {
 
 /* ---------------------------------------------------------------- */
 
+/* ------------------------------------------------------------------ */
+/* Module registry: the UI modules (see docs/ui-server-architecture.md */
+/* for the design language, server call map, and folder layout).      */
+/* Keeping flat globals above as the internal API; this table is the  */
+/* public map other code/tests should program against.                */
+/* ------------------------------------------------------------------ */
+
+var UI = {
+  state: S,
+  transport: {
+    api: api, poll: poll, renderConn: renderConn, showAlert: showAlert,
+  },
+  catalog: {
+    renderImages: renderImages, renderDrives: renderDrives,
+    selectedImage: selectedImage, selectedDrive: selectedDrive,
+  },
+  actions: {
+    updateActions: updateActions, openQuickFlash: openQuickFlash,
+    openModal: openModal, openEraseModal: openEraseModal,
+    openResetModal: openResetModal, inspectReset: inspectReset,
+    previewDriveJob: previewDriveJob, showConfirm: showConfirm,
+    closeModal: closeModal, startFlash: startFlash,
+    submitDriveJob: submitDriveJob,
+    checksumText: checksumText, effectiveOptionsText: effectiveOptionsText,
+  },
+  jobs: { renderJob: renderJob, showResult: showResult },
+  verify: {
+    renderImageCheck: renderImageCheck, renderDriveCheck: renderDriveCheck,
+    sameImageIdentity: sameImageIdentity,
+  },
+  updates: {
+    renderUpdate: renderUpdate, installUpdate: installUpdate,
+    stopForUpdate: stopForUpdate,
+  },
+  tile: {
+    /* No direct calls: registration runs server-side at startup
+     * (platform_install_xmb_tile); outcomes land in the log/diag. */
+  },
+  downloads: {
+    /* Backend retained for the future download manager; the UI
+     * section was removed (images come from the app folder). */
+    downloadChecksum: downloadChecksum, downloadHistory: downloadHistory,
+    rememberDownload: rememberDownload, restoreDownloads: restoreDownloads,
+    renderDownloadHistory: renderDownloadHistory,
+    renderDownload: renderDownload, renderPresetInfo: renderPresetInfo,
+    renderPresetCheck: renderPresetCheck, startDownload: startDownload,
+  },
+  diagnostics: { loadDiag: loadDiag },
+  shell: { saveKey: saveKey, quitPayload: quitPayload },
+};
+
 window.addEventListener("DOMContentLoaded", function () {
   $("update-form").addEventListener("submit", installUpdate);
   $("update-restart").addEventListener("click", function () { stopForUpdate(true); });

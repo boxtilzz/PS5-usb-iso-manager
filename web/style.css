@@ -1,3 +1,10 @@
+/* PS5 USB ISO Manager - design tokens & components.
+ * Full language: docs/ui-server-architecture.md.
+ * Tokens: --bg/--card/--card2 surfaces, --line borders,
+ * --text/--dim type, --accent brand/selection/focus,
+ * --ok/--bad/--warn status.  Components: .btn(.primary/.danger/
+ * .small), .action-group (Flash/Repair/Verify), .item+.badge
+ * radio rows, .opt checkbox rows, .hint(.error), modal, progress. */
 :root {
   --bg: #14161a;
   --card: #1d2026;
