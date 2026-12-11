@@ -863,6 +863,11 @@ def main():
                   and any("bad sector" in note
                           for note in job.get("notes", [])),
                   repr(job))
+            check("salvage is reported as partial with verified byte count",
+                  job.get("salvaged") is True and
+                  job.get("salvaged_bytes") == bad_start and
+                  "Partial recovery" in (job.get("message") or ""),
+                  repr(job))
             salvaged = da7.read_bytes()
             start, length = struct.unpack_from("<II", salvaged, 454)
             check("salvaged partition ends exactly before the bad region",

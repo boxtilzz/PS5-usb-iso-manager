@@ -221,6 +221,24 @@ guid_derive(const unsigned char base[16], uint32_t index,
   }
 }
 
+/* Per-filesystem derivation for CUSTOM mode: copy with (index + 1)
+ * added to the first four bytes as a little-endian integer.  Two
+ * same-type volumes on one stick get distinct serials instead of
+ * the identical leading bytes of the custom GUID. */
+static void
+guid_derive_fs(const unsigned char base[16], uint32_t index,
+               unsigned char out[16]) {
+  uint32_t add = index + 1;
+
+  memcpy(out, base, 16);
+  for(int i = 0; i < 4 && add; i++) {
+    uint32_t v = (uint32_t)out[i] + add;
+
+    out[i] = (unsigned char)(v & 0xffu);
+    add    = v >> 8;
+  }
+}
+
 /* ------------------------------------------------------------------ */
 /* patch management                                                    */
 /* ------------------------------------------------------------------ */
@@ -537,7 +555,8 @@ note_serial(image_patchset_t *ps, const char *what, const unsigned char *s,
 static int
 detect_and_patch_fs(image_patchset_t *ps, int fd, uint64_t part_off,
                     uint64_t part_size, int uuid_mode,
-                    const unsigned char *guid, rng_t *rng) {
+                    const unsigned char *guid, uint32_t part_index,
+                    rng_t *rng) {
   unsigned char bs[512];
   int           patch = (uuid_mode != IMAGE_UUID_KEEP);
 
@@ -573,7 +592,7 @@ detect_and_patch_fs(image_patchset_t *ps, int fd, uint64_t part_off,
     }
 
     unsigned char serial[4];
-    if(uuid_mode == IMAGE_UUID_CUSTOM) memcpy(serial, guid, 4); else rng_bytes(rng, serial, 4);
+    if(uuid_mode == IMAGE_UUID_CUSTOM) { unsigned char derived[16]; guid_derive_fs(guid, part_index, derived); memcpy(serial, derived, 4); } else rng_bytes(rng, serial, 4);
     memcpy(boot + 100, serial, 4);
     note_serial(ps, "exFAT volume serial", serial, 4);
 
@@ -637,7 +656,10 @@ detect_and_patch_fs(image_patchset_t *ps, int fd, uint64_t part_off,
 
     unsigned char serial[8];
     if(uuid_mode == IMAGE_UUID_CUSTOM) {
-      memcpy(serial, guid, 8);
+      unsigned char derived[16];
+
+      guid_derive_fs(guid, part_index, derived);
+      memcpy(serial, derived, 8);
     } else {
       rng_bytes(rng, serial, 8);
     }
@@ -690,7 +712,7 @@ detect_and_patch_fs(image_patchset_t *ps, int fd, uint64_t part_off,
 
       if(patch) {
         unsigned char serial[4];
-        if(uuid_mode == IMAGE_UUID_CUSTOM) memcpy(serial, guid, 4); else rng_bytes(rng, serial, 4);
+        if(uuid_mode == IMAGE_UUID_CUSTOM) { unsigned char derived[16]; guid_derive_fs(guid, part_index, derived); memcpy(serial, derived, 4); } else rng_bytes(rng, serial, 4);
         memcpy(bs + (is32 ? 67 : 39), serial, 4);
         note_serial(ps, is32 ? "FAT32 volume serial" : "FAT volume serial",
                     serial, 4);
@@ -737,7 +759,7 @@ detect_and_patch_fs(image_patchset_t *ps, int fd, uint64_t part_off,
         } else {
           unsigned char  u[16];
           if(uuid_mode == IMAGE_UUID_CUSTOM) {
-            memcpy(u, guid, 16);
+            guid_derive_fs(guid, part_index, u);
           } else {
             rng_bytes(rng, u, 16);
           }
@@ -1814,6 +1836,8 @@ image_build_patches(int fd, uint64_t image_size, uint64_t device_size,
   /* filesystem serial/UUID rewrites */
   if(opts->uuid_mode != IMAGE_UUID_KEEP) {
     if(is_gpt) {
+      uint32_t fs_idx = 0;
+
       for(uint32_t i = 0; i < g.num; i++) {
         const unsigned char *e = g.entries + (size_t)i * g.esz;
         int used = 0;
@@ -1829,7 +1853,8 @@ image_build_patches(int fd, uint64_t image_size, uint64_t device_size,
         uint64_t s = rd64(e + 32), n = rd64(e + 40);
         if(n >= s) {
           detect_and_patch_fs(ps, fd, s * 512, (n - s + 1) * 512,
-                              opts->uuid_mode, opts->guid, &r);
+                              opts->uuid_mode, opts->guid, fs_idx, &r);
+          fs_idx++;
         }
       }
     } else if(ps->table_type == 1) {
@@ -1840,17 +1865,18 @@ image_build_patches(int fd, uint64_t image_size, uint64_t device_size,
         if(e[4] && sz) {
           parts++;
           detect_and_patch_fs(ps, fd, (uint64_t)st * 512, (uint64_t)sz * 512,
-                              opts->uuid_mode, opts->guid, &r);
+                              opts->uuid_mode, opts->guid,
+                              (uint32_t)(parts - 1), &r);
         }
       }
       if(!parts) {
         /* superfloppy with a 0x55AA signature but no entries */
         detect_and_patch_fs(ps, fd, 0, image_size, opts->uuid_mode, opts->guid,
-                            &r);
+                            0, &r);
       }
     } else {
       detect_and_patch_fs(ps, fd, 0, image_size, opts->uuid_mode, opts->guid,
-                          &r);
+                          0, &r);
     }
   }
 

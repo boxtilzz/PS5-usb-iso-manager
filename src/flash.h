@@ -208,6 +208,8 @@ struct flash_job_s {
    * (1 only when a supplied expected digest matched the staged bytes). */
   int                   source_staged;
   int                   sanitize; /* binding.sanitize of running/last job */
+  int                   salvaged;
+  uint64_t              salvaged_bytes;
   /* 1 from the first attempted write to the target onward.  With
    * state==FJ_ERROR it distinguishes a partial/failed write (1) from
    * a preflight failure that left the target untouched (0). */
@@ -262,6 +264,8 @@ typedef struct {
    * digest is byte-stable but NOT publisher-verified. */
   int   source_staged;
   int   sanitize;    /* binding.sanitize of the running/last job */
+  int   salvaged;
+  uint64_t salvaged_bytes;
   uint64_t id;     /* running/last job identity (see flash_job_s) */
   int   pc_recovery; /* binding.pc_recovery of the running/last job */
   int   target_may_be_modified; /* see flash_job_t */

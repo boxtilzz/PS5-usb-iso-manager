@@ -93,9 +93,10 @@ download_http(const char *url, int out_fd, download_progress_fn progress,
     serve     = (const unsigned char *)manifest;
     serve_len = strlen(manifest);
   } else if(strstr(url, "CHECKSUM")) {
+    /* Dedicated per-artifact manifest as a bare digest: accepted
+     * only because the URL names the artifact (dedicated_bare). */
     snprintf(manifest, sizeof(manifest),
-             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  %s\n",
-             WORKSTATION_NAME);
+             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n");
     serve     = (const unsigned char *)manifest;
     serve_len = strlen(manifest);
   }

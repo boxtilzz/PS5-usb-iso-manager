@@ -181,11 +181,27 @@ main {
 }
 
 .actions {
-  display: flex;
-  align-items: center;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 14px;
-  margin: 18px 0;
+  align-items: start;
+  margin: 14px 0 18px;
 }
+.action-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 12px;
+  background: var(--card);
+}
+.action-group h3 { margin: 0 0 4px; font-size: 15px; }
+.action-group .btn { width: 100%; }
+.action-group .hint { margin: 0; }
+@media (max-width: 860px) { .actions { grid-template-columns: 1fr; } }
+.recent-list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.recent-list:empty { display: none; }
 .summary { flex: 1; color: var(--dim); }
 
 .btn {

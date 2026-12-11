@@ -33,15 +33,11 @@
     <section class="card step">
       <div class="step-head"><span class="num">1</span><h2>Choose image</h2></div>
       <div class="search"><input id="img-search" type="search" placeholder="Filter images…" autocomplete="off"></div>
-      <div id="images" class="list" role="radiogroup" aria-label="Images"></div>
+      <div id="images" class="list" role="radiogroup" aria-label="Images" tabindex="-1"></div>
       <div id="images-empty" class="empty">
         No images found. Put an <b>.iso</b>, <b>.img</b> or <b>.pup</b> on a USB
         stick or in <span class="mono">/data/PS5ISOManagerDownloads</span>, or download one below.
       </div>
-      <div class="diag-actions">
-        <button id="btn-img-check" type="button" class="btn small" disabled>Check SHA-256 of selected image</button>
-      </div>
-      <p id="img-check-status" class="hint" role="status"></p>
       <details class="download" open>
         <summary>Download an image</summary>
         <form id="download-form">
@@ -87,38 +83,49 @@
             <div class="diag-actions">
             <button id="download-start" type="submit" class="btn" disabled>Download</button>
             <button id="download-cancel" type="button" class="btn" hidden>Cancel</button>
+            <button id="btn-clear-recent" type="button" class="btn small">Clear recent links</button>
           </div>
         </form>
         <p id="download-error" class="hint error" role="alert"></p>
         <p id="download-status" class="hint" role="status"></p>
+        <div id="download-recent-list" class="recent-list"></div>
       </details>
     </section>
 
     <section class="card step">
       <div class="step-head"><span class="num">2</span><h2>Select drive</h2></div>
-      <div id="drives" class="list" role="radiogroup" aria-label="USB drives"></div>
+      <div id="drives" class="list" role="radiogroup" aria-label="USB drives" tabindex="-1"></div>
       <p id="drive-scan" class="hint" role="status"></p>
       <div id="drives-empty" class="empty">No USB drives detected.</div>
       <button id="btn-rescan" type="button" class="btn small">Check USB again</button>
     </section>
   </div>
 
+  <div id="flash-summary" class="summary">Select a drive</div>
   <div class="actions">
-    <div id="flash-summary" class="summary">Select a drive</div>
-    <button id="btn-restore" class="btn danger" type="button" disabled>Quick format FAT32</button>
-    <button id="btn-flash" class="btn primary" disabled>Flash with options</button>
-    <button id="btn-quickflash" class="btn" type="button" disabled>Quick flash</button>
-    <button id="btn-compare" class="btn small" type="button" disabled>Compare drive with image</button>
+    <section class="action-group">
+      <h3>Flash an image</h3>
+      <button id="btn-quickflash" class="btn primary" type="button" disabled>Quick flash</button>
+      <button id="btn-flash" class="btn" type="button" disabled>Flash with options</button>
+    </section>
+    <section class="action-group">
+      <h3>Repair a USB</h3>
+      <button id="btn-restore" class="btn danger" type="button" disabled>Erase and format FAT32</button>
+      <button id="btn-reset" class="btn danger" type="button" disabled>Erase to empty GPT</button>
+      <button id="btn-inspect" class="btn" type="button" disabled>Inspect USB</button>
+      <p class="hint">Erase/Format always verify, ignore flash options, and take the long whole-drive path.</p>
+    </section>
+    <section class="action-group">
+      <h3>Verify without writing</h3>
+      <button id="btn-img-check" type="button" class="btn" disabled>Check SHA-256 of selected image</button>
+      <button id="btn-compare" class="btn" type="button" disabled>Compare image bytes on drive</button>
+      <p id="img-check-status" class="hint" role="status"></p>
+      <p id="drive-check-status" class="hint" role="status"></p>
+    </section>
   </div>
-  <p id="drive-check-status" class="hint" role="status"></p>
 
   <details class="card options">
     <summary>Advanced options</summary>
-    <div class="diag-actions">
-      <button id="btn-inspect" class="btn small" type="button" disabled>Inspect only</button>
-      <button id="btn-reset" class="btn danger" type="button" disabled>Erase to empty GPT</button>
-    </div>
-    <p class="hint">Erase and Restore always verify, and ignore the flash options below.</p>
     <label class="opt">
       <input id="pc-recovery-preset" type="checkbox" disabled>
       <span>Clean Linux recovery USB</span>
@@ -126,8 +133,8 @@
     </label>
     <label class="opt">
       <input type="checkbox" id="opt-sanitize">
-      <span>Sanitize entire drive before flashing</span>
-      <em class="hint">random-overwrites every sector outside the image and verifies it; use for sticks that carried malware or unknown data (verify + wipe are forced on)</em>
+      <span>Sanitize leftover space after writing</span>
+      <em class="hint">random-fills everything outside the image and verifies it; use for sticks that carried malware or unknown data (verify + wipe forced on)</em>
     </label>
     <fieldset id="custom-flash-options" class="custom-flash-options" aria-label="Custom flash options">
     <label class="opt"><input type="checkbox" id="opt-verify" checked>
@@ -140,8 +147,8 @@
       <span>Mark leftover as hidden partition</span>
       <em class="hint">no filesystem, no drive letter</em></label>
     <label class="opt"><input type="checkbox" id="opt-overwrite">
-      <span>Wipe entire drive first</span>
-      <em class="hint">slow, most thorough</em></label>
+      <span>Erase leftover space too</span>
+      <em class="hint">same leftover random-fill as above for images; forces the wipe for PUP sticks</em></label>
     <label class="opt"><input type="checkbox" id="opt-uuid">
       <span>Change drive IDs</span>
       <em class="hint">random — or derived from the exact custom GUID below (disk GUID, partition GUIDs, MBR signature, filesystem serials)</em></label>
@@ -149,6 +156,7 @@
       <input type="text" id="opt-guid" placeholder="Custom GUID, e.g. 123e4567-e89b-42d3-a456-426614174000" spellcheck="false">
       <div class="hint">Used exactly for the GPT disk GUID / MBR disk signature; partition GUIDs and filesystem serials are derived from it.</div>
     </div>
+</fieldset>
     <label class="opt"><input type="checkbox" id="opt-dry">
       <span>Dry run (no writes)</span>
       <em class="hint">checks the image without writing or unmounting the drive</em></label>
@@ -156,7 +164,6 @@
       <input type="text" id="opt-sha" placeholder="Expected SHA-256 (optional) — refuses to write on mismatch" spellcheck="false">
       <div class="hint">Paste the checksum from the image's download page. If supplied it must be exactly 64 hex characters and must match the source before anything is written, otherwise the flash is refused. Without it the image is written as-is: its computed hash is still shown in the result, but that alone does not prove authenticity.</div>
     </div>
-</fieldset>
 </details>
 
   <section id="progress" class="card progress hidden">
@@ -215,6 +222,7 @@
     <p id="m-text"></p>
     <p>Type <code id="m-code"></code> to confirm:</p>
     <input id="m-input" autocomplete="off" spellcheck="false">
+    <p id="m-expiry" class="hint" role="status"></p>
     <div class="modal-actions">
       <button id="m-cancel" class="btn">Cancel</button>
       <button id="m-go" class="btn primary" disabled>Flash!</button>

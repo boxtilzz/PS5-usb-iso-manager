@@ -60,7 +60,7 @@ cmp_image(const void *a, const void *b) {
 
 static void
 add_image(image_info_t *out, int *count, int max, const char *path,
-          uint64_t size, int kind) {
+          const struct stat *st, int kind) {
   if(*count >= max) {
     return;
   }
@@ -73,8 +73,20 @@ add_image(image_info_t *out, int *count, int max, const char *path,
   snprintf(out[*count].path, sizeof(out[*count].path), "%s", path);
   snprintf(out[*count].name, sizeof(out[*count].name), "%s",
            path_basename(path));
-  out[*count].size = size;
+  out[*count].size = (uint64_t)st->st_size;
   out[*count].kind = kind;
+  out[*count].dev  = (uint64_t)st->st_dev;
+  out[*count].ino  = (uint64_t)st->st_ino;
+#if defined(__linux__)
+  out[*count].mtime_sec  = (int64_t)st->st_mtim.tv_sec;
+  out[*count].mtime_nsec = (long)st->st_mtim.tv_nsec;
+#elif defined(__FreeBSD__) || defined(__PROSPERO__)
+  out[*count].mtime_sec  = (int64_t)st->st_mtimespec.tv_sec;
+  out[*count].mtime_nsec = (long)st->st_mtimespec.tv_nsec;
+#else
+  out[*count].mtime_sec  = (int64_t)st->st_mtime;
+  out[*count].mtime_nsec = 0;
+#endif
   (*count)++;
 }
 
@@ -131,7 +143,7 @@ scan_dir(struct scan_ctx *s, const char *base) {
 
     int kind = kind_for_name(dp->d_name);
     if(kind >= 0 && st.st_size > 0) {
-      add_image(s->out, s->count, s->max, path, (uint64_t)st.st_size, kind);
+      add_image(s->out, s->count, s->max, path, &st, kind);
     }
   }
 

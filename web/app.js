@@ -98,27 +98,44 @@ function renderConn(up) {
 }
 
 var imagesEmptyHTML = null;
+var imgListSig = null;
 
 function renderImages() {
   var st = S.status;
   var q = ($("img-search").value || "").toLowerCase();
   var list = $("images");
-  list.innerHTML = "";
-
   var imgs = (st && st.images) ? st.images : [];
   var shown = 0;
+  var rows = [];
+  var sig = q + "|" + (S.image || "") + "|" + imgs.map(function (i) {
+    return i.path + ":" + i.size + ":" + (i.mtime_sec || 0) + ":" + (i.ino || 0);
+  }).join("|");
+  var ae = document.activeElement;
+  var focusKey = ae && ae._rowkey ? ae._rowkey : null;
 
   imgs.forEach(function (img) {
     if (q && img.name.toLowerCase().indexOf(q) < 0 &&
         img.path.toLowerCase().indexOf(q) < 0) return;
     shown++;
+  });
+
+  if (sig === imgListSig && list.children && list.children.length) {
+    return; /* unchanged: keep nodes and controller focus as-is */
+  }
+  imgListSig = sig;
+  list.innerHTML = "";
+
+  imgs.forEach(function (img) {
+    if (q && img.name.toLowerCase().indexOf(q) < 0 &&
+        img.path.toLowerCase().indexOf(q) < 0) return;
 
     var kind = img.kind === "pup" ? "PS5 PUP"
              : img.kind === "img" ? "IMG" : "ISO";
     var div = document.createElement("div");
-    div.className = "item" +
-      (S.image === img.path ? " sel" : "");
+
+    div.className = "item" + (S.image === img.path ? " sel" : "");
     div.tabIndex = 0;
+    div._rowkey = img.path;
     if (div.setAttribute) {
       div.setAttribute("role", "radio");
       div.setAttribute("aria-checked", S.image === img.path ? "true" : "false");
@@ -133,13 +150,26 @@ function renderImages() {
       renderImages();
       updateActions();
     };
+
     div.onclick = selectImage;
     div.onkeydown = function (e) {
       if (e.key === "Enter" || e.key === " ") {
         e.preventDefault();
         selectImage();
+      } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        var idx = rows.indexOf(div);
+        var nx = idx + (e.key === "ArrowDown" ? 1 : -1);
+
+        while (nx >= 0 && nx < rows.length && rows[nx].tabIndex < 0) {
+          nx += (e.key === "ArrowDown" ? 1 : -1);
+        }
+        if (nx >= 0 && nx < rows.length && rows[nx].focus) {
+          e.preventDefault();
+          rows[nx].focus();
+        }
       }
     };
+    rows.push(div);
     list.appendChild(div);
   });
 
@@ -151,24 +181,51 @@ function renderImages() {
     : (imgs.length
         ? 'No images match your filter. Clear the filter to see all images.'
         : imagesEmptyHTML);
+
+  if (focusKey) {
+    var target = null;
+
+    for (var i = 0; i < rows.length; i++) {
+      if (rows[i]._rowkey === focusKey) { target = rows[i]; break; }
+    }
+    if (!target && rows.length) target = rows[0];
+    if (target && target.focus) target.focus();
+  }
 }
+
+var drvListSig = null;
 
 function renderDrives() {
   var st = S.status;
   var list = $("drives");
-  list.innerHTML = "";
-
   var drives = (st && st.drives) ? st.drives : [];
   var scan = st && st.scan;
+  var sig = (S.drive || "") + "|" + (scan && scan.ready ? "r" : "-") +
+    (scan && scan.stalled ? "s" : "-") + "|" + drives.map(function (d) {
+      return d.path + ":" + d.size + ":" + d.sector + ":" +
+        (d.protected ? 1 : 0) + (d.accessible ? 1 : 0) + ":" +
+        (d.diagnosis_label || "") + ":" + (d.mounts || []).join(",");
+    }).join("|");
+  var ae = document.activeElement;
+  var focusKey = ae && ae._rowkey ? ae._rowkey : null;
+  var rows = [];
+  var shown = 0;
+
   $("drive-scan").textContent = scan && scan.stalled
     ? "USB scan is taking too long. Reconnect the stick and wait for it to reappear."
     : (scan && !scan.ready ? "Checking USB drives…" : "");
-  var shown = 0;
+
+  if (sig === drvListSig && list.children && list.children.length) {
+    return;
+  }
+  drvListSig = sig;
+  list.innerHTML = "";
 
   drives.forEach(function (d) {
     var label = "/dev/" + d.name;
     var mounts = (d.mounts || []).join(", ");
     var sub = [];
+
     if (d.size_known) sub.push(fmtBytes(d.size));
     else sub.push("size unknown");
     if (mounts) sub.push("mounted at " + esc(mounts));
@@ -179,9 +236,11 @@ function renderDrives() {
 
     var div = document.createElement("div");
     var cls = "item";
+
     if (S.drive === d.path) cls += " sel";
     if (d["protected"] || !d.accessible) cls += " dis";
     div.className = cls;
+    div._rowkey = d.path;
 
     var blocked = d["protected"] || !d.accessible;
     var labelText = d.diagnosis_label || (blocked ? "Blocked" : "USB disk");
@@ -208,20 +267,45 @@ function renderDrives() {
         renderDrives();
         updateActions();
       };
+
       div.onclick = selectDrive;
       div.onkeydown = function (e) {
         if (e.key === "Enter" || e.key === " ") {
           e.preventDefault();
           selectDrive();
+        } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+          var idx = rows.indexOf(div);
+          var nx = idx + (e.key === "ArrowDown" ? 1 : -1);
+
+          while (nx >= 0 && nx < rows.length && rows[nx].tabIndex < 0) {
+            nx += (e.key === "ArrowDown" ? 1 : -1);
+          }
+          if (nx >= 0 && nx < rows.length && rows[nx].focus) {
+            e.preventDefault();
+            rows[nx].focus();
+          }
         }
       };
     }
     shown++;
+    rows.push(div);
     list.appendChild(div);
   });
 
   $("drives-empty").style.display =
     shown || (scan && !scan.ready) ? "none" : "";
+
+  if (focusKey) {
+    var target = null;
+    var firstEnabled = null;
+
+    for (var i = 0; i < rows.length; i++) {
+      if (!firstEnabled && rows[i].tabIndex >= 0) firstEnabled = rows[i];
+      if (rows[i]._rowkey === focusKey) target = rows[i];
+    }
+    target = target || firstEnabled;
+    if (target && target.focus) target.focus();
+  }
 }
 
 function selectedImage() {
@@ -264,7 +348,7 @@ function updateActions() {
     $("btn-compare").disabled = true;
     sum.textContent = drv && !unavailable && drv.recoverable !== false &&
       drv.mounts_known === true && !(drv.mounts || []).length
-      ? "USB detected but not mounted. For PS5 storage, Quick format FAT32 erases this drive. If you need its files, stop and back them up on another computer."
+      ? "USB detected but not mounted. For PS5 storage, Erase and format FAT32 erases this drive. If you need its files, stop and back them up on another computer."
       : (drv ? "Choose a drive action or an image to flash." : "Select a drive");
     return;
   }
@@ -349,8 +433,9 @@ function showResult(job, st) {
   var ok = job.state === "done";
   title.textContent = job.state === "cancelled"
     ? "Cancelled"
-    : (ok ? "Done" : "Failed");
-  title.style.color = ok ? "var(--ok)"
+    : (ok ? (job.salvaged ? "Partial recovery" : "Done") : "Failed");
+  title.style.color = ok
+    ? (job.salvaged ? "var(--warn)" : "var(--ok)")
     : (job.state === "cancelled" ? "var(--warn)" : "var(--bad)");
   msg.textContent = job.error || job.message || "";
   if (!ok && job.target_may_be_modified) {
@@ -399,11 +484,17 @@ function showResult(job, st) {
 
   if (ok && !job.dry_run) {
     $("alert").classList.remove("hidden");
-    $("alert").textContent = job.mode === "reset"
-      ? "The USB has an empty GPT and no filesystem, so it will not mount. If you want ordinary PS5 USB storage, use Restore FAT32 instead."
+    $("alert").textContent = job.salvaged
+      ? "Partial recovery only: " + fmtBytes(job.salvaged_bytes) + " of " +
+        fmtBytes(job.device_size) +
+        " were erased and verified. The remainder was not erased or " +
+        "verified — this stick may fail again and should not be trusted " +
+        "for recovery media."
+      : (job.mode === "reset"
+      ? "The USB has an empty GPT and no filesystem, so it will not mount. If you want ordinary PS5 USB storage, use Erase and format FAT32 instead."
       : (job.mode === "restore"
         ? "FAT32 passed read-back. Safely remove and reconnect the USB, then tap Check USB again. A successful write does not confirm the PS5 mounted it."
-        : "You can now remove the drive. The console may ask to reformat it next time — that is normal after a raw write.");
+        : "You can now remove the drive. The console may ask to reformat it next time — that is normal after a raw write."));
   } else {
     $("alert").classList.add("hidden");
   }
@@ -413,10 +504,36 @@ function showResult(job, st) {
 
 /* ---------------------------------------------------------------- */
 
+function checksumText(p) {
+  if (p && p.sha256) {
+    return "Checksum " + p.sha256 + " (source: " + (p.sha_source || "manual") + ")";
+  }
+  return "Checksum: none supplied (no manual digest, sidecar, download " +
+    "record or pin; computed hash shown after, not publisher-verified)";
+}
+
+/* Effective options exactly as the server preview bound them —
+ * the confirmation dialog must describe these, not the checkbox
+ * states (which the server may override, e.g. sanitize/preset). */
+function effectiveOptionsText(p) {
+  p = p || {};
+  return "Effective options (server): verify " + (p.verify ? "on" : "off") +
+    ", dry run " + (p.dry_run ? "on" : "off") +
+    ", leftover " + (p.overwrite_all ? "random wipe" :
+      (p.fill ? "random fill" : "untouched")) +
+    ", hidden reserve " + (p.reserve ? "on" : "off") +
+    ", IDs " + (p.uuid_mode === "custom" && p.guid ? ("custom " + p.guid) :
+      (p.uuid_mode || "keep")) +
+    (p.sanitize ? ", sanitize forced" : "") +
+    (p.pc_recovery ? ", clean-recovery preset" : "") + ". " +
+    checksumText(p) + ".";
+}
+
 /* One-tap flash with safe defaults: verify on, IDs unchanged, no
- * fill/reserve/wipe, checksum auto-filled server-side from a
- * sidecar file or preset pin.  The typed confirmation still
- * applies; use "Flash with options" for anything else. */
+ * fill/reserve/wipe — but explicit Dry run / Sanitize / SHA-256
+ * settings are carried, never silently dropped.  The typed
+ * confirmation still applies; use "Flash with options" for
+ * anything else. */
 function openQuickFlash() {
   var img = selectedImage();
   var drv = selectedDrive();
@@ -426,27 +543,30 @@ function openQuickFlash() {
   body = {
     mode: img.kind === "pup" ? "pup" : "image",
     pc_recovery: false,
-    sanitize: false,
+    sanitize: $("opt-sanitize").checked,
     source: img.path,
     device: drv.path,
     verify: true,
-    dry: false,
+    dry: $("opt-dry").checked,
     fill: false,
     reserve: false,
     overwrite: false,
     uuid: "keep",
     guid: "",
-    sha256: ""
+    sha256: ($("opt-sha").value || "").trim().toLowerCase().replace(/[\s-]/g, "")
   };
   previewDriveJob("/api/flash", body, function (preview) {
-    $("m-title").textContent = "Confirm quick flash";
-    $("m-text").textContent = "Quick flash (verify on, drive IDs unchanged, " +
-      "leftover space untouched; checksum auto-filled from a sidecar " +
-      "file or preset pin when available): " +
-      img.name + " (" + fmtBytes(preview.source_size) + ") → " + preview.device +
-      " (" + fmtBytes(preview.size) + ", " + preview.sector +
-      "-byte sectors). Everything currently on the drive will be lost.";
-    showConfirm(preview.confirm, "Flash USB");
+    $("m-title").textContent = preview.dry_run
+      ? "Inspect an image and USB" : "Confirm quick flash";
+    $("m-text").textContent = img.name + " (" + fmtBytes(preview.source_size) + ") → " + preview.device +
+      " (" + fmtBytes(preview.size) + ", " + preview.sector + "-byte sectors). " +
+      (preview.dry_run
+        ? "Inspection only. The USB will not be written or unmounted. " +
+          effectiveOptionsText(preview)
+        : "Quick flash. " + effectiveOptionsText(preview) +
+          " Everything currently on the drive will be lost.");
+    showConfirm(preview.confirm, preview.dry_run ? "Inspect only" : "Flash USB",
+                preview.expires_in);
   });
 }
 
@@ -472,27 +592,21 @@ function openModal() {
     guid: uuid === "custom" ? guid : "",
     sha256: ($("opt-sha").value || "").trim().toLowerCase().replace(/[\s-]/g, "")
   };
-  var optText = preset
-    ? "Clean Linux recovery preset: the flash options below are ignored; the server enforces verify, full wipe and unchanged IDs. "
-    : (body.sanitize
-        ? "Sanitize: whole drive wiped and verified (forced). "
-        : "") +
-      "Options: verify " + (body.verify ? "on" : "off") +
-      ", leftover space " + (body.overwrite ? "random wipe" :
-        (body.fill ? "random fill" : "untouched")) +
-      ", hidden reserve " + (body.reserve ? "on" : "off") +
-      ", IDs " + (body.uuid === "keep" ? "unchanged" :
-        (body.uuid === "custom" ? "custom " + body.guid : "random")) + ". ";
-  var details = (preset
-    ? "The whole USB will be wiped. The image layout and IDs will be preserved and the result read back. "
-    : (body.overwrite ? "The whole USB will be overwritten before flashing. " : "")) + optText;
   previewDriveJob("/api/flash", body, function (preview) {
-    $("m-title").textContent = body.dry ? "Inspect an image and USB" : "Confirm USB flash";
+    var details = (preset
+      ? "Clean Linux recovery preset: the whole USB will be wiped, layout and IDs preserved, result read back. "
+      : "") + effectiveOptionsText(preview) +
+      ((preview.overwrite_all || preview.fill) && !preview.dry_run
+        ? " Leftover space will be random-filled after the image is written and verified. "
+        : "");
+
+    $("m-title").textContent = preview.dry_run ? "Inspect an image and USB" : "Confirm USB flash";
     $("m-text").textContent = img.name + " (" + fmtBytes(preview.source_size) + ") → " + preview.device + " (" +
       fmtBytes(preview.size) + ", " + preview.sector + "-byte sectors). " +
-      (body.dry ? "Inspection only. The USB will not be written or unmounted."
-                : details + " Everything currently on the drive will be lost.");
-    showConfirm(preview.confirm, body.dry ? "Inspect only" : "Flash USB");
+      (preview.dry_run ? "Inspection only. The USB will not be written or unmounted."
+                       : details + " Everything currently on the drive will be lost.");
+    showConfirm(preview.confirm, preview.dry_run ? "Inspect only" : "Flash USB",
+                preview.expires_in);
   });
 }
 
@@ -505,12 +619,15 @@ function openEraseModal(restore) {
   if (S.busy || S.previewPending || !drv || !drv.accessible || drv.protected ||
       drv.recoverable === false) return;
   previewDriveJob(restore ? "/api/restore" : "/api/reset", { device: drv.path }, function (preview) {
-    $("m-title").textContent = restore ? "Confirm FAT32 restore" : "Confirm USB erase";
+    $("m-title").textContent = restore ? "Confirm erase and format FAT32" : "Confirm USB erase";
     $("m-text").textContent = "Erase " + preview.device + " (" + fmtBytes(preview.size) +
       ", " + preview.sector + "-byte sectors)? All addressable sectors will be overwritten and checked. " +
-      (restore ? "One empty FAT32 volume will be created. " : "A new disk GUID and an empty GPT will be written. ") +
+      (restore
+        ? "One empty FAT32 volume will be created. If a bad sector is found beyond the FAT32 metadata, only the healthy prefix is formatted and reported as a partial recovery. "
+        : "A new disk GUID and an empty GPT will be written; no mountable volume will remain until you format or flash it. ") +
       "All files and partitions will be lost.";
-    showConfirm(preview.confirm, restore ? "Restore FAT32" : "Erase USB");
+    showConfirm(preview.confirm, restore ? "Erase and format FAT32" : "Erase USB",
+                preview.expires_in);
   });
 }
 
@@ -546,18 +663,61 @@ function previewDriveJob(route, body, render) {
   });
 }
 
-function showConfirm(code, label) {
+var confirmTimer = null;
+var confirmDeadline = 0;
+var lastFocusEl = null;
+
+function clearConfirmTimer() {
+  if (confirmTimer !== null && typeof clearInterval === "function") {
+    clearInterval(confirmTimer);
+  }
+  confirmTimer = null;
+}
+
+function tickConfirmExpiry() {
+  var el = $("m-expiry");
+  var left = Math.max(0, Math.ceil((confirmDeadline - Date.now()) / 1000));
+
+  if (left <= 0) {
+    closeModal();
+    showAlert("Confirmation expired before it was submitted. Nothing " +
+              "was written. Preview again when ready.");
+    return;
+  }
+  el.textContent = "Confirmation expires in " + left + "s. Let it expire " +
+    "and preview again — nothing is written until you confirm.";
+}
+
+function showConfirm(code, label, expiresIn) {
+  var ae = document.activeElement;
+
+  lastFocusEl = ae && ae !== document.body ? ae : null;
   $("m-code").textContent = code;
   $("m-input").value = "";
   $("m-go").textContent = label;
   $("m-go").disabled = true;
+  $("m-expiry").textContent = "";
   $("modal").classList.remove("hidden");
-  $("m-input").focus();
+  clearConfirmTimer();
+  if (expiresIn && expiresIn > 0) {
+    confirmDeadline = Date.now() + expiresIn * 1000;
+    tickConfirmExpiry();
+    if (typeof setInterval === "function") {
+      confirmTimer = setInterval(tickConfirmExpiry, 250);
+    }
+  }
+  /* Cancel first: a stray Enter/controller press must not confirm. */
+  $("m-cancel").focus();
 }
 
 function closeModal() {
+  clearConfirmTimer();
   S.driveApproval = null;
   $("modal").classList.add("hidden");
+  if (lastFocusEl && lastFocusEl.focus && lastFocusEl !== $("m-cancel")) {
+    try { lastFocusEl.focus(); } catch (e) {}
+  }
+  lastFocusEl = null;
 }
 
 function startFlash() {
@@ -592,7 +752,9 @@ function renderDownload(job) {
   $("download-cancel").hidden = !job.busy;
   $("download-torrent-option").hidden = !job.torrents;
   var recent = job.recent || [];
-  var sig = recent.map(function (e) { return e.url; }).join("\n");
+  var sig = recent.map(function (e) {
+    return e.url + "|" + (e.name || "") + "|" + (e.sha256 || "");
+  }).join("\n");
 
   if (sig !== lastRecentSig) {
     lastRecentSig = sig;
@@ -696,34 +858,55 @@ function downloadHistory() {
 
 function renderDownloadHistory(serverList) {
   var list = $("download-history");
+  var box = $("download-recent-list");
   var merged = [];
   var seen = {};
 
-  if (!list) return;
-  list.innerHTML = "";
   (serverList || []).concat(downloadHistory()).forEach(function (e) {
-    var o;
-
     if (!e || !e.url || seen[e.url]) return;
     seen[e.url] = true;
     merged.push(e);
-    o = document.createElement("option");
-    o.value = e.url;
-    o.label = e.name || "";
-    list.appendChild(o);
   });
+  if (list) {
+    list.innerHTML = "";
+    merged.forEach(function (e) {
+      var o = document.createElement("option");
+
+      o.value = e.url;
+      o.label = e.name || "";
+      list.appendChild(o);
+    });
+  }
+  if (box) {
+    box.innerHTML = "";
+    merged.forEach(function (e) {
+      var b = document.createElement("button");
+
+      b.type = "button";
+      b.className = "btn small";
+      b.textContent = (e.name || e.url) +
+        (e.sha256 ? " · sha256:" + String(e.sha256).slice(0, 8) + "…" : "");
+      b.onclick = function () {
+        $("download-source").value = "custom";
+        $("download-url").value = e.url || "";
+        $("download-name").value = e.name || "";
+        if (e.sha256) $("download-sha").value = e.sha256;
+        applyDownloadSource();
+      };
+      box.appendChild(b);
+    });
+  }
   return merged;
 }
 
-/* Controller browsers make retyping long URLs painful: remember
- * recent custom downloads in this browser profile and offer them
- * in the URL field's dropdown; prefill the most recent one. */
 function rememberDownload(url, name) {
   var h;
 
-  if (!url) return;
+  /* Signed/private URLs (query signatures or userinfo) are never
+   * persisted in this browser profile by default. */
+  if (!url || /[?@]/.test(url)) return;
   h = downloadHistory().filter(function (e) { return e && e.url !== url; });
-  h.unshift({ url: url, name: name || "" });
+  h.unshift({ url: url, name: name || "", sha256: "" });
   try {
     localStorage.setItem(DL_HISTORY_KEY, JSON.stringify(h.slice(0, 5)));
   } catch (e) {}
@@ -860,11 +1043,20 @@ function stopForUpdate(restart) {
 
 function renderPresetCheck(st) {
   var c = st.preset_check;
-  var el, use;
+  var el, use, selected;
 
   if (!c) return;
   el = $("preset-check-status");
   use = $("btn-preset-use");
+  selected = $("download-source").value;
+  if (c.preset && selected && c.preset !== selected) {
+    el.className = "hint";
+    use.hidden = true;
+    el.textContent = c.busy
+      ? "Fetching publisher checksum for " + c.preset + "…"
+      : "";
+    return;
+  }
   if (c.busy) {
     el.className = "hint";
     el.textContent = "Fetching publisher checksum…";
@@ -887,23 +1079,38 @@ function renderPresetCheck(st) {
   }
 }
 
+function sameImageIdentity(c, img) {
+  if (!c || !img || c.path !== img.path) return false;
+  if (img.size !== undefined && c.total && Number(c.total) !== Number(img.size)) return false;
+  if (c.ino && img.ino && Number(c.ino) !== Number(img.ino)) return false;
+  if (c.mtime_sec && img.mtime_sec && Number(c.mtime_sec) !== Number(img.mtime_sec)) return false;
+  return true;
+}
+
 function renderImageCheck(st) {
   var c = st.image_check;
   var el;
+
   if (!c) return;
   el = $("img-check-status");
+  if (!sameImageIdentity(c, selectedImage())) {
+    el.className = "hint";
+    el.textContent = c.busy ? "Checking SHA-256 of another image…" : "";
+    return;
+  }
   if (c.busy) {
     el.className = "hint";
     el.textContent = "Checking SHA-256… " + fmtBytes(c.done) +
       (c.total ? " / " + fmtBytes(c.total) : "");
   } else if (c.state === 2) {
     el.className = "hint";
-    el.textContent = (c.expected ? "SHA-256 matches: " : "Computed SHA-256: ") +
-      c.computed;
+    el.textContent = (c.expected
+      ? "SHA-256 matches (" + (c.sha_source || "manual") + "): "
+      : "Computed SHA-256 (no reference): ") + c.computed;
   } else if (c.state === 3) {
     el.className = "hint error";
-    el.textContent = "SHA-256 mismatch. Computed: " + c.computed +
-      " Expected: " + c.expected;
+    el.textContent = "SHA-256 mismatch (" + (c.sha_source || "manual") +
+      "). Computed: " + c.computed + " Expected: " + c.expected;
   } else if (c.state === 4) {
     el.className = "hint error";
     el.textContent = c.error || "Image check failed.";
@@ -912,17 +1119,33 @@ function renderImageCheck(st) {
 
 function renderDriveCheck(st) {
   var c = st.drive_check;
-  var el;
+  var el, img, drv, mine;
+
   if (!c) return;
   el = $("drive-check-status");
+  img = selectedImage();
+  drv = selectedDrive();
+  mine = img && drv && c.source === img.path && c.device === drv.path &&
+    sameImageIdentity({
+      path: c.source, total: c.total, ino: c.src_ino,
+      mtime_sec: c.src_mtime_sec,
+    }, img) &&
+    (!drv.size || !c.dev_size || Number(c.dev_size) === Number(drv.size)) &&
+    (!drv.sector || !c.sector || Number(c.sector) === Number(drv.sector));
+  if (!mine) {
+    el.className = "hint";
+    el.textContent = c.busy ? "Comparing another drive/image…" : "";
+    return;
+  }
   if (c.busy) {
     el.className = "hint";
-    el.textContent = "Comparing drive with image… " + fmtBytes(c.compared) +
+    el.textContent = "Comparing image bytes on drive… " + fmtBytes(c.compared) +
       (c.total ? " / " + fmtBytes(c.total) : "");
   } else if (c.state === 2) {
     el.className = "hint";
-    el.textContent = "Drive matches the image exactly (" +
-      fmtBytes(c.compared) + " compared).";
+    el.textContent = "Image bytes match the drive prefix exactly (" +
+      fmtBytes(c.compared) +
+      " compared; drive tail beyond the image was not checked).";
   } else if (c.state === 3) {
     el.className = "hint error";
     el.textContent = "Drive differs from image: " + c.diff_sectors +
@@ -1108,6 +1331,30 @@ window.addEventListener("DOMContentLoaded", function () {
 
   $("btn-flash").addEventListener("click", openModal);
   $("btn-quickflash").addEventListener("click", openQuickFlash);
+  $("btn-clear-recent").addEventListener("click", function () {
+    api("/api/download/recent/clear", {}).then(function (r) {
+      if (r.status !== 202 && r.status !== 200) {
+        showAlert(r.json.error || "Could not clear recent links.");
+      }
+      try { localStorage.removeItem(DL_HISTORY_KEY); } catch (e) {}
+      lastRecentSig = null;
+      downloadPrefilled = false;
+      renderDownloadHistory([]);
+      poll();
+    }).catch(function () { showAlert("Could not clear recent links."); });
+  });
+  $("modal").addEventListener("keydown", function (e) {
+    var f, idx;
+
+    if (e.key !== "Tab") return;
+    f = [$("m-cancel"), $("m-input"), $("m-go")].filter(function (x) {
+      return x && !x.disabled;
+    });
+    idx = f.indexOf(document.activeElement);
+    if (idx < 0 || !f.length) return;
+    e.preventDefault();
+    f[(idx + (e.shiftKey ? -1 : 1) + f.length) % f.length].focus();
+  });
   $("btn-preset-check").addEventListener("click", function () {
     api("/api/preset/check", { preset: $("download-source").value })
       .then(function (r) {

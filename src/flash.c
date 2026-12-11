@@ -2280,6 +2280,10 @@ restore_worker(flash_job_t *j, int devfd) {
     if(salvage_at) {
       usable   = salvage_at;
       salvaged = 1;
+      pthread_mutex_lock(&j->lock);
+      j->salvaged        = 1;
+      j->salvaged_bytes  = usable;
+      pthread_mutex_unlock(&j->lock);
       note_add(j,
                "bad sector at +%llu: formatting only the healthy %llu "
                "bytes before it; the rest of the stick is left unused",
@@ -2320,15 +2324,27 @@ restore_worker(flash_job_t *j, int devfd) {
       goto out;
     }
     tick(j, metadata);
-    note_add(j, "Verified every sector erased before formatting.");
+    if(salvaged) {
+      note_add(j, "Verified every sector of the salvaged region erased before formatting.");
+    } else {
+      note_add(j, "Verified every sector erased before formatting.");
+    }
     note_add(j, "Verified one empty FAT32 partition and both FAT copies.");
     if(salvaged) {
+      char msg[256];
+
       note_add(j,
                "Formatted only the healthy %llu bytes before the bad "
                "sector; the remainder of the stick was not used.",
                (unsigned long long)usable);
+      snprintf(msg, sizeof(msg),
+               "Partial recovery: formatted and verified %llu of %llu "
+               "bytes; the rest was not erased",
+               (unsigned long long)usable, (unsigned long long)size);
+      set_state(j, FJ_DONE, "Done", msg);
+    } else {
+      set_state(j, FJ_DONE, "Done", "USB erased and FAT32 volume verified.");
     }
-    set_state(j, FJ_DONE, "Done", "USB erased and FAT32 volume verified.");
     goto out;
   }
 
@@ -3336,8 +3352,8 @@ worker(void *arg) {
   }
   if(j->sanitize && !j->dry_run) {
     note_add(j,
-             "sanitize mode: whole drive random-overwritten before "
-             "writing; leftover space verified byte-for-byte");
+             "sanitize mode: leftover space after the image is "
+             "random-filled and verified byte-for-byte");
   }
 
   /* ---- decide what gets erased ---- */
@@ -3775,6 +3791,8 @@ flash_start_bound(flash_job_t *j, const flash_binding_t *binding,
   j->binding = b;
   j->binding_valid = 1;
   j->sanitize      = b.sanitize ? 1 : 0;
+  j->salvaged      = 0;
+  j->salvaged_bytes = 0;
   j->source_staged = 0;
   j->target_may_be_modified = 0;
   j->fill_seed = 0;
@@ -3911,6 +3929,8 @@ flash_snapshot(flash_job_t *j, flash_snapshot_t *s) {
   s->sha_checked = j->sha_checked;
   s->source_staged = j->source_staged;
   s->sanitize      = j->sanitize;
+  s->salvaged      = j->salvaged;
+  s->salvaged_bytes = j->salvaged_bytes;
   s->id            = j->id;
   s->pc_recovery   = j->binding_valid ? (j->binding.pc_recovery ? 1 : 0) : 0;
   s->target_may_be_modified = j->target_may_be_modified;

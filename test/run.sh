@@ -105,15 +105,17 @@ for t in "$SFDISK" "$TRUNCATE" "$MKFSVFAT"; do
   [ -x "$t" ] || { say "missing tool: $t (apt-get install fdisk dosfstools)"; exit 1; }
 done
 
-# 4MB GPT image with a FAT32 partition, then a plain MBR image
-"$TRUNCATE" -s 4M "$SB/images/gpt.iso"
+# 6MB GPT image with two FAT32 partitions, then a plain MBR image
+"$TRUNCATE" -s 6M "$SB/images/gpt.iso"
 "$MKFSVFAT" -C -F 32 "$SB/part.vfat" 2048 >/dev/null
 "$SFDISK" "$SB/images/gpt.iso" >/dev/null <<EOF
 label: gpt
 unit: sectors
 start=2048, size=4096, type=U
+start=6144, size=4096, type=U
 EOF
 dd if="$SB/part.vfat" of="$SB/images/gpt.iso" bs=512 seek=2048 conv=notrunc status=none
+dd if="$SB/part.vfat" of="$SB/images/gpt.iso" bs=512 seek=6144 conv=notrunc status=none
 
 truncate -s 2M "$SB/images/mbr.iso"
 "$MKFSVFAT" -C -F 16 "$SB/part2.vfat" 1024 >/dev/null
@@ -410,7 +412,7 @@ src  = open(os.path.join(sb, "images/gpt.iso"), "rb").read()
 disk = open(os.path.join(sb, "dev/da0"), "rb").read()
 img_size = len(src)
 dev_size = len(disk)
-assert img_size == 4*1024*1024 and dev_size == 8*1024*1024
+assert img_size == 6*1024*1024 and dev_size == 8*1024*1024
 
 def gpt_parse(buf):
     assert buf[512:520] == b"EFI PART", "no GPT on device"
@@ -726,7 +728,14 @@ assert any(first[:16]), "first GPT entry is not a used partition"
 want_part = bytearray(want); want_part[15] += 1
 assert first[16:32] == bytes(want_part), \
     "partition GUID is not derived from the custom GUID"
-print("custom GPT disk GUID and derived partition GUID verified")
+num, esz = struct.unpack_from("<II", disk, 512+80)
+used = [disk[ents_lba*512+i*esz:ents_lba*512+(i+1)*esz] for i in range(num)
+        if any(disk[ents_lba*512+i*esz:ents_lba*512+i*esz+16])]
+assert len(used) >= 2, "expected two used partitions in fixture"
+want_part2 = bytearray(want); want_part2[15] += 2
+assert used[1][16:32] == bytes(want_part2), \
+    "second partition GUID is not derived distinctly"
+print("custom GPT disk GUID and derived partition GUIDs verified")
 EOF
 [ $? -eq 0 ] && ok "custom GUID derived IDs verified" || bad "custom GUID derived IDs"
 
@@ -737,15 +746,52 @@ echo "$out" | grep -q 202 && ok "custom-GUID exFAT flash accepted" || bad "custo
 st=$(wait_job)
 [ "$st" = done ] && ok "custom GUID exFAT job: $st" || bad "custom GUID exFAT job: $st"
 python3 - "$SB" <<'EOF'
-import sys, os, uuid
+import struct, sys, os, uuid
 sb = sys.argv[1]
 disk = open(os.path.join(sb, "dev/da3"), "rb").read()
 want = uuid.UUID("123e4567-e89b-42d3-a456-426614174000").bytes_le
 assert disk[3:11] == b"EXFAT   ", "no exFAT boot sector on device"
-assert disk[100:104] == want[:4], "exFAT serial is not derived from the custom GUID"
+want_serial = struct.pack("<I", (struct.unpack("<I", want[:4])[0] + 1) & 0xffffffff)
+assert disk[100:104] == want_serial, "exFAT serial is not derived from the custom GUID"
 print("custom GUID derived exFAT serial verified")
 EOF
 [ $? -eq 0 ] && ok "custom GUID exFAT serial verified" || bad "custom GUID exFAT serial"
+
+say "=== 6e2. custom GUID gives two FAT32 volumes distinct serials ==="
+"$TRUNCATE" -s 160M "$SB/images/gpt2.iso"
+"$MKFSVFAT" -C -F 32 "$SB/part32.vfat" 36864 >/dev/null
+"$SFDISK" "$SB/images/gpt2.iso" >/dev/null <<EOF
+label: gpt
+unit: sectors
+start=2048, size=73728, type=U
+start=75776, size=73728, type=U
+EOF
+dd if="$SB/part32.vfat" of="$SB/images/gpt2.iso" bs=512 seek=2048 conv=notrunc status=none
+dd if="$SB/part32.vfat" of="$SB/images/gpt2.iso" bs=512 seek=75776 conv=notrunc status=none
+out=$(flash "$SB/dev/da4" "$SB/images/gpt2.iso" \
+  '{"fill":false,"uuid":"custom","guid":"123e4567-e89b-42d3-a456-426614174000"}')
+echo "$out" | grep -q 202 && ok "two-volume custom flash accepted" || bad "two-volume custom: $out"
+st=$(wait_job)
+[ "$st" = done ] && ok "two-volume custom job: $st" || bad "two-volume custom job: $st"
+python3 - "$SB" <<'EOF'
+import struct, sys, os, uuid
+sb = sys.argv[1]
+disk = open(os.path.join(sb, "dev/da4"), "rb").read()
+want = uuid.UUID("123e4567-e89b-42d3-a456-426614174000").bytes_le
+base = struct.unpack("<I", want[:4])[0]
+serials = []
+for start in (2048, 75776):
+    bs = start * 512
+    assert disk[bs+82:bs+90] == b"FAT32   ", "expected FAT32 at %d" % start
+    serials.append(disk[bs+67:bs+71])
+want1 = struct.pack("<I", (base + 1) & 0xffffffff)
+want2 = struct.pack("<I", (base + 2) & 0xffffffff)
+assert serials[0] == want1, "first FAT serial not derived: %s != %s" % (serials[0].hex(), want1.hex())
+assert serials[1] == want2, "second FAT serial not derived: %s != %s" % (serials[1].hex(), want2.hex())
+assert serials[0] != serials[1], "FAT serials collide"
+print("two FAT32 volumes carry distinct derived serials")
+EOF
+[ $? -eq 0 ] && ok "two-volume FAT serials distinct and derived" || bad "two-volume FAT serials"
 
 say "=== 6f. sanitize forces whole-drive wipe + verify ==="
 out=$(flash "$SB/dev/da3" "$SB/images/mbr.iso" \
@@ -842,7 +888,7 @@ say "=== 6h. custom GUID in place on an exact-fit GPT ==="
 python3 - "$SB" <<'EOF'
 import os, sys
 with open(os.path.join(sys.argv[1], "dev/da1"), "r+b") as f:
-    f.truncate(4 * 1024 * 1024)
+    f.truncate(6 * 1024 * 1024)
 EOF
 out=$(flash "$SB/dev/da1" "$SB/images/gpt.iso" \
   '{"fill":false,"uuid":"custom","guid":"123e4567-e89b-42d3-a456-426614174000"}')

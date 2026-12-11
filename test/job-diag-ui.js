@@ -156,6 +156,59 @@ async function checkDiag() {
   console.log("job/diag UI: passed");
 }
 
+async function checkQuickFlash() {
+  // Audit regression: Quick flash must carry Dry run + pasted SHA,
+  // never silently turn an inspection into a write approval.
+  const img = { path: "/x/a.iso", name: "a.iso", size: 1024, kind: "iso" };
+  const drv = { path: "/dev/da0", name: "da0", size: 2048, accessible: true };
+  page.S.status = { images: [img], drives: [drv], view_only: false };
+  page.S.image = img.path;
+  page.S.drive = drv.path;
+  element("opt-dry").checked = true;
+  element("opt-sha").value = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+  element("opt-sanitize").checked = false;
+  let captured = null;
+  page.api = async (route, body) => {
+    captured = { route, body };
+    return { status: 200, json: {
+      token: "t", confirm: "ERASE da0", expires_in: 30,
+      source_size: 1024, size: 2048, sector: 512,
+      dry_run: true, verify: true, sha256: "a".repeat(64), sha_source: "manual",
+    } };
+  };
+  page.openQuickFlash();
+  await new Promise(setImmediate);
+  await new Promise(setImmediate);
+  assert.equal(captured.route, "/api/flash/preview");
+  assert.equal(captured.body.dry, true, "quick flash dropped Dry run");
+  assert.equal(captured.body.sha256, "a".repeat(64), "quick flash dropped SHA");
+  assert.equal(element("m-go").textContent, "Inspect only");
+  assert.match(element("m-expiry").textContent, /expires in \d+s/);
+  page.closeModal();
+
+  // Audit regression: a green check for image A must not be shown
+  // as the result for image B.
+  const imgB = { path: "/x/b.iso", name: "b.iso", size: 2048, kind: "iso" };
+  page.S.status.images = [img, imgB];
+  page.S.image = imgB.path;
+  page.renderImageCheck({ image_check: {
+    path: img.path, total: 1024, busy: false, state: 2,
+    computed: "abc", expected: "abc", sha_source: "manual",
+  } });
+  assert.equal(element("img-check-status").textContent, "");
+  page.renderImageCheck({ image_check: {
+    path: imgB.path, total: 2048, busy: false, state: 2,
+    computed: "def", expected: "def", sha_source: "manual",
+  } });
+  assert.match(element("img-check-status").textContent, /SHA-256 matches/);
+  console.log("quickflash/attribution UI: passed");
+}
+
+checkQuickFlash().catch((err) => {
+  console.error(err);
+  process.exitCode = 1;
+});
+
 checkDiag().catch((err) => {
   console.error(err);
   process.exitCode = 1;

@@ -468,6 +468,7 @@ download_sidecar_reference(const char *path, char sha[65]) {
 typedef struct {
   char url[DOWNLOAD_MAX_URL];
   char name[DOWNLOAD_MAX_NAME];
+  char sha256[65];
 } recent_entry_t;
 
 static recent_entry_t g_recent[RECENT_MAX];
@@ -501,12 +502,27 @@ derive_name_from_url(const char *url, char *out, size_t outsz) {
 }
 
 static void
+recent_emit_locked(const char *url, const char *name, const char *sha) {
+  if(!url || !url[0] || g_nrecent >= RECENT_MAX) {
+    return;
+  }
+  snprintf(g_recent[g_nrecent].url, DOWNLOAD_MAX_URL, "%s", url);
+  snprintf(g_recent[g_nrecent].name, DOWNLOAD_MAX_NAME, "%s",
+           name ? name : "");
+  snprintf(g_recent[g_nrecent].sha256,
+           sizeof(g_recent[g_nrecent].sha256), "%s", sha ? sha : "");
+  g_nrecent++;
+}
+
+static void
 recent_load_locked(void) {
   char        path[640];
   struct stat st;
   char       *text = NULL;
   size_t      tlen = 0;
   char        pending_url[DOWNLOAD_MAX_URL] = "";
+  char        pending_name[DOWNLOAD_MAX_NAME] = "";
+  char        pending_sha[65] = "";
 
   recent_config_path(path, sizeof(path));
   if(stat(path, &st) != 0) {
@@ -525,7 +541,7 @@ recent_load_locked(void) {
     char *save = NULL;
     char *line;
 
-    for(line = strtok_r(text, "\n", &save); line && g_nrecent < RECENT_MAX;
+    for(line = strtok_r(text, "\n", &save); line;
         line = strtok_r(NULL, "\n", &save)) {
       size_t len = strlen(line);
 
@@ -537,23 +553,32 @@ recent_load_locked(void) {
         continue;
       }
       if(!strncmp(line, "url=", 4)) {
+        recent_emit_locked(pending_url, pending_name, pending_sha);
         snprintf(pending_url, sizeof(pending_url), "%s", line + 4);
+        pending_name[0] = '\0';
+        pending_sha[0] = '\0';
       } else if(!strncmp(line, "name=", 5) && pending_url[0]) {
-        snprintf(g_recent[g_nrecent].url, DOWNLOAD_MAX_URL, "%s",
-                 pending_url);
-        snprintf(g_recent[g_nrecent].name, DOWNLOAD_MAX_NAME, "%s",
-                 line + 5);
-        g_nrecent++;
+        snprintf(pending_name, sizeof(pending_name), "%s", line + 5);
+      } else if(!strncmp(line, "sha256=", 7) && pending_url[0]) {
+        snprintf(pending_sha, sizeof(pending_sha), "%s", line + 7);
+        recent_emit_locked(pending_url, pending_name, pending_sha);
         pending_url[0] = '\0';
+        pending_name[0] = '\0';
+        pending_sha[0] = '\0';
       } else if(!strncasecmp(line, "http://", 7) ||
                 !strncasecmp(line, "https://", 8) ||
                 !strncasecmp(line, "magnet:?", 8)) {
-        snprintf(g_recent[g_nrecent].url, DOWNLOAD_MAX_URL, "%s", line);
-        derive_name_from_url(line, g_recent[g_nrecent].name,
-                             DOWNLOAD_MAX_NAME);
-        g_nrecent++;
+        char nm[DOWNLOAD_MAX_NAME];
+
+        recent_emit_locked(pending_url, pending_name, pending_sha);
+        derive_name_from_url(line, nm, sizeof(nm));
+        recent_emit_locked(line, nm, "");
+        pending_url[0] = '\0';
+        pending_name[0] = '\0';
+        pending_sha[0] = '\0';
       }
     }
+    recent_emit_locked(pending_url, pending_name, pending_sha);
     free(text);
   }
   g_recent_loaded     = 1;
@@ -581,6 +606,9 @@ recent_save_locked(void) {
           "# URLs) to queue links without typing them on the console.\n");
   for(int i = 0; i < g_nrecent; i++) {
     fprintf(f, "url=%s\nname=%s\n", g_recent[i].url, g_recent[i].name);
+    if(g_recent[i].sha256[0]) {
+      fprintf(f, "sha256=%s\n", g_recent[i].sha256);
+    }
   }
   if(fflush(f) != 0 || fsync(fileno(f)) != 0) {
     fclose(f);
@@ -594,19 +622,31 @@ recent_save_locked(void) {
 }
 
 static void
-record_recent(const char *url, const char *name) {
+record_recent(const char *url, const char *name, const char *sha) {
   recent_entry_t entry;
   recent_entry_t rebuilt[RECENT_MAX];
   int            n = 0;
+  char          *query;
 
   if(!url || !*url) {
     return;
   }
+  memset(&entry, 0, sizeof(entry));
   snprintf(entry.url, sizeof(entry.url), "%s", url);
+  /* Signed/private URLs must not be persisted: keep only
+   * scheme+host+path.  A redacted link cannot be replayed, which
+   * is deliberate — history is context, not a credential store. */
+  query = strchr(entry.url, '?');
+  if(query) {
+    *query = '\0';
+  }
   if(name && *name) {
     snprintf(entry.name, sizeof(entry.name), "%s", name);
   } else {
-    derive_name_from_url(url, entry.name, sizeof(entry.name));
+    derive_name_from_url(entry.url, entry.name, sizeof(entry.name));
+  }
+  if(sha && *sha) {
+    snprintf(entry.sha256, sizeof(entry.sha256), "%s", sha);
   }
   pthread_mutex_lock(&lock);
   recent_load_locked();
@@ -619,6 +659,58 @@ record_recent(const char *url, const char *name) {
   memcpy(g_recent, rebuilt, sizeof(recent_entry_t) * (size_t)n);
   g_nrecent = n;
   recent_save_locked();
+  pthread_mutex_unlock(&lock);
+}
+
+/* Checksum recorded when this exact file (by name, directly in the
+ * download root) was downloaded — the provenance that lets an
+ * explicitly upstream-approved download flash later without
+ * falling back to a stale preset pin for its canonical name. */
+int
+download_recent_reference(const char *path, char sha[65]) {
+  const char *root;
+  const char *slash;
+  const char *base;
+  size_t      dlen, rlen;
+  int         found = 0;
+
+  if(!path || !sha) {
+    return 0;
+  }
+  sha[0] = '\0';
+  root   = download_root();
+  slash  = strrchr(path, '/');
+  if(!slash || !slash[1]) {
+    return 0;
+  }
+  dlen = (size_t)(slash - path);
+  rlen = strlen(root);
+  while(rlen > 1 && root[rlen - 1] == '/') {
+    rlen--;
+  }
+  if(dlen != rlen || strncmp(path, root, rlen) != 0) {
+    return 0;
+  }
+  base = slash + 1;
+  pthread_mutex_lock(&lock);
+  recent_load_locked();
+  for(int i = 0; i < g_nrecent; i++) {
+    if(g_recent[i].sha256[0] && !strcmp(g_recent[i].name, base)) {
+      snprintf(sha, 65, "%s", g_recent[i].sha256);
+      found = 1;
+      break;
+    }
+  }
+  pthread_mutex_unlock(&lock);
+  return found;
+}
+
+void
+download_clear_recent(void) {
+  pthread_mutex_lock(&lock);
+  g_nrecent = 0;
+  recent_save_locked();
+  g_recent_loaded = 0;
   pthread_mutex_unlock(&lock);
 }
 
@@ -990,7 +1082,7 @@ worker(void *unused) {
   }
   pthread_mutex_unlock(&lock);
   if(rc == 0) {
-    record_recent(request.url, request.name);
+    record_recent(request.url, request.name, request.sha256);
   }
 
 finish:
@@ -1219,11 +1311,15 @@ preset_check_task(void *arg) {
   {
     sha_parse_t parsed;
     const char *upstream;
+    /* A bare digest is trusted only from a manifest dedicated to
+     * this artifact (its URL names the artifact, e.g.
+     * "<artifact>-CHECKSUM"); a shared manifest must name the
+     * artifact in a row — never guess from another file's row. */
+    int dedicated_bare = strstr(info.checksum_url, info.artifact) != NULL;
 
     memset(&parsed, 0, sizeof(parsed));
-    sha_parse_text(&parsed, text, tlen, info.artifact, 0);
-    upstream = parsed.have_match ? parsed.match
-               : (parsed.distinct_count == 1 ? parsed.distinct : "");
+    sha_parse_text(&parsed, text, tlen, info.artifact, dedicated_bare);
+    upstream = parsed.have_match ? parsed.match : "";
     if(parsed.conflict) {
       preset_check_fail("publisher manifest has conflicting rows for the artifact");
     } else if(!upstream[0]) {
@@ -1313,6 +1409,8 @@ download_status(download_status_t *out) {
   for(int i = 0; i < g_nrecent; i++) {
     memcpy(out->recent[i].url, g_recent[i].url, DOWNLOAD_MAX_URL);
     memcpy(out->recent[i].name, g_recent[i].name, DOWNLOAD_MAX_NAME);
+    memcpy(out->recent[i].sha256, g_recent[i].sha256,
+           sizeof(out->recent[i].sha256));
   }
   pthread_mutex_unlock(&lock);
 }

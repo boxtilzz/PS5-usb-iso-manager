@@ -40,6 +40,7 @@
 #define DIAG_MOUNT_SAMPLE 128
 
 static void refresh_scans(int force);
+static int operations_busy(void);
 
 static flash_job_t   g_job;
 static char          g_key[65];
@@ -82,9 +83,13 @@ typedef struct {
   int             state; /* 0 idle, 1 checking, 2 match/computed, 3 mismatch, 4 error */
   char            path[PATH_MAX];
   char            expected[65];
+  char            sha_source[16]; /* manual/sidecar/download/pin/none */
   char            computed[65];
   char            error[256];
   uint64_t        done, total;
+  uint64_t        dev, ino;
+  int64_t         mtime_sec;
+  long            mtime_nsec;
 } image_check_t;
 
 static image_check_t g_img_check = {
@@ -105,6 +110,10 @@ typedef struct {
   char            error[256];
   uint64_t        compared, total, diff_sectors;
   int64_t         first_diff; /* -1 until the first differing byte */
+  uint64_t        src_dev, src_ino, dev_size;
+  int64_t         src_mtime_sec;
+  long            src_mtime_nsec;
+  unsigned        sector;
 } drive_check_t;
 
 static drive_check_t g_drv_check = {
@@ -462,6 +471,7 @@ job_json(sbuf_t *b) {
   sbuf_printf(b,
               ",\"verify\":%s,\"dry_run\":%s,\"fill\":%s,\"reserve\":%s,"
                   "\"overwrite_all\":%s,\"sanitize\":%s,"
+                  "\"salvaged\":%s,\"salvaged_bytes\":%llu,"
                   "\"target_may_be_modified\":%s,"
                   "\"uuid_mode\":\"%s\",",
               s.verify ? "true" : "false", s.dry_run ? "true" : "false",
@@ -469,6 +479,8 @@ job_json(sbuf_t *b) {
                s.reserve_hidden ? "true" : "false",
                s.overwrite_all ? "true" : "false",
                s.sanitize ? "true" : "false",
+               s.salvaged ? "true" : "false",
+               (unsigned long long)s.salvaged_bytes,
                s.target_may_be_modified ? "true" : "false",
               s.uuid_mode == IMAGE_UUID_CUSTOM
                   ? "custom"
@@ -509,9 +521,15 @@ images_json(sbuf_t *b) {
     sbuf_json_string(b, g_images[i].path);
     sbuf_printf(b, ",\"name\":");
     sbuf_json_string(b, g_images[i].name);
-    sbuf_printf(b, ",\"size\":%llu,\"kind\":\"%s\"}",
+    sbuf_printf(b, ",\"size\":%llu,\"kind\":\"%s\","
+                   "\"dev\":%llu,\"ino\":%llu,\"mtime_sec\":%lld,"
+                   "\"mtime_nsec\":%ld}",
                 (unsigned long long)g_images[i].size,
-                image_kind_name(g_images[i].kind));
+                image_kind_name(g_images[i].kind),
+                (unsigned long long)g_images[i].dev,
+                (unsigned long long)g_images[i].ino,
+                (long long)g_images[i].mtime_sec,
+                g_images[i].mtime_nsec);
   }
   sbuf_putc(b, ']');
 }
@@ -593,6 +611,8 @@ download_json(sbuf_t *b) {
     sbuf_json_string(b, s.recent[i].url);
     sbuf_puts(b, ",\"name\":");
     sbuf_json_string(b, s.recent[i].name);
+    sbuf_puts(b, ",\"sha256\":");
+    sbuf_json_string(b, s.recent[i].sha256);
     sbuf_putc(b, '}');
   }
   sbuf_puts(b, "]}");
@@ -726,6 +746,18 @@ image_check_task(void *unused) {
   }
   pthread_mutex_lock(&g_img_check.lock);
   g_img_check.total = (uint64_t)st.st_size;
+  g_img_check.dev   = (uint64_t)st.st_dev;
+  g_img_check.ino   = (uint64_t)st.st_ino;
+#if defined(__linux__)
+  g_img_check.mtime_sec  = (int64_t)st.st_mtim.tv_sec;
+  g_img_check.mtime_nsec = (long)st.st_mtim.tv_nsec;
+#elif defined(__FreeBSD__) || defined(__PROSPERO__)
+  g_img_check.mtime_sec  = (int64_t)st.st_mtimespec.tv_sec;
+  g_img_check.mtime_nsec = (long)st.st_mtimespec.tv_nsec;
+#else
+  g_img_check.mtime_sec  = (int64_t)st.st_mtime;
+  g_img_check.mtime_nsec = 0;
+#endif
   pthread_mutex_unlock(&g_img_check.lock);
 
   sha256_init(&ctx);
@@ -781,11 +813,12 @@ static void *
 drive_compare_task(void *unused) {
   char           source[PATH_MAX];
   char           device[64];
-  unsigned char *sbuf = malloc(1024 * 1024);
-  unsigned char *dbuf = malloc(1024 * 1024);
+  unsigned char *sbuf = NULL;
+  unsigned char *dbuf = NULL;
   struct stat    st;
   uint64_t       dev_size = 0, total = 0, compared = 0, diff_sectors = 0;
-  unsigned       sector   = 512;
+  uint64_t       block = 1024 * 1024;
+  unsigned       sector    = 512;
   int64_t        first_diff = -1;
   int            sfd = -1, dfd = -1;
 
@@ -795,12 +828,7 @@ drive_compare_task(void *unused) {
   snprintf(device, sizeof(device), "%s", g_drv_check.device);
   pthread_mutex_unlock(&g_drv_check.lock);
 
-  if(!sbuf || !dbuf) {
-    drv_check_fail("out of memory while comparing");
-    goto out;
-  }
   sfd = open(source, O_RDONLY | O_CLOEXEC);
-  dfd = -1;
   if(sfd < 0 || fstat(sfd, &st) != 0 || !S_ISREG(st.st_mode)) {
     drv_check_fail("cannot open source image %s: %s", source,
                    sfd < 0 ? strerror(errno) : "not a regular file");
@@ -819,23 +847,59 @@ drive_compare_task(void *unused) {
                    (unsigned long long)total);
     goto out;
   }
+  if(sector > block) {
+    block = sector;
+  } else if(sector > 1) {
+    block -= block % sector;
+    if(!block) {
+      block = sector;
+    }
+  }
+  sbuf = malloc((size_t)block);
+  dbuf = malloc((size_t)block + sector);
+  if(!sbuf || !dbuf) {
+    drv_check_fail("out of memory while comparing");
+    goto out;
+  }
   pthread_mutex_lock(&g_drv_check.lock);
-  g_drv_check.total = total;
+  g_drv_check.total         = total;
+  g_drv_check.dev_size      = dev_size;
+  g_drv_check.sector        = sector;
+  g_drv_check.src_dev       = (uint64_t)st.st_dev;
+  g_drv_check.src_ino       = (uint64_t)st.st_ino;
+#if defined(__linux__)
+  g_drv_check.src_mtime_sec  = (int64_t)st.st_mtim.tv_sec;
+  g_drv_check.src_mtime_nsec = (long)st.st_mtim.tv_nsec;
+#elif defined(__FreeBSD__) || defined(__PROSPERO__)
+  g_drv_check.src_mtime_sec  = (int64_t)st.st_mtimespec.tv_sec;
+  g_drv_check.src_mtime_nsec = (long)st.st_mtimespec.tv_nsec;
+#else
+  g_drv_check.src_mtime_sec  = (int64_t)st.st_mtime;
+  g_drv_check.src_mtime_nsec = 0;
+#endif
   pthread_mutex_unlock(&g_drv_check.lock);
 
+  /* Drive reads are rounded up to whole device sectors (raw devices
+   * reject short reads); only the actual image bytes are compared.
+   * diff_sectors counts device sectors. */
   while(compared < total) {
-    size_t chunk = total - compared > (1024 * 1024)
-                       ? 1024 * 1024
-                       : (size_t)(total - compared);
+    size_t slen = total - compared > block ? (size_t)block
+                                           : (size_t)(total - compared);
+    size_t dlen;
 
-    if(read_full_at(sfd, sbuf, chunk, compared) != 0 ||
-       read_full_at(dfd, dbuf, chunk, compared) != 0) {
+    if(sector > 1) {
+      dlen = (slen + sector - 1) & ~((uint64_t)sector - 1);
+    } else {
+      dlen = slen;
+    }
+    if(read_full_at(sfd, sbuf, slen, compared) != 0 ||
+       read_full_at(dfd, dbuf, dlen, compared) != 0) {
       drv_check_fail("compare read failed at +%llu: %s",
                      (unsigned long long)compared, strerror(errno));
       goto out;
     }
-    for(size_t off = 0; off < chunk; off += 512) {
-      size_t n = chunk - off > 512 ? 512 : chunk - off;
+    for(size_t off = 0; off < slen; off += sector) {
+      size_t n = slen - off > sector ? sector : slen - off;
 
       if(memcmp(sbuf + off, dbuf + off, n) != 0) {
         diff_sectors++;
@@ -849,7 +913,7 @@ drive_compare_task(void *unused) {
         }
       }
     }
-    compared += chunk;
+    compared += slen;
     pthread_mutex_lock(&g_drv_check.lock);
     g_drv_check.compared     = compared;
     g_drv_check.diff_sectors = diff_sectors;
@@ -893,28 +957,39 @@ preset_check_json(sbuf_t *b) {
 
 static void
 image_check_json(sbuf_t *b) {
-  char path[PATH_MAX], expected[65], computed[65], error[256];
+  char path[PATH_MAX], expected[65], computed[65], error[256], source_of[16];
   int  busy, state;
-  uint64_t done, total;
+  uint64_t done, total, dev, ino;
+  int64_t mtime_sec;
+  long     mtime_nsec;
 
   pthread_mutex_lock(&g_img_check.lock);
   busy = g_img_check.busy;
   state = g_img_check.state;
   done = g_img_check.done;
   total = g_img_check.total;
+  dev = g_img_check.dev;
+  ino = g_img_check.ino;
+  mtime_sec = g_img_check.mtime_sec;
+  mtime_nsec = g_img_check.mtime_nsec;
   snprintf(path, sizeof(path), "%s", g_img_check.path);
   snprintf(expected, sizeof(expected), "%s", g_img_check.expected);
+  snprintf(source_of, sizeof(source_of), "%s", g_img_check.sha_source);
   snprintf(computed, sizeof(computed), "%s", g_img_check.computed);
   snprintf(error, sizeof(error), "%s", g_img_check.error);
   pthread_mutex_unlock(&g_img_check.lock);
 
   sbuf_printf(b, "{\"state\":%d,\"busy\":%s,\"done\":%llu,\"total\":%llu,"
-                 "\"path\":",
+                 "\"dev\":%llu,\"ino\":%llu,\"mtime_sec\":%lld,"
+                 "\"mtime_nsec\":%ld,\"path\":",
               state, busy ? "true" : "false", (unsigned long long)done,
-              (unsigned long long)total);
+              (unsigned long long)total, (unsigned long long)dev,
+              (unsigned long long)ino, (long long)mtime_sec, mtime_nsec);
   sbuf_json_string(b, path);
   sbuf_puts(b, ",\"expected\":");
   sbuf_json_string(b, expected);
+  sbuf_puts(b, ",\"sha_source\":");
+  sbuf_json_string(b, source_of);
   sbuf_puts(b, ",\"computed\":");
   sbuf_json_string(b, computed);
   sbuf_puts(b, ",\"error\":");
@@ -926,8 +1001,10 @@ static void
 drive_check_json(sbuf_t *b) {
   char source[PATH_MAX], device[64], error[256];
   int  busy, state;
-  uint64_t compared, total, diff_sectors;
-  int64_t first_diff;
+  uint64_t compared, total, diff_sectors, src_dev, src_ino, dev_size;
+  int64_t first_diff, src_mtime_sec;
+  long     src_mtime_nsec;
+  unsigned sector;
 
   pthread_mutex_lock(&g_drv_check.lock);
   busy = g_drv_check.busy;
@@ -936,16 +1013,28 @@ drive_check_json(sbuf_t *b) {
   total = g_drv_check.total;
   diff_sectors = g_drv_check.diff_sectors;
   first_diff = g_drv_check.first_diff;
+  src_dev = g_drv_check.src_dev;
+  src_ino = g_drv_check.src_ino;
+  src_mtime_sec = g_drv_check.src_mtime_sec;
+  src_mtime_nsec = g_drv_check.src_mtime_nsec;
+  dev_size = g_drv_check.dev_size;
+  sector = g_drv_check.sector;
   snprintf(source, sizeof(source), "%s", g_drv_check.source);
   snprintf(device, sizeof(device), "%s", g_drv_check.device);
   snprintf(error, sizeof(error), "%s", g_drv_check.error);
   pthread_mutex_unlock(&g_drv_check.lock);
 
   sbuf_printf(b, "{\"state\":%d,\"busy\":%s,\"compared\":%llu,\"total\":%llu,"
-                 "\"diff_sectors\":%llu,\"first_diff\":%lld,\"source\":",
+                 "\"diff_sectors\":%llu,\"first_diff\":%lld,"
+                 "\"src_dev\":%llu,\"src_ino\":%llu,\"src_mtime_sec\":%lld,"
+                 "\"src_mtime_nsec\":%ld,\"dev_size\":%llu,\"sector\":%u,"
+                 "\"source\":",
               state, busy ? "true" : "false",
               (unsigned long long)compared, (unsigned long long)total,
-              (unsigned long long)diff_sectors, (long long)first_diff);
+              (unsigned long long)diff_sectors, (long long)first_diff,
+              (unsigned long long)src_dev, (unsigned long long)src_ino,
+              (long long)src_mtime_sec, src_mtime_nsec,
+              (unsigned long long)dev_size, sector);
   sbuf_json_string(b, source);
   sbuf_puts(b, ",\"device\":");
   sbuf_json_string(b, device);
@@ -1225,8 +1314,62 @@ drive_object(const http_req_t *req, drive_field_t *fields, size_t count) {
   return -1;
 }
 
+/* The one expected-digest resolver shared by flash preview and the
+ * standalone image check, so both agree by construction.
+ * Precedence: manual digest > sidecar file next to the image >
+ * checksum recorded when this file was downloaded (the explicit
+ * upstream-approved path) > compiled-in preset pin.  A sidecar
+ * disagreeing with the download record or the pin fails closed
+ * (-2); conflicting sidecar rows fail closed (-1).  A download
+ * record disagreeing with the pin is the documented upstream-
+ * rotation case and wins with origin "download" — visible in the
+ * preview/check provenance instead of silently using the stale pin. */
+static int
+resolve_expected_sha(const char *source, const char *supplied, char out[65],
+                     char origin[16]) {
+  char side[65] = "", pin[65] = "", rec[65] = "", sup[65] = "";
+  int  src;
+
+  /* `out` may alias `supplied` (both callers pass the same buffer):
+   * copy the supplied digest before clearing out. */
+  if(supplied) {
+    snprintf(sup, sizeof(sup), "%s", supplied);
+  }
+  out[0] = '\0';
+  snprintf(origin, 16, "none");
+  if(sup[0]) {
+    snprintf(out, 65, "%s", sup);
+    snprintf(origin, 16, "manual");
+    return 0;
+  }
+  src = download_sidecar_reference(source, side);
+  if(src < 0) {
+    return -1;
+  }
+  download_preset_reference(source, pin);
+  download_recent_reference(source, rec);
+  if(src > 0 && rec[0] && strcasecmp(side, rec) != 0) {
+    return -2;
+  }
+  if(src > 0 && pin[0] && strcasecmp(side, pin) != 0) {
+    return -2;
+  }
+  if(src > 0) {
+    snprintf(out, 65, "%s", side);
+    snprintf(origin, 16, "sidecar");
+  } else if(rec[0]) {
+    snprintf(out, 65, "%s", rec);
+    snprintf(origin, 16, "download");
+  } else if(pin[0]) {
+    snprintf(out, 65, "%s", pin);
+    snprintf(origin, 16, "pin");
+  }
+  return 0;
+}
+
 typedef struct {
-  char source[PATH_MAX], device[64], guid[64], sha[65];
+  char source[PATH_MAX], device[64], guid[64], sha[65],
+    sha_origin[16];
   int  mode, verify, dry, fill, reserve, overwrite, uuid_mode, pc_recovery,
     sanitize;
 } drive_options_t;
@@ -1251,24 +1394,17 @@ parse_flash(const http_req_t *req, drive_options_t *o) {
   if(o->sha[0] && !sha256_is_hex64(o->sha)) {
     return "sha256 must be 64 hex characters";
   }
-  if(!o->sha[0]) {
-    /* No pasted digest: trust anchors in order are a checksum
-     * sidecar file sitting next to the image (SHA256SUMS/CHECKSUM/
-     * <name>.sha256), then the compiled-in preset pin for preset
-     * artifacts.  Both present but disagreeing fails closed. */
-    char side[65] = "", pin[65] = "";
-    int  src = download_sidecar_reference(o->source, side);
+  {
+    int rrc = resolve_expected_sha(o->source, o->sha, o->sha, o->sha_origin);
 
-    if(src < 0) {
+    if(rrc == -1) {
       return "Conflicting SHA-256 rows in checksum files next to the "
              "image; refusing to flash unverified";
     }
-    download_preset_reference(o->source, pin);
-    if(src > 0 && pin[0] && strcasecmp(side, pin) != 0) {
+    if(rrc == -2) {
       return "Checksum file next to the image disagrees with the "
-             "pinned preset SHA-256; refusing to flash";
+             "recorded/pinned SHA-256; refusing to flash";
     }
-    snprintf(o->sha, sizeof(o->sha), "%s", src > 0 ? side : pin);
   }
   const char *ext = strrchr(o->source, '.');
   int pup = ext && !strcasecmp(ext, ".pup");
@@ -1299,6 +1435,7 @@ parse_flash(const http_req_t *req, drive_options_t *o) {
       download_status(&saved);
       if(saved.sha_checked && !strcmp(o->source, saved.path)) {
         snprintf(o->sha, sizeof(o->sha), "%s", saved.sha256);
+        snprintf(o->sha_origin, sizeof(o->sha_origin), "download");
       }
     }
     if(!o->sha[0]) {
@@ -1432,6 +1569,21 @@ h_drive_preview(http_req_t *req, int operation, int inspect) {
   if(updating(req)) {
     return;
   }
+  {
+    int chk_busy;
+
+    pthread_mutex_lock(&g_img_check.lock);
+    chk_busy = g_img_check.busy;
+    pthread_mutex_unlock(&g_img_check.lock);
+    pthread_mutex_lock(&g_drv_check.lock);
+    chk_busy = chk_busy || g_drv_check.busy;
+    pthread_mutex_unlock(&g_drv_check.lock);
+    if(chk_busy) {
+      flash_result(req, -2,
+                   "Wait for the image check / drive comparison to finish");
+      return;
+    }
+  }
   if(g_async_scan) {
     pthread_mutex_lock(&g_scan_lock);
     int stalled = drive_scan_stalled();
@@ -1509,6 +1661,11 @@ h_drive_preview(http_req_t *req, int operation, int inspect) {
   }
 
   sbuf_t b;
+  char   guid_txt[40] = "";
+
+  if(binding.uuid_mode == IMAGE_UUID_CUSTOM) {
+    image_guid_text(binding.custom_guid, guid_txt, sizeof(guid_txt));
+  }
   sbuf_init(&b);
   sbuf_puts(&b, "{\"token\":");
   sbuf_json_string(&b, g_approval.token);
@@ -1517,10 +1674,28 @@ h_drive_preview(http_req_t *req, int operation, int inspect) {
   sbuf_puts(&b, ",\"device\":");
   sbuf_json_string(&b, binding.device);
   sbuf_printf(&b, ",\"size\":%llu,\"sector\":%u,\"source_size\":%llu,"
-                  "\"expires_in\":%d}",
+                  "\"verify\":%s,\"dry_run\":%s,\"fill\":%s,\"reserve\":%s,"
+                  "\"overwrite_all\":%s,\"sanitize\":%s,\"pc_recovery\":%s,"
+                  "\"uuid_mode\":\"%s\",\"guid\":",
               (unsigned long long)binding.target.size, binding.target.sector,
               (unsigned long long)binding.source_id.size,
-              APPROVAL_SECONDS);
+              binding.verify ? "true" : "false",
+              binding.dry_run ? "true" : "false",
+              binding.fill_random ? "true" : "false",
+              binding.reserve_hidden ? "true" : "false",
+              binding.overwrite_all ? "true" : "false",
+              binding.sanitize ? "true" : "false",
+              binding.pc_recovery ? "true" : "false",
+              binding.uuid_mode == IMAGE_UUID_CUSTOM
+                  ? "custom"
+                  : (binding.uuid_mode == IMAGE_UUID_RANDOM ? "random"
+                                                             : "keep"));
+  sbuf_json_string(&b, guid_txt);
+  sbuf_puts(&b, ",\"sha256\":");
+  sbuf_json_string(&b, binding.expected_sha);
+  sbuf_puts(&b, ",\"sha_source\":");
+  sbuf_json_string(&b, o.sha_origin[0] ? o.sha_origin : "none");
+  sbuf_printf(&b, ",\"expires_in\":%d}", APPROVAL_SECONDS);
   http_reply(req, 200, "application/json", b.data, b.len);
   sbuf_free(&b);
 }
@@ -1583,7 +1758,7 @@ h_drive_submit(http_req_t *req, int operation) {
 
 static void
 h_image_check(http_req_t *req) {
-  char source[PATH_MAX] = "", sha[65] = "";
+  char source[PATH_MAX] = "", sha[65] = "", sha_origin[16] = "";
   int  found = 0;
 
   if(!req->body ||
@@ -1615,21 +1790,19 @@ h_image_check(http_req_t *req) {
                  "try again");
     return;
   }
-  if(!sha[0]) {
-    /* Sidecar checksum next to the image first, then preset pin. */
-    char side[65] = "";
-    int  src = download_sidecar_reference(source, side);
+  {
+    /* Shared resolver (manual > sidecar > download record > pin),
+     * identical to flash preview by construction. */
+    int rrc = resolve_expected_sha(source, sha, sha, sha_origin);
 
-    if(src < 0) {
+    if(rrc < 0) {
       flash_result(req, -1,
-                   "Conflicting SHA-256 rows in checksum files next "
-                   "to the image");
+                   rrc == -1
+                       ? "Conflicting SHA-256 rows in checksum files "
+                         "next to the image"
+                       : "Checksum file next to the image disagrees "
+                         "with the recorded/pinned SHA-256");
       return;
-    }
-    if(src > 0) {
-      snprintf(sha, sizeof(sha), "%s", side);
-    } else {
-      download_preset_reference(source, sha);
     }
   }
   pthread_mutex_lock(&g_img_check.lock);
@@ -1640,8 +1813,14 @@ h_image_check(http_req_t *req) {
   }
   memset(g_img_check.path, 0, sizeof(g_img_check.path));
   memset(g_img_check.expected, 0, sizeof(g_img_check.expected));
+  memset(g_img_check.sha_source, 0, sizeof(g_img_check.sha_source));
+  snprintf(g_img_check.sha_source, sizeof(g_img_check.sha_source), "%s",
+           sha_origin);
   memset(g_img_check.computed, 0, sizeof(g_img_check.computed));
   memset(g_img_check.error, 0, sizeof(g_img_check.error));
+  g_img_check.dev = g_img_check.ino = 0;
+  g_img_check.mtime_sec = 0;
+  g_img_check.mtime_nsec = 0;
   snprintf(g_img_check.path, sizeof(g_img_check.path), "%s", source);
   snprintf(g_img_check.expected, sizeof(g_img_check.expected), "%s", sha);
   g_img_check.done  = 0;
@@ -1666,7 +1845,7 @@ h_image_check(http_req_t *req) {
 static void
 h_drive_compare(http_req_t *req) {
   char source[PATH_MAX] = "", device[64] = "";
-  int  found_src = 0, found_dev = 0;
+  int  found_src = 0, found_dev = 0, src_pup = 0;
 
   if(!req->body ||
      json_get_str(req->body, "source", source, sizeof(source)) != 0 ||
@@ -1679,6 +1858,7 @@ h_drive_compare(http_req_t *req) {
   for(int i = 0; i < g_nimages; i++) {
     if(!strcmp(g_images[i].path, source)) {
       found_src = 1;
+      src_pup   = g_images[i].kind == IMG_KIND_PUP;
       break;
     }
   }
@@ -1693,6 +1873,16 @@ h_drive_compare(http_req_t *req) {
     flash_result(req, -1,
                  "Source image or drive is not in the current list; "
                  "rescan and try again");
+    return;
+  }
+  if(src_pup) {
+    flash_result(req, -1,
+                 "PUP files are inputs for a FAT32 builder, not raw "
+                 "disk images; byte comparison does not apply");
+    return;
+  }
+  if(operations_busy()) {
+    flash_result(req, -2, "Wait for the current operation to finish");
     return;
   }
   pthread_mutex_lock(&g_drv_check.lock);
@@ -1710,6 +1900,10 @@ h_drive_compare(http_req_t *req) {
   g_drv_check.total        = 0;
   g_drv_check.diff_sectors = 0;
   g_drv_check.first_diff   = -1;
+  g_drv_check.src_dev = g_drv_check.src_ino = g_drv_check.dev_size = 0;
+  g_drv_check.src_mtime_sec = 0;
+  g_drv_check.src_mtime_nsec = 0;
+  g_drv_check.sector       = 0;
   g_drv_check.state        = 1;
   g_drv_check.busy         = 1;
   pthread_mutex_unlock(&g_drv_check.lock);
@@ -1739,6 +1933,13 @@ h_preset_check(http_req_t *req) {
     return;
   }
   flash_result(req, download_preset_check(preset, err, sizeof(err)), err);
+}
+
+static void
+h_clear_recent(http_req_t *req) {
+  (void)req;
+  download_clear_recent();
+  flash_result(req, 0, "");
 }
 
 static void
@@ -2011,6 +2212,10 @@ api_handle(http_req_t *req) {
   if(!strcmp(req->method, "POST") && !strcmp(p, "/api/rescan")) {
     refresh_scans(1);
     flash_result(req, 0, "");
+    return;
+  }
+  if(!strcmp(req->method, "POST") && !strcmp(p, "/api/download/recent/clear")) {
+    h_clear_recent(req);
     return;
   }
   if(!strcmp(req->method, "POST") && !strcmp(p, "/api/preset/check")) {

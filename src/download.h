@@ -53,6 +53,7 @@ typedef struct {
   struct {
     char url[DOWNLOAD_MAX_URL];
     char name[DOWNLOAD_MAX_NAME];
+    char sha256[65];
   } recent[10];
 } download_status_t;
 
@@ -72,6 +73,11 @@ typedef struct {
 
 int download_preset_check(const char *preset_id, char *err, size_t errlen);
 void download_preset_check_status(download_preset_check_t *out);
+
+/* All persisted recent-download state (config file in the download
+ * folder): lookup by published file path, and clearing. */
+int download_recent_reference(const char *path, char sha[65]);
+void download_clear_recent(void);
 
 /* Look for a SHA-256 sidecar next to the image at `path` (same
  * directory): SHA256SUMS/CHECKSUM-style manifests (GNU "hash  name"

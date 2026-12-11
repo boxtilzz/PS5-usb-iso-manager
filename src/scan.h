@@ -18,6 +18,12 @@ typedef struct {
   char     name[256];
   uint64_t size;
   int      kind;
+  /* File identity at scan time, so a later check result can be
+   * attributed to this exact file (not just its path). */
+  uint64_t dev;
+  uint64_t ino;
+  int64_t  mtime_sec;
+  long     mtime_nsec;
 } image_info_t;
 
 /* Typed, read-only diagnosis of a whole USB disk.
