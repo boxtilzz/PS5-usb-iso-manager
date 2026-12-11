@@ -7,7 +7,8 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(dirname "$HERE")"
 PORT=5099
 KEY=testkey-0123456789abcdef
-SB="$(mktemp -d /tmp/opencode/etcher-test-XXXXXX)"
+mkdir -p "${TMPDIR:-/tmp/opencode}"
+SB="$(mktemp -d "${TMPDIR:-/tmp/opencode}/etcher-test-XXXXXX")"
 mkdir -p "$SB/images" "$SB/dev"
 printf '%s\n' "sandbox: $SB"
 

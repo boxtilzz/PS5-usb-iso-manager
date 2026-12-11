@@ -16,7 +16,8 @@ set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(dirname "$HERE")"
 CC="${CC:-cc}"
-TMP="$(mktemp -d /tmp/opencode/download-preset-XXXXXX)"
+mkdir -p "${TMPDIR:-/tmp/opencode}"
+TMP="$(mktemp -d "${TMPDIR:-/tmp/opencode}/download-preset-XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
 "$CC" -O1 -g -Wall -Wextra -Werror -I"$ROOT/src" \

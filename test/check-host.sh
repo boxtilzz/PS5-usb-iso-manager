@@ -21,7 +21,14 @@ cd "$ROOT"
 # Stale core sandboxes from previous/aborted gate runs each hold
 # ~1.2GB of fake devices; the preset suite needs ~6GB free for
 # its size-gate fixture. They are disposable test fixtures.
-rm -rf /tmp/opencode/etcher-test-* 2>/dev/null || true
+rm -rf /tmp/opencode/etcher-test-* "${TMPDIR:-/tmp/opencode}"/etcher-test-* 2>/dev/null || true
+# Prefer the roomy workspace filesystem for gate temp dirs when
+# present (the overlay root can be nearly full on shared boxes).
+if [ -z "${TMPDIR:-}" ] && [ -d /workspace/home ]; then
+  TMPDIR=/workspace/home/.check-tmp
+  mkdir -p "$TMPDIR"
+  export TMPDIR
+fi
 MODE="${1:-all}"
 case "$MODE" in
   normal|asan|all) ;;
