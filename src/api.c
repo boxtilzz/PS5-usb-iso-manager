@@ -1539,6 +1539,9 @@ typedef struct {
     sha_origin[16];
   int  mode, verify, dry, fill, reserve, overwrite, uuid_mode, pc_recovery,
     sanitize;
+  uint64_t reserve_mb;
+  int remove_fat;
+  char grub_params[256];
 } drive_options_t;
 
 static const char *
@@ -1551,7 +1554,9 @@ parse_flash(const http_req_t *req, drive_options_t *o) {
     DRIVE_BOOL("verify", o->verify), DRIVE_BOOL("dry", o->dry),
     DRIVE_BOOL("fill", o->fill), DRIVE_BOOL("reserve", o->reserve),
     DRIVE_BOOL("overwrite", o->overwrite), DRIVE_BOOL("pc_recovery", o->pc_recovery),
-    DRIVE_BOOL("sanitize", o->sanitize)
+    DRIVE_BOOL("sanitize", o->sanitize),
+    DRIVE_BOOL("remove_fat", o->remove_fat),
+    DRIVE_TEXT("grub_params", o->grub_params)
   };
   o->verify = 1;
   if(drive_object(req, fields, sizeof(fields) / sizeof(fields[0])) != 0 ||
@@ -1560,6 +1565,25 @@ parse_flash(const http_req_t *req, drive_options_t *o) {
   }
   if(o->sha[0] && !sha256_is_hex64(o->sha)) {
     return "sha256 must be 64 hex characters";
+  }
+  {
+    int64_t       rmb = 0;
+    unsigned char *gp;
+
+    if(req->body && json_get_i64(req->body, "reserve_mb", &rmb) == 0) {
+      if(rmb < 0 || rmb > 8388608) {
+        return "reserve_mb out of range (0 = all leftover)";
+      }
+      o->reserve_mb = (uint64_t)rmb;
+    }
+    /* grub_params land inside grub.cfg linux lines: printable only,
+     * no shell/grub metachars that could smuggle extra lines. */
+    for(gp = (unsigned char *)o->grub_params; *gp; gp++) {
+      if(*gp < 0x20 || *gp == 0x7f || *gp == '`' || *gp == '\\' ||
+         *gp == '$') {
+        return "grub_params contains forbidden characters";
+      }
+    }
   }
   {
     int rrc = resolve_expected_sha(o->source, o->sha, o->sha, o->sha_origin);
@@ -1720,7 +1744,8 @@ capture_drive(const drive_options_t *o, flash_binding_t *binding,
   int rc = flash_preview_capture(o->mode, o->source, o->device,
                                  o->verify, o->dry, o->fill, o->reserve,
                                  o->overwrite, o->uuid_mode, o->guid, o->sha,
-                                 binding, err, errlen);
+                                 o->reserve_mb, o->remove_fat,
+                                 o->grub_params, binding, err, errlen);
   if(rc == 0) {
     binding->pc_recovery = o->pc_recovery;
     binding->sanitize    = o->sanitize;
@@ -1862,6 +1887,10 @@ h_drive_preview(http_req_t *req, int operation, int inspect) {
   sbuf_json_string(&b, binding.expected_sha);
   sbuf_puts(&b, ",\"sha_source\":");
   sbuf_json_string(&b, o.sha_origin[0] ? o.sha_origin : "none");
+  sbuf_printf(&b, ",\"reserve_mb\":%llu,\"remove_fat\":%s,\"grub_params\":",
+              (unsigned long long)binding.reserve_mb,
+              binding.remove_fat ? "true" : "false");
+  sbuf_json_string(&b, binding.grub_params);
   sbuf_printf(&b, ",\"expires_in\":%d}", APPROVAL_SECONDS);
   http_reply(req, 200, "application/json", b.data, b.len);
   sbuf_free(&b);

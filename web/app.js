@@ -610,7 +610,10 @@ function effectiveOptionsText(p) {
     ", IDs " + (p.uuid_mode === "custom" && p.guid ? ("custom " + p.guid) :
       (p.uuid_mode || "keep")) +
     (p.sanitize ? ", sanitize forced" : "") +
-    (p.pc_recovery ? ", clean-recovery preset" : "") + ". " +
+    (p.pc_recovery ? ", clean-recovery preset" : "") +
+    (p.reserve_mb ? ", reserve " + p.reserve_mb + "MB" : "") +
+    (p.remove_fat ? ", FAT partition removed" : "") +
+    (p.grub_params ? ", GRUB += " + p.grub_params : "") + ". " +
     checksumText(p) + ".";
 }
 
@@ -663,7 +666,8 @@ function openModal() {
   if (!img || !drv || S.busy || S.previewPending || drv.protected || !drv.accessible) return;
   var preset = $("pc-recovery-preset").checked;
   var guid = ($("opt-guid").value || "").trim();
-  var uuid = $("opt-uuid").checked ? (guid ? "custom" : "random") : "keep";
+  var guidModeEl = document.querySelector('input[name="guid-mode"]:checked');
+  var uuid = guidModeEl ? guidModeEl.value : "keep";
   var body = {
     mode: img.kind === "pup" ? "pup" : "image",
     pc_recovery: preset,
@@ -674,6 +678,9 @@ function openModal() {
     dry: $("opt-dry").checked,
     fill: $("opt-fill").checked,
     reserve: $("opt-reserve").checked,
+    reserve_mb: parseInt($("opt-reserve-mb").value || "0", 10) || 0,
+    remove_fat: $("opt-removefat").checked,
+    grub_params: ($("opt-grub").value || "").trim(),
     overwrite: $("opt-overwrite").checked,
     uuid: uuid,
     guid: uuid === "custom" ? guid : "",
@@ -1531,8 +1538,10 @@ window.addEventListener("DOMContentLoaded", function () {
       .then(function () { button.disabled = false; });
   });
 
-  $("opt-uuid").addEventListener("change", function () {
-    $("uuid-custom").classList.toggle("hidden", !this.checked);
+  document.querySelectorAll('input[name="guid-mode"]').forEach(function (r) {
+    r.addEventListener("change", function () {
+      $("uuid-custom").classList.toggle("hidden", r.value !== "custom");
+    });
   });
 
   $("btn-flash").addEventListener("click", openModal);

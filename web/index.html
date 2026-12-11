@@ -95,16 +95,34 @@
       <em class="hint">destroys anything hiding outside the written content</em></label>
     <label class="opt"><input type="checkbox" id="opt-reserve">
       <span>Mark leftover as hidden partition</span>
-      <em class="hint">no filesystem, no drive letter</em></label>
+      <em class="hint">no filesystem, no drive letter; the reserved space is random-filled (scrambled) so old data cannot be read back</em></label>
+    <div class="uuid-custom">
+      <input type="number" id="opt-reserve-mb" min="0" step="1" value="0">
+      <div class="hint">Reserved partition size in MB (0 = all leftover space after the image)</div>
+    </div>
+    <label class="opt"><input type="checkbox" id="opt-removefat">
+      <span>Remove FAT partition from GPT table</span>
+      <em class="hint">GPT images only; volume bytes stay on disk, only the table entry is dropped. UEFI boot from this stick will likely fail — BIOS/ISO boot is unaffected</em></label>
     <label class="opt"><input type="checkbox" id="opt-overwrite">
       <span>Erase leftover space too</span>
       <em class="hint">same leftover random-fill as above for images; forces the wipe for PUP sticks</em></label>
-    <label class="opt"><input type="checkbox" id="opt-uuid">
-      <span>Change drive IDs</span>
-      <em class="hint">random — or derived from the exact custom GUID below (disk GUID, partition GUIDs, MBR signature, filesystem serials)</em></label>
-    <div id="uuid-custom" class="uuid-custom hidden">
-      <input type="text" id="opt-guid" placeholder="Custom GUID, e.g. 123e4567-e89b-42d3-a456-426614174000" spellcheck="false">
-      <div class="hint">Used exactly for the GPT disk GUID / MBR disk signature; partition GUIDs and filesystem serials are derived from it.</div>
+    <fieldset class="opt-group" aria-label="Drive IDs">
+      <span class="opt-label">Drive IDs (GUIDs)</span>
+      <label class="opt"><input type="radio" name="guid-mode" value="keep" checked>
+        <span>Keep original IDs</span>
+        <em class="hint">image written exactly as-is</em></label>
+      <label class="opt"><input type="radio" name="guid-mode" value="random">
+        <span>Change to new random IDs</span></label>
+      <label class="opt"><input type="radio" name="guid-mode" value="custom">
+        <span>Change to my GUID</span>
+        <em class="hint">disk GUID / MBR signature exactly as entered; partition GUIDs and filesystem serials derived from it</em></label>
+      <div id="uuid-custom" class="uuid-custom hidden">
+        <input type="text" id="opt-guid" placeholder="Custom GUID, e.g. 123e4567-e89b-42d3-a456-426614174000" spellcheck="false">
+      </div>
+    </fieldset>
+    <div class="uuid-custom">
+      <input type="text" id="opt-grub" placeholder="Extra GRUB kernel params, e.g. nomodeset console=ttyS0" spellcheck="false">
+      <div class="hint">Appended to the linux/linuxefi lines of the ESP grub.cfg (/EFI/BOOT/GRUB.CFG) inside the image at flash time. Refused if it does not fit the file's allocated space. BIOS/ISO9660 grub.cfg is not edited.</div>
     </div>
 </fieldset>
     <label class="opt"><input type="checkbox" id="opt-dry">

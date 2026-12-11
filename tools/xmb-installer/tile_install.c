@@ -33,8 +33,9 @@
  * firmwares (verified on hardware 2026-12-11).  That call registers
  * every title dir under /user/app, so we only use it with a safety
  * precondition upstream lacks: every other entry under /user/app
- * must already be registered (appmeta present), i.e. the broad call
- * cannot publish anything new besides our own title. */
+ * must already be registered (appmeta present) or belong to this
+ * project's payload family, i.e. the broad call cannot publish
+ * anything new besides our own (and siblings') tiles. */
 int sceAppInstUtilInitialize(void);
 
 typedef int (*xmb_install_title_fn)(const char *, const char *, void *);
@@ -502,10 +503,29 @@ ensure_websrv_html(char *err, size_t errlen) {
                                XMB_TILE_APP_DIR, err, errlen);
 }
 
+/* Sibling homebrew payloads from this project family (plus
+ * Payload Manager itself): their staged-but-unregistered dirs
+ * may be published by the same broad call without harm — they
+ * are our own tiles.  Unknown unregistered dirs still refuse. */
+static int
+tile_family_dir(const char *name) {
+  static const char *const family[] = {
+      "ISOM00001", "PS5T00001", "APPH00001", "CMAR00001",
+      "JSBO00001", "LINU00001", "LUAB00001", "PLDM00001"};
+
+  for(size_t i = 0; i < sizeof(family) / sizeof(family[0]); i++) {
+    if(!strcmp(name, family[i])) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
 /* AppInstallAll registers EVERY title dir under /user/app.  Only
  * use it when every other entry there is already registered
- * (appmeta param.json present), so the broad call cannot publish
- * anything new besides our own title.  Returns 0 or -1 (err set). */
+ * (appmeta param.json present) or belongs to this project's
+ * payload family, so the broad call cannot publish anything new
+ * besides our own tile (and its siblings').  0 or -1 (err set). */
 static int
 user_app_safe_for_install_all(char *err, size_t errlen) {
   DIR           *d;
@@ -524,7 +544,8 @@ user_app_safe_for_install_all(char *err, size_t errlen) {
     if(!strcmp(dp->d_name, ".") || !strcmp(dp->d_name, "..")) {
       continue;
     }
-    if(!strcmp(dp->d_name, XMB_TILE_TITLE_ID)) {
+    if(!strcmp(dp->d_name, XMB_TILE_TITLE_ID) ||
+       tile_family_dir(dp->d_name)) {
       continue;
     }
     snprintf(meta, sizeof(meta), "/user/appmeta/%s/param.json",
