@@ -1202,9 +1202,14 @@ def dirent(name11, attr, cluster, size):
     return e
 vol[coff(2):coff(2) + 32] = dirent(b"LOADER     ", 0x10, 3, 0)
 vol[coff(3):coff(3) + 32] = dirent(b"ENTRIES    ", 0x10, 4, 0)
-loader_conf = b"default a.conf\ntimeout 5\n"
+# Entry names deliberately exceed 13 chars (multi-fragment LFNs,
+# like real Dakota dakota-live.conf / 01-safe-live.conf): a reader
+# that resets assembly on sequence 1 truncates them and loses the
+# .conf suffix, missing every entry. The options line also exceeds
+# 256 chars (real Dakota ~950) to guard the params field width.
+loader_conf = b"default bluefin-live.conf\ntimeout 5\n"
 a_conf = (b"title Bluefin\nlinux /vmlinuz\ninitrd /initrd.img\n"
-          b"options root=/dev/nbd0 quiet splash\n")
+          b"options root=/dev/nbd0 quiet pad=" + b"y" * 300 + b" splash\n")
 b_conf = b"title Bluefin fallback\nlinux /vmlinuz\ninitrd /initrd.img\noptions root=/dev/sda2\n"
 def lfn_file(lfn, alias11, attr, cluster, size):
     # .conf needs LFN (ext > 3 chars); emit LFN fragments + 8.3 alias.
@@ -1212,12 +1217,16 @@ def lfn_file(lfn, alias11, attr, cluster, size):
     while len(units) % 13:
         units.append(0xFFFF)
     frags = [units[i:i + 13] for i in range(0, len(units), 13)]
+    ck = 0
+    for ch in alias11:
+        ck = (((ck & 1) << 7) + (ck >> 1) + ch) & 0xFF
     out = bytearray()
     pos = [(1, 10), (14, 25), (28, 31)]
     for fi in range(len(frags) - 1, -1, -1):
         e = bytearray(32)
         e[0] = (fi + 1) | (0x40 if fi == len(frags) - 1 else 0)
         e[11] = 0x0F
+        e[13] = ck
         base = 0
         for (a, b) in pos:
             cnt = (b - a) // 2 + 1
@@ -1231,14 +1240,14 @@ def lfn_file(lfn, alias11, attr, cluster, size):
 ent = lfn_file("loader.conf", b"LOADER~1CON", 0x20, 7, len(loader_conf))
 vol[coff(3) + 32:coff(3) + 32 + len(ent)] = ent
 vol[coff(7):coff(7) + len(loader_conf)] = loader_conf
-ent = lfn_file("a.conf", b"A~1     CON", 0x20, 5, len(a_conf))
-vol[coff(4):coff(4) + 32] = ent[:32]
-vol[coff(4) + 32:coff(4) + 64] = ent[32:]
-vol[coff(5):coff(5) + len(a_conf)] = a_conf
-ent = lfn_file("b.conf", b"B~1     CON", 0x20, 6, len(b_conf))
-vol[coff(4) + 64:coff(4) + 96] = ent[:32]
-vol[coff(4) + 96:coff(4) + 128] = ent[32:]
-vol[coff(6):coff(6) + len(b_conf)] = b_conf
+entoff = coff(4)
+for nm, alias, clus, content in (
+        ("bluefin-live.conf", b"BLUEFI~1CON", 5, a_conf),
+        ("bluefin-persist.conf", b"BLUEFI~2CON", 6, b_conf)):
+    ent = lfn_file(nm, alias, 0x20, clus, len(content))
+    vol[entoff:entoff + len(ent)] = ent
+    entoff += len(ent)
+    vol[coff(clus):coff(clus) + len(content)] = content
 img = bytearray(8192 * 512)
 img[2048 * 512:2048 * 512 + len(vol)] = vol
 img[446 + 4] = 0xEE
@@ -1279,7 +1288,10 @@ assert code == 200 and d.get("found") and d.get("kind") == "systemd-boot", (code
 assert d["timeout"] == 5 and d["default"] == 0, d
 titles = [e["title"] for e in d["entries"]]
 assert titles == ["Bluefin", "Bluefin fallback"], d
+ids = [e["id"] for e in d["entries"]]
+assert ids == ["bluefin-live.conf", "bluefin-persist.conf"], d
 assert "root=/dev/nbd0" in d["entries"][0]["params"], d
+assert len(d["entries"][0]["params"]) > 300, d
 print("ok: systemd-boot scan (kind/default/timeout/entries)")
 
 # flash with edits: default -> entry 1, timeout 30, entry0 += nomodeset
@@ -1308,8 +1320,8 @@ def coff2(c):
 def readfile(c, n):
     return disk[coff2(c):coff2(c) + n].decode()
 loader = readfile(7, 80)
-assert "default b.conf" in loader and "timeout 30" in loader, loader
-aout = readfile(5, 200)
+assert "default bluefin-persist.conf" in loader and "timeout 30" in loader, loader
+aout = readfile(5, 600)
 assert "nomodeset" in aout, aout
 print("ok: systemd-boot edits applied on drive (default/timeout/options)")
 EOF

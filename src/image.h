@@ -70,8 +70,11 @@ typedef struct {
 
 typedef struct {
   char title[128];
-  char params[256]; /* kernel params (GRUB: after kernel token;
-                       systemd-boot: the options line) */
+  /* Kernel params (GRUB: after kernel token; systemd-boot: the
+   * options line). 2048 bytes: real Dakota options lines run
+   * ~950 chars (long composefs.digest token); the old 256-byte
+   * field made the scan discard them whole (blank preview). */
+  char params[2048];
   char id[64];      /* systemd-boot entry filename; "" for GRUB */
 } grub_entry_t;
 

@@ -624,6 +624,90 @@ fat32_cluster_off(const fat32_view_t *v, uint32_t c) {
   return v->data_off + (uint64_t)(c - 2) * v->spc * v->bps;
 }
 
+/* --- FAT long-filename assembly -------------------------------------
+ * On disk, LFN fragments appear LAST-fragment-first: the entry with
+ * the 0x40 flag carries the highest sequence number and the tail of
+ * the name; sequence then descends to 1 immediately before the
+ * short entry. Assembly must therefore START on the flagged entry
+ * and count down. (Resetting on sequence 1 — the last fragment
+ * read — truncates every name longer than 13 chars: confirmed
+ * against the real Dakota ESP, whose entries were all missed.)
+ * Fragments are validated: contiguous descending sequence, same
+ * checksum byte throughout, and the checksum must match the short
+ * entry's name when the assembled name is consumed. */
+typedef struct {
+  char          text[256];
+  size_t        len;
+  uint32_t      expect; /* next sequence expected; 0 = complete/idle */
+  unsigned char csum;
+  int           valid;
+} fat32_lfn_t;
+
+static void
+fat32_lfn_reset(fat32_lfn_t *s) {
+  memset(s, 0, sizeof(*s));
+}
+
+static unsigned char
+fat32_checksum(const unsigned char *name11) {
+  unsigned char sum = 0;
+  int           i;
+
+  for(i = 0; i < 11; i++) {
+    sum = (unsigned char)(((sum & 1) << 7) + (sum >> 1) + name11[i]);
+  }
+  return sum;
+}
+
+static void
+fat32_lfn_feed(fat32_lfn_t *s, const unsigned char e[32]) {
+  static const int pos[13] = {1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30};
+  uint32_t         seq = (uint32_t)e[0] & 0x1F;
+  int              k;
+
+  if(seq == 0 || seq > 20) {
+    fat32_lfn_reset(s);
+    return;
+  }
+  if(e[0] & 0x40) {
+    /* Last fragment (highest sequence): assembly starts here. */
+    memset(s->text, 0, sizeof(s->text));
+    s->len    = 0;
+    s->csum   = e[13];
+    s->valid  = 1;
+    s->expect = seq;
+  }
+  if(!s->valid || seq != s->expect || e[13] != s->csum) {
+    fat32_lfn_reset(s);
+    return;
+  }
+  for(k = 0; k < 13; k++) {
+    uint16_t ch = rd16(e + pos[k]);
+    size_t   at = (size_t)(seq - 1) * 13 + (size_t)k;
+
+    if(at >= sizeof(s->text) - 1) {
+      break;
+    }
+    if(ch >= 0x20 && ch < 0x7F) {
+      s->text[at] = (char)ch;
+      if(at + 1 > s->len) {
+        s->len = at + 1;
+      }
+    }
+    /* 0x0000 terminator and 0xFFFF padding contribute no chars;
+     * s->len already covers the name end from the tail fragment. */
+  }
+  s->expect = seq - 1;
+}
+
+/* Assembled name usable only when the full descending sequence was
+ * seen, is non-empty, and its checksum matches this short entry. */
+static int
+fat32_lfn_complete(const fat32_lfn_t *s, const unsigned char *name11) {
+  return s->valid && s->expect == 0 && s->len > 0 &&
+         s->csum == fat32_checksum(name11);
+}
+
 /* Find one entry (8.3 padded name and/or lowercase LFN) in a
  * directory cluster chain.  Returns 1 found, 0 not found, -1 error. */
 static int
@@ -631,13 +715,12 @@ fat32_find(int fd, const fat32_view_t *v, uint32_t dir_cluster,
            const char *want83, const char *want_lfn, fat32_hit_t *hit) {
   uint32_t *chain = NULL;
   uint32_t  nch = 0, ci;
-  char      lfn[256];
-  size_t    lfn_len = 0;
+  fat32_lfn_t lfn;
 
   if(fat32_chain(fd, v, dir_cluster, &chain, &nch) != 0) {
     return -1;
   }
-  lfn[0] = '\0';
+  fat32_lfn_reset(&lfn);
   for(ci = 0; ci < nch; ci++) {
     uint64_t off = fat32_cluster_off(v, chain[ci]);
     uint32_t coff = 0;
@@ -655,47 +738,12 @@ fat32_find(int fd, const fat32_view_t *v, uint32_t dir_cluster,
         return 0;
       }
       if(e[0] == 0xE5) {
-        lfn_len = 0;
-        coff   += 32;
+        fat32_lfn_reset(&lfn);
+        coff += 32;
         continue;
       }
       if(e[11] == 0x0F) {
-        /* LFN fragment: seq in low 5 bits of byte 0 */
-        uint32_t seq = e[0] & 0x1F;
-        static const int pos[3][2] = {{1, 10}, {14, 25}, {28, 31}};
-        int          part, k;
-
-        if(seq == 0 || seq > 20) {
-          coff += 32;
-          continue;
-        }
-        if((size_t)((seq - 1) * 13) >= sizeof(lfn) - 1) {
-          coff += 32;
-          continue;
-        }
-        if(seq == 1 || lfn_len == 0) {
-          lfn_len = (seq - 1) * 13;
-        }
-        for(part = 0; part < 3; part++) {
-          for(k = pos[part][0]; k <= pos[part][1]; k += 2) {
-            uint16_t ch = rd16(e + k);
-            size_t   at = (size_t)((seq - 1) * 13);
-
-            /* position within this fragment */
-            {
-              size_t base = 0;
-              int    pp;
-
-              for(pp = 0; pp < part; pp++) {
-                base += (size_t)(pos[pp][1] - pos[pp][0]) / 2 + 1;
-              }
-              at += base + (size_t)(k - pos[part][0]) / 2;
-            }
-            if(at < sizeof(lfn) - 1) {
-              if(ch >= 0x20 && ch < 0x7F) { lfn[at] = (char)ch; if(at + 1 > lfn_len) { lfn_len = at + 1; } }
-            }
-          }
-        }
+        fat32_lfn_feed(&lfn, e);
         coff += 32;
         continue;
       }
@@ -705,15 +753,15 @@ fat32_find(int fd, const fat32_view_t *v, uint32_t dir_cluster,
         if(want83 && memcmp(e, want83, 11) == 0) {
           match = 1;
         }
-        if(want_lfn && lfn_len > 0) {
+        if(want_lfn && fat32_lfn_complete(&lfn, e)) {
           char   got[256];
           size_t gi;
 
-          lfn[lfn_len] = '\0';
-          for(gi = 0; gi < lfn_len; gi++) {
-            got[gi] = (char)tolower((unsigned char)lfn[gi]);
+          lfn.text[lfn.len] = '\0';
+          for(gi = 0; gi < lfn.len; gi++) {
+            got[gi] = (char)tolower((unsigned char)lfn.text[gi]);
           }
-          got[lfn_len] = '\0';
+          got[lfn.len] = '\0';
           if(strcmp(got, want_lfn) == 0) {
             match = 1;
           }
@@ -727,8 +775,8 @@ fat32_find(int fd, const fat32_view_t *v, uint32_t dir_cluster,
           return 1;
         }
       }
-      lfn_len = 0;
-      coff   += 32;
+      fat32_lfn_reset(&lfn);
+      coff += 32;
     }
   }
   free(chain);
@@ -952,10 +1000,16 @@ grub_parse_entries(const char *content, size_t size, grub_scan_t *out) {
       while(k < content + line_end && (*k == ' ' || *k == '\t')) {
         k++;
       }
-      if(k < content + line_end &&
-         (size_t)(content + line_end - k) < sizeof(out->entries[idx].params)) {
-        memcpy(out->entries[idx].params, k,
-               (size_t)(content + line_end - k));
+      if(k < content + line_end) {
+        /* Truncate-copy (never blank): an over-long params line
+         * still shows its head in the editor preview. */
+        size_t pl = (size_t)(content + line_end - k);
+
+        if(pl >= sizeof(out->entries[idx].params)) {
+          pl = sizeof(out->entries[idx].params) - 1;
+        }
+        memcpy(out->entries[idx].params, k, pl);
+        out->entries[idx].params[pl] = '\0';
       }
     } else if(grub_is_cmd(p, content + line_end, "set")) {
       const char *q = grub_skip_ws(p + 3, content + line_end);
@@ -1285,13 +1339,12 @@ fat32_list_dir(int fd, const fat32_view_t *v, uint32_t dir_cluster,
   uint32_t *chain = NULL;
   uint32_t  nch = 0, ci;
   int       n = 0;
-  char      lfn[256];
-  size_t    lfn_len = 0;
+  fat32_lfn_t lfn;
 
   if(fat32_chain(fd, v, dir_cluster, &chain, &nch) != 0) {
     return -1;
   }
-  lfn[0] = '\0';
+  fat32_lfn_reset(&lfn);
   for(ci = 0; ci < nch; ci++) {
     uint64_t off  = fat32_cluster_off(v, chain[ci]);
     uint32_t coff = 0;
@@ -1309,39 +1362,12 @@ fat32_list_dir(int fd, const fat32_view_t *v, uint32_t dir_cluster,
         return n;
       }
       if(e[0] == 0xE5) {
-        lfn_len = 0;
-        coff   += 32;
+        fat32_lfn_reset(&lfn);
+        coff += 32;
         continue;
       }
       if(e[11] == 0x0F) {
-        uint32_t seq = e[0] & 0x1F;
-        static const int pos[3][2] = {{1, 10}, {14, 25}, {28, 31}};
-        int          part, k;
-
-        if(seq == 0 || seq > 20) {
-          coff += 32;
-          continue;
-        }
-        if(seq == 1) {
-          lfn_len = 0;
-        }
-        for(part = 0; part < 3; part++) {
-          for(k = pos[part][0]; k <= pos[part][1]; k += 2) {
-            uint16_t ch = rd16(e + k);
-            size_t   base = 0;
-            int      pp;
-            size_t   at;
-
-            for(pp = 0; pp < part; pp++) {
-              base += (size_t)(pos[pp][1] - pos[pp][0]) / 2 + 1;
-            }
-            at = (size_t)(seq - 1) * 13 + base +
-                 (size_t)(k - pos[part][0]) / 2;
-            if(at < sizeof(lfn) - 1) {
-              if(ch >= 0x20 && ch < 0x7F) { lfn[at] = (char)ch; if(at + 1 > lfn_len) { lfn_len = at + 1; } }
-            }
-          }
-        }
+        fat32_lfn_feed(&lfn, e);
         coff += 32;
         continue;
       }
@@ -1351,9 +1377,9 @@ fat32_list_dir(int fd, const fat32_view_t *v, uint32_t dir_cluster,
         memset(le, 0, sizeof(*le));
         memcpy(le->name83, e, 11);
         le->name83[11] = '\0';
-        if(lfn_len > 0) {
-          lfn[lfn_len] = '\0';
-          snprintf(le->lfn, sizeof(le->lfn), "%s", lfn);
+        if(fat32_lfn_complete(&lfn, e)) {
+          lfn.text[lfn.len] = '\0';
+          snprintf(le->lfn, sizeof(le->lfn), "%s", lfn.text);
         }
         le->hit.cluster   = ((uint32_t)rd16(e + 20) << 16) | rd16(e + 26);
         le->hit.size      = rd32(e + 28);
@@ -1361,8 +1387,8 @@ fat32_list_dir(int fd, const fat32_view_t *v, uint32_t dir_cluster,
         le->hit.entry_off = off + coff;
         n++;
       }
-      lfn_len = 0;
-      coff   += 32;
+      fat32_lfn_reset(&lfn);
+      coff += 32;
     }
   }
   free(chain);
@@ -1661,11 +1687,15 @@ sb_line_value(const char *content, size_t size, const char *key,
        !memcmp(p, key, klen) &&
        (p[klen] == ' ' || p[klen] == '\t')) {
       const char *v = grub_skip_ws(p + klen, content + line_end);
+      size_t      vl = (size_t)(content + line_end - v);
 
-      if((size_t)(content + line_end - v) < outsz) {
-        memcpy(out, v, (size_t)(content + line_end - v));
-        out[(size_t)(content + line_end - v)] = '\0';
+      /* Truncate-copy (never blank): over-long values (Dakota
+       * options ~950 chars) still display their head. */
+      if(vl >= outsz) {
+        vl = outsz - 1;
       }
+      memcpy(out, v, vl);
+      out[vl] = '\0';
       return;
     }
     ls = le + 1;
@@ -1971,6 +2001,23 @@ sb_try_edit(image_patchset_t *ps, int fd, uint64_t part_off,
       patch_note(ps, "systemd-boot loader.conf updated at +%llu",
                  (unsigned long long)part_off);
     }
+  }
+
+  if((opts->grub_default >= 0 || opts->grub_timeout >= 0) &&
+     !loc.has_loader) {
+    patch_note(ps,
+               "note: no loader.conf on this ESP; default/timeout "
+               "were not applied");
+    if(!ps->grub_edited && !ps->grub_failed) {
+      ps->grub_failed = 1;
+    }
+  } else if(!ps->grub_failed && !ps->grub_edited) {
+    /* Config found and everything requested is already in
+     * effect: that is success, not refusal (mirrors GRUB). */
+    ps->grub_edited = 1;
+    patch_note(ps, "boot settings already present in systemd-boot "
+                   "config at +%llu",
+               (unsigned long long)part_off);
   }
 
   sb_loc_free(&loc);
