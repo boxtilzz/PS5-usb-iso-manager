@@ -669,7 +669,9 @@ function poll() {
     S.status = r.json;
     S.busy = !!(r.json.job && r.json.job.busy);
     renderConn(true);
-    $("build-version").textContent = r.json.version ? "v" + r.json.version : "";
+    $("build-version").textContent = r.json.version
+      ? "v" + r.json.version + (r.json.build_id ? " · " + r.json.build_id : "")
+      : "";
     renderImages();
     renderDrives();
     updateActions();

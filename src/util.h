@@ -8,7 +8,22 @@
 #include <stdint.h>
 
 #define ETCHER_NAME    "PS5 USB ISO Manager"
-#define ETCHER_VERSION "0.2.3"
+#define ETCHER_VERSION "0.2.4"
+
+/* Unique per-source-tree build identifier ("<git-sha>[-dirty]"),
+ * generated into $(BUILD)/build_id.h by tools/gen-build-id.sh and
+ * shown in the UI header, /api/status and /api/diag.  A version
+ * label alone cannot distinguish two binaries built from different
+ * trees; the build ID can.  Informational only: nothing may gate a
+ * write on it. */
+#if defined(__has_include)
+#if __has_include("build_id.h")
+#include "build_id.h"
+#endif
+#endif
+#ifndef ETCHER_BUILD_ID
+#define ETCHER_BUILD_ID "dev"
+#endif
 
 #define ETCHER_MAX_IMAGES 64
 #define ETCHER_MAX_DRIVES 16

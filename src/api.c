@@ -585,9 +585,10 @@ static void
 status_json(sbuf_t *b, int view_only) {
   refresh_scans(0);
 
-  sbuf_printf(b, "{\"version\":\"%s\",\"platform\":\"%s\",\"port\":%d,"
+  sbuf_printf(b, "{\"version\":\"%s\",\"build_id\":\"%s\","
+                 "\"platform\":\"%s\",\"port\":%d,"
                  "\"view_only\":%s,",
-              ETCHER_VERSION, platform_name(), g_port,
+              ETCHER_VERSION, ETCHER_BUILD_ID, platform_name(), g_port,
               view_only ? "true" : "false");
   sbuf_puts(b, "\"host\":{\"ip\":");
   sbuf_json_string(b, g_ip);

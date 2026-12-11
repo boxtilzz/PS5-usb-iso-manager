@@ -41,12 +41,18 @@ endif
 
 .PHONY: all clean test deploy
 
-all: $(ELF) $(BUILD)/web_assets.h
+all: $(ELF) $(BUILD)/web_assets.h $(BUILD)/build_id.h
 
-$(OBJS): $(BUILD)/web_assets.h
+$(OBJS): $(BUILD)/web_assets.h $(BUILD)/build_id.h
 
 $(BUILD):
 	mkdir -p $(BUILD)
+
+.PHONY: FORCE
+FORCE:
+
+$(BUILD)/build_id.h: tools/gen-build-id.sh FORCE | $(BUILD)
+	sh tools/gen-build-id.sh $@
 
 $(BUILD)/web_assets.c $(BUILD)/web_assets.h &: tools/embed.py $(wildcard web/*.html) $(wildcard web/*.css) $(wildcard web/*.js) | $(BUILD)
 	python3 tools/embed.py web $(BUILD)
