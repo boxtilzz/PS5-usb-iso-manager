@@ -60,9 +60,13 @@ bound_port(int lfd, int fallback) {
  *
  *   PROBE_SAME_NEW    - GET /app-id returned exactly
  *                       "PS5 USB ISO Manager <version>\n" (text/plain).
- *                       The running copy is this manager: reopen its
- *                       browser and exit without binding, killing
- *                       anything, or serving.  The UI's Quit action
+ *                       The running copy is this manager.  The same
+ *                       version, or a newer one, keeps its port: this
+ *                       launch reopens its browser and exits without
+ *                       binding, killing anything, or serving.  An
+ *                       OLDER copy is left alone and this build serves
+ *                       on the next port instead (see main()).  The
+ *                       UI's Quit action
  *                       (POST /api/quit) is the way to stop it before
  *                       launching a different build.
  *   PROBE_SAME_LEGACY - no /app-id, but GET / serves this manager's
@@ -609,7 +613,7 @@ main(int argc, char **argv) {
   char view_key[65] = "";
   char err[256];
   char verr[256];
-  int  lfd;
+  int  lfd = -1;
   int  view_lfd = -1;
   char msg[448];
 
@@ -695,9 +699,6 @@ main(int argc, char **argv) {
   }
   char probe_ver[32] = "", alt_ver[32] = "";
   probe_kind_t probe = probe_existing_manager(port, probe_ver, sizeof(probe_ver));
-  if(probe == PROBE_SAME_NEW || probe == PROBE_SAME_LEGACY) {
-    return handle_existing_instance(port, probe, probe_ver, no_browser);
-  }
   probe_kind_t alt = PROBE_NONE;
   if(platform_is_ps5() || probe == PROBE_OTHER) {
     alt = probe_existing_manager(alternate, alt_ver, sizeof(alt_ver));
@@ -706,7 +707,15 @@ main(int argc, char **argv) {
     return handle_existing_instance(alternate, alt, alt_ver, no_browser);
   }
 
-  lfd = http_listen(port, 1, err, sizeof(err));
+  /* Never start a second write-capable manager alongside an older copy.
+   * Ask the operator to quit the running instance before launching again. */
+  if(probe == PROBE_SAME_NEW || probe == PROBE_SAME_LEGACY) {
+    return handle_existing_instance(port, probe, probe_ver, no_browser);
+  }
+
+  if(lfd < 0) {
+    lfd = http_listen(port, 1, err, sizeof(err));
+  }
   if(lfd < 0) {
     probe = probe_existing_manager(port, probe_ver, sizeof(probe_ver));
     if(probe == PROBE_SAME_NEW || probe == PROBE_SAME_LEGACY) {

@@ -336,6 +336,12 @@ platform_sync(void) {
 }
 
 void
+platform_process_info(char *out, size_t outsz) {
+  snprintf(out, outsz, "uid=%u gid=%u (host build: no console credentials)",
+           (unsigned)getuid(), (unsigned)getgid());
+}
+
+void
 platform_notify(const char *msg) {
   fprintf(stderr, "[notify] %s\n", msg);
 }

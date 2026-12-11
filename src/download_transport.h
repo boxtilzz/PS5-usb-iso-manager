@@ -7,6 +7,14 @@
 /* Return nonzero from a progress callback to stop. Total 0 means unknown. */
 typedef int (*download_progress_fn)(void *context, uint64_t bytes, uint64_t total);
 
+/* Bring up whatever a name lookup needs on this platform before the
+ * first transfer (idempotent, safe from any thread).  On the PS5 the
+ * C library resolves host names through libSceNet's resolver, which
+ * needs the library and a memory pool; plain BSD sockets do not
+ * provide either.  download_net_init_state() describes the outcome. */
+void download_platform_net_init(void);
+const char *download_net_init_state(void);
+
 /* Transports return 0 on success, 1 on cancellation, -1 on error. */
 int download_http(const char *url, int out_fd, download_progress_fn progress,
                   void *context, char *err, size_t errlen);

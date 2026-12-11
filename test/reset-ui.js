@@ -29,6 +29,22 @@ page.updateActions();
 assert.equal(element("btn-flash").disabled, true);
 assert.equal(element("btn-reset").disabled, false);
 
+drive.mounts_known = true;
+drive.mounts = [];
+drive.recoverable = true;
+page.updateActions();
+assert.equal(element("btn-restore").disabled, false);
+assert.match(element("flash-summary").textContent, /detected but not mounted/);
+drive.mounts = ["/mnt/usb0"];
+page.updateActions();
+assert.doesNotMatch(element("flash-summary").textContent, /detected but not mounted/);
+drive.mounts = [];
+drive.recoverable = false;
+page.updateActions();
+assert.equal(element("btn-restore").disabled, true);
+assert.doesNotMatch(element("flash-summary").textContent, /Restore FAT32 erases/);
+drive.recoverable = true;
+
 async function checkReset() {
   const calls = [];
   page.submitDriveJob = (route, body) => calls.push([route, body.device, body.token, body.confirm]);
@@ -61,6 +77,7 @@ async function checkReset() {
   drive.protected = true;
   page.updateActions();
   assert.equal(element("btn-reset").disabled, true);
+  assert.equal(element("btn-restore").disabled, true);
   assert.equal(element("btn-inspect").disabled, true);
   page.openResetModal();
   assert.equal(page.S.driveApproval, null);

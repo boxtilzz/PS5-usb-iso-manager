@@ -566,6 +566,7 @@ static pthread_once_t range_curl_once = PTHREAD_ONCE_INIT;
 
 static void
 range_curl_global_init(void) {
+  download_platform_net_init();
   curl_global_init(CURL_GLOBAL_DEFAULT);
 }
 

@@ -212,6 +212,16 @@ api_set_view_key(const char *key) {
   return 0;
 }
 
+static char g_other_version[24];
+static int  g_other_port;
+
+void
+api_set_other_instance(const char *version, int port) {
+  snprintf(g_other_version, sizeof(g_other_version), "%s",
+           version ? version : "");
+  g_other_port = port;
+}
+
 static int
 control_peer(const http_req_t *req) {
   char loopback[64], localhost[64];
@@ -586,10 +596,17 @@ status_json(sbuf_t *b, int view_only) {
   refresh_scans(0);
 
   sbuf_printf(b, "{\"version\":\"%s\",\"platform\":\"%s\",\"port\":%d,"
-                 "\"view_only\":%s,",
+                 "\"view_only\":%s",
               ETCHER_VERSION, platform_name(), g_port,
               view_only ? "true" : "false");
-  sbuf_puts(b, "\"host\":{\"ip\":");
+  if(g_other_port) {
+    sbuf_printf(b, ",\"other_instance\":{\"version\":");
+    sbuf_json_string(b, g_other_version);
+    sbuf_printf(b, ",\"port\":%d}", g_other_port);
+  } else {
+    sbuf_puts(b, ",\"other_instance\":null");
+  }
+  sbuf_puts(b, ",\"host\":{\"ip\":");
   sbuf_json_string(b, g_ip);
   sbuf_printf(b, ",\"fw\":\"0x%08x\",\"uptime\":%llu,\"root\":",
               platform_fw_version(),

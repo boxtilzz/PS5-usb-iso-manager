@@ -94,6 +94,26 @@ function renderConn(up) {
   $("conn-text").textContent = up ? "Connected" : "Reconnecting…";
 }
 
+function renderInstanceNotice(status) {
+  var box = $("instance-notice");
+  var other = status.other_instance;
+  if (!other) {
+    box.classList.add("hidden");
+    box.textContent = "";
+    return;
+  }
+  box.classList.remove("hidden");
+  box.textContent = "An older copy of USB ISO Manager (v" + other.version +
+    ") is still running on port " + other.port + ". Open it and press Quit. " +
+    "This copy is v" + status.version + " on port " + status.port + ". ";
+  var link = document.createElement("a");
+  link.href = "http://127.0.0.1:" + other.port + "/";
+  link.target = "_blank";
+  link.rel = "noopener noreferrer";
+  link.textContent = "Open the older copy";
+  box.appendChild(link);
+}
+
 function renderImages() {
   var st = S.status;
   var q = ($("img-search").value || "").toLowerCase();
@@ -148,6 +168,9 @@ function renderDrives() {
     if (d.size_known) sub.push(fmtBytes(d.size));
     else sub.push("size unknown");
     if (mounts) sub.push("mounted at " + esc(mounts));
+    else if (d.mounts_known === true && d.accessible && !d.protected) {
+      sub.push("USB detected; no filesystem is mounted");
+    }
     if (!d.accessible) sub.push("not accessible (" + esc(d.error) + ")");
 
     var div = document.createElement("div");
@@ -217,7 +240,10 @@ function updateActions() {
 
   if (!img || !drv) {
     btn.disabled = true;
-    sum.textContent = drv ? "Recover this USB, or choose an image to flash." : "Select a drive";
+    sum.textContent = drv && !unavailable && drv.recoverable !== false &&
+      drv.mounts_known === true && !(drv.mounts || []).length
+      ? "USB detected but not mounted. For PS5 storage, Restore FAT32 erases this drive. If you need its files, stop and back them up on another computer."
+      : (drv ? "Choose a drive action or an image to flash." : "Select a drive");
     return;
   }
 
@@ -323,9 +349,9 @@ function showResult(job, st) {
   if (ok && !job.dry_run) {
     $("alert").classList.remove("hidden");
     $("alert").textContent = job.mode === "reset"
-      ? "The USB has a fresh, empty GPT and a new disk GUID. You can now flash an image, or create a partition and format it for storage."
+      ? "The USB has an empty GPT and no filesystem, so it will not mount. If you want ordinary PS5 USB storage, use Restore FAT32 instead."
       : (job.mode === "restore"
-        ? "Safely remove and reconnect the USB to check whether the PS5 recognizes the new FAT32 volume."
+        ? "FAT32 passed read-back. Safely remove and reconnect the USB, then tap Check USB again. A successful write does not confirm the PS5 mounted it."
         : "You can now remove the drive. The console may ask to reformat it next time — that is normal after a raw write.");
   } else {
     $("alert").classList.add("hidden");
@@ -664,6 +690,7 @@ function poll() {
     S.busy = !!(r.json.job && r.json.job.busy);
     renderConn(true);
     $("build-version").textContent = r.json.version ? "v" + r.json.version : "";
+    renderInstanceNotice(r.json);
     renderImages();
     renderDrives();
     updateActions();

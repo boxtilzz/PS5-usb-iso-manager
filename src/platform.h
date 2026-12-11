@@ -182,6 +182,12 @@ int platform_probe_media(const char *path, platform_media_probe_t *out);
 int platform_unmount(const char *mountpoint);
 void platform_sync(void);
 
+/* Describe the credentials this process holds when it opens a disk
+ * (read-only; changes nothing).  Diagnostics uses it to tell a console
+ * permission refusal apart from media that reports itself
+ * write-protected. */
+void platform_process_info(char *out, size_t outsz);
+
 void platform_notify(const char *msg);
 void platform_log(const char *msg);
 

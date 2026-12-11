@@ -2971,10 +2971,17 @@ worker(void *arg) {
       }
       if(rc != 0) {
         devfd = -1;
-        set_error(j, "cannot open target %s for writing (%s, errno %d) - "
+        const char *why = drive_diag_label(drive_diag_from_errno(-rc));
+        const char *cause = "";
+        if(-rc == EROFS) {
+          cause = ". The disk, or the console's disk driver, reports it as "
+                  "write-protected, and writes cannot be forced past that";
+        } else if(-rc == EACCES || -rc == EPERM) {
+          cause = ". The console refused write access to the raw device";
+        }
+        set_error(j, "cannot open target %s for writing (%s, errno %d)%s - "
                      "target untouched",
-                  j->device, drive_diag_label(drive_diag_from_errno(-rc)),
-                  -rc);
+                  j->device, why, -rc, cause);
         goto out;
       }
       {

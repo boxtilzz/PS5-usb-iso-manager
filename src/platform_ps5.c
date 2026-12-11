@@ -407,6 +407,24 @@ platform_unmount(const char *mountpoint) {
 }
 
 void
+platform_process_info(char *out, size_t outsz) {
+  uint8_t  caps[16];
+  uint64_t authid;
+  char     hex[33];
+  int      known;
+
+  memset(caps, 0, sizeof(caps));
+  known  = kernel_get_ucred_caps(getpid(), caps) == 0;
+  authid = kernel_get_ucred_authid(getpid());
+  for(int i = 0; i < 16; i++) {
+    snprintf(hex + 2 * i, 3, "%02x", caps[i]);
+  }
+  snprintf(out, outsz, "uid=%u gid=%u authid=0x%016llx caps=%s%s",
+           (unsigned)getuid(), (unsigned)getgid(), (unsigned long long)authid,
+           hex, known ? "" : " (unconfirmed)");
+}
+
+void
 platform_sync(void) {
   sync();
 }
