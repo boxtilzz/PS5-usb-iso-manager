@@ -60,12 +60,11 @@ bound_port(int lfd, int fallback) {
  *
  *   PROBE_SAME_NEW    - GET /app-id returned exactly
  *                       "PS5 USB ISO Manager <version>\n" (text/plain).
- *                       The running copy is this manager.  The same
- *                       version, or a newer one, keeps its port: this
- *                       launch reopens its browser and exits without
- *                       binding, killing anything, or serving.  An
- *                       OLDER copy is left alone and this build serves
- *                       on the next port instead (see main()).  The
+ *                       The running copy is this manager.  Whatever
+ *                       its version, this launch reopens its browser
+ *                       and exits without binding, killing anything,
+ *                       or serving: a second write-capable copy is
+ *                       never started beside a running one.  The
  *                       UI's Quit action
  *                       (POST /api/quit) is the way to stop it before
  *                       launching a different build.

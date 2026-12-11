@@ -11,8 +11,14 @@ typedef int (*download_progress_fn)(void *context, uint64_t bytes, uint64_t tota
  * first transfer (idempotent, safe from any thread).  On the PS5 the
  * C library resolves host names through libSceNet's resolver, which
  * needs the library and a memory pool; plain BSD sockets do not
- * provide either.  download_net_init_state() describes the outcome. */
-void download_platform_net_init(void);
+ * provide either.  Returns 0 when the platform network stack is
+ * ready, -1 when initialisation failed.  download_net_init_state()
+ * describes the outcome (including which step failed) for
+ * Diagnostics; a failure result is never overwritten by a later
+ * success.  Callers may still attempt a transfer after -1 (the C
+ * library resolver creates its own pool per lookup on the PS5), but
+ * Diagnostics must show the failure honestly. */
+int download_platform_net_init(void);
 const char *download_net_init_state(void);
 
 /* Transports return 0 on success, 1 on cancellation, -1 on error. */

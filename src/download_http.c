@@ -103,53 +103,6 @@ set_err(char *err, size_t errlen, const char *fmt, ...) {
 
 #if !DL_BACKEND_STUB
 
-#include <pthread.h>
-
-#if defined(__SCE__)
-int sceNetInit(void);
-int sceNetPoolCreate(const char *, int, int);
-int sceNetPoolDestroy(int);
-#endif
-
-static pthread_once_t dl_net_once = PTHREAD_ONCE_INIT;
-static char           dl_net_state[96] = "not initialised";
-
-static void
-dl_net_init_once(void) {
-#if defined(__SCE__)
-  /* PS5 libc resolves names with sceNetPoolCreate/sceNetResolverCreate
-   * (its netdb.c) and the SDK's http2_get sample calls sceNetInit()
-   * before creating that pool.  Without this the lookup has no pool
-   * and every download fails before a connection is made. */
-  int rc = sceNetInit();
-  int pool;
-
-  if(rc < 0) {
-    snprintf(dl_net_state, sizeof(dl_net_state),
-             "network library init returned %d", rc);
-  }
-  pool = sceNetPoolCreate("usbiso-net", 64 * 1024, 0);
-  if(pool < 0) {
-    snprintf(dl_net_state, sizeof(dl_net_state),
-             "network memory pool unavailable (%d)", pool);
-  } else {
-    snprintf(dl_net_state, sizeof(dl_net_state), "network library ready");
-  }
-#else
-  snprintf(dl_net_state, sizeof(dl_net_state), "host sockets");
-#endif
-}
-
-void
-download_platform_net_init(void) {
-  pthread_once(&dl_net_once, dl_net_init_once);
-}
-
-const char *
-download_net_init_state(void) {
-  return dl_net_state;
-}
-
 /* Write the whole buffer, retrying short writes and EINTR. */
 static int
 write_all(int fd, const void *buf, size_t len) {

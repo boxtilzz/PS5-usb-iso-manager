@@ -215,7 +215,7 @@ def build_driver(path, extra_defines):
            "-DDOWNLOAD_HTTP_HAVE_LIBCURL", "-I%s" % (ROOT / "src")]
     cmd += extra_defines
     cmd += ["-o", str(path), str(ROOT / "test/download_range_driver.c"),
-            str(ROOT / "src/download_range.c"), "-lpthread", "-lcurl"]
+            str(ROOT / "src/download_range.c"), str(ROOT / "src/download_netinit.c"), "-lpthread", "-lcurl"]
     out = subprocess.run(cmd, capture_output=True, text=True)
     if out.returncode != 0:
         print(out.stdout)

@@ -21,7 +21,7 @@ trap 'rm -rf "$TMP"' EXIT
 
 "$CC" -O1 -g -Wall -Wextra -Werror -I"$ROOT/src" \
   -o "$TMP/download_preset_test" "$HERE/download_preset_test.c" \
-  "$ROOT/src/download.c" "$ROOT/src/download_range.c" "$ROOT/src/sha256.c" -lpthread
+  "$ROOT/src/download.c" "$ROOT/src/download_range.c" "$ROOT/src/download_netinit.c" "$ROOT/src/sha256.c" -lpthread
 
 "$TMP/download_preset_test"
 

@@ -19,7 +19,3 @@ int api_gen_key(void);
  * URL query and request-body credentials are deliberately not accepted. */
 int api_authorized(const http_req_t *req);
 int api_set_view_key(const char *key);
-
-/* An older copy of this manager is still serving on another port.
- *   Reported in /api/status so the UI can name it. */
-void api_set_other_instance(const char *version, int port);

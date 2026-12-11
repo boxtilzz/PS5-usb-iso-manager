@@ -20,7 +20,7 @@ BUILD := build
 ELF   := ps5_iso_manager.elf
 
 SRCS := main.c api.c http.c flash.c image.c fat32.c scan.c log.c util.c sha256.c \
-        platform_ps5.c download.c download_http.c download_range.c update.c
+        platform_ps5.c download.c download_http.c download_netinit.c download_range.c update.c
 
 CFLAGS := -O2 -g -Wall -Wextra -Isrc -I$(BUILD) -Itools/xmb-installer
 SRCS += download_torrent.c

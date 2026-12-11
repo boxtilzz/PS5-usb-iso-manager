@@ -94,26 +94,6 @@ function renderConn(up) {
   $("conn-text").textContent = up ? "Connected" : "Reconnecting…";
 }
 
-function renderInstanceNotice(status) {
-  var box = $("instance-notice");
-  var other = status.other_instance;
-  if (!other) {
-    box.classList.add("hidden");
-    box.textContent = "";
-    return;
-  }
-  box.classList.remove("hidden");
-  box.textContent = "An older copy of USB ISO Manager (v" + other.version +
-    ") is still running on port " + other.port + ". Open it and press Quit. " +
-    "This copy is v" + status.version + " on port " + status.port + ". ";
-  var link = document.createElement("a");
-  link.href = "http://127.0.0.1:" + other.port + "/";
-  link.target = "_blank";
-  link.rel = "noopener noreferrer";
-  link.textContent = "Open the older copy";
-  box.appendChild(link);
-}
-
 function renderImages() {
   var st = S.status;
   var q = ($("img-search").value || "").toLowerCase();
@@ -690,7 +670,6 @@ function poll() {
     S.busy = !!(r.json.job && r.json.job.busy);
     renderConn(true);
     $("build-version").textContent = r.json.version ? "v" + r.json.version : "";
-    renderInstanceNotice(r.json);
     renderImages();
     renderDrives();
     updateActions();
