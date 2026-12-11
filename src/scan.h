@@ -96,6 +96,9 @@ typedef struct {
   int      geometry_ok;      /* 512-byte sectors, aligned, large enough */
   int      metadata_ok;      /* old MBR/GPT readable and internally valid */
   unsigned sector;           /* logical sector size when size_known */
+  uint64_t dev_id;           /* st_rdev of the device node (identity) */
+  uint64_t fsdev;            /* st_dev of the containing filesystem */
+  uint64_t ino;              /* node inode within fsdev */
 } drive_info_t;
 
 #define DRIVE_WRITE_UNKNOWN   0 /* not tested; destructive worker tests O_RDWR */

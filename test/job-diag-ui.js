@@ -173,7 +173,7 @@ async function checkQuickFlash() {
     return { status: 200, json: {
       token: "t", confirm: "ERASE da0", expires_in: 30,
       source_size: 1024, size: 2048, sector: 512,
-      dry_run: true, verify: true, sha256: "a".repeat(64), sha_source: "manual",
+      dry_run: body.dry, verify: true, device: "/dev/da0", sha256: "a".repeat(64), sha_source: "manual",
     } };
   };
   page.openQuickFlash();
@@ -201,15 +201,54 @@ async function checkQuickFlash() {
     computed: "def", expected: "def", sha_source: "manual",
   } });
   assert.match(element("img-check-status").textContent, /SHA-256 matches/);
+
+  // Same-second, same-size edit: nanosecond mtime differs, so the
+  // old green result must disappear.
+  imgB.ino = 42;
+  imgB.mtime_sec = 100;
+  imgB.mtime_nsec = 999;
+  page.renderImageCheck({ image_check: {
+    path: imgB.path, total: 2048, ino: 42, mtime_sec: 100, mtime_nsec: 111,
+    busy: false, state: 2, computed: "def", expected: "def",
+  } });
+  assert.equal(element("img-check-status").textContent, "");
+  page.renderImageCheck({ image_check: {
+    path: imgB.path, total: 2048, ino: 42, mtime_sec: 100, mtime_nsec: 999,
+    busy: false, state: 2, computed: "def", expected: "def",
+  } });
+  assert.match(element("img-check-status").textContent, /SHA-256 matches/);
+
+  // Clean Linux recovery selected: Quick Flash must carry it, not
+  // silently downgrade to a normal flash.
+  element("opt-dry").checked = false;
+  element("pc-recovery-preset").checked = true;
+  page.openQuickFlash();
+  await new Promise(setImmediate);
+  await new Promise(setImmediate);
+  assert.equal(captured.body.pc_recovery, true,
+               "quick flash dropped Clean Linux recovery mode");
+  assert.equal(captured.body.dry, false);
+  assert.match(element("m-text").textContent, /Clean Linux recovery preset/);
+  page.closeModal();
+  element("pc-recovery-preset").checked = false;
+
+  // Recent-entry SHA must not carry over to an entry without one.
+  let before = element("download-recent-list").children.length;
+
+  page.renderDownloadHistory([{ url: "https://x/c.iso", name: "c.iso", sha256: "abc123" }]);
+  element("download-recent-list").children[before].onclick();
+  assert.equal(element("download-sha").value, "abc123");
+  before = element("download-recent-list").children.length;
+  page.renderDownloadHistory([{ url: "https://x/d.iso", name: "d.iso" }]);
+  element("download-recent-list").children[before].onclick();
+  assert.equal(element("download-sha").value, "");
   console.log("quickflash/attribution UI: passed");
 }
 
 checkQuickFlash().catch((err) => {
   console.error(err);
   process.exitCode = 1;
-});
-
-checkDiag().catch((err) => {
+}).then(() => checkDiag()).catch((err) => {
   console.error(err);
   process.exitCode = 1;
 });

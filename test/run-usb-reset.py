@@ -822,7 +822,7 @@ def main():
         port2 = free_port()
         API_BASE = "http://127.0.0.1:%d" % port2
         env2 = dict(env)
-        env2["LD_PRELOAD"] = str(so_path)
+        env2["LD_PRELOAD"] = os.environ.get("ETCHER_PRELOAD_PREFIX", "") + str(so_path)
         env2["BADSECTOR_TARGET"] = str(da7)
         env2["BADSECTOR_START"] = str(bad_start)
         env2["BADSECTOR_END"] = str(bad_end)

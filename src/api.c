@@ -111,6 +111,7 @@ typedef struct {
   uint64_t        compared, total, diff_sectors;
   int64_t         first_diff; /* -1 until the first differing byte */
   uint64_t        src_dev, src_ino, dev_size;
+  uint64_t        drv_dev, drv_fsdev, drv_ino;
   int64_t         src_mtime_sec;
   long            src_mtime_nsec;
   unsigned        sector;
@@ -556,9 +557,13 @@ drives_json(sbuf_t *b) {
     sbuf_printf(b, ",\"protected\":%s,\"reason\":",
                 d->protected_ ? "true" : "false");
     sbuf_json_string(b, d->protect_reason);
-    sbuf_printf(b, ",\"sector\":%u,\"recoverable\":%s,\"mounts_known\":%s,"
+    sbuf_printf(b, ",\"sector\":%u,\"dev\":%llu,\"fsdev\":%llu,\"ino\":%llu,"
+                   "\"recoverable\":%s,\"mounts_known\":%s,"
                    "\"identity_known\":%s,\"geometry_ok\":%s,\"diagnosis\":",
-                d->sector, d->recoverable ? "true" : "false",
+                d->sector,
+                (unsigned long long)d->dev_id,
+                (unsigned long long)d->fsdev,
+                (unsigned long long)d->ino, d->recoverable ? "true" : "false",
                 d->mounts_known ? "true" : "false",
                 d->identity_known ? "true" : "false",
                 d->geometry_ok ? "true" : "false");
@@ -675,6 +680,23 @@ update_json(sbuf_t *b) {
 /* ------------------------------------------------------------------ */
 
 static int
+stat_same_file(const struct stat *a, const struct stat *b) {
+  if(a->st_dev != b->st_dev || a->st_ino != b->st_ino ||
+     a->st_size != b->st_size) {
+    return 0;
+  }
+#if defined(__linux__)
+  return a->st_mtim.tv_sec == b->st_mtim.tv_sec &&
+         a->st_mtim.tv_nsec == b->st_mtim.tv_nsec;
+#elif defined(__FreeBSD__) || defined(__PROSPERO__)
+  return a->st_mtimespec.tv_sec == b->st_mtimespec.tv_sec &&
+         a->st_mtimespec.tv_nsec == b->st_mtimespec.tv_nsec;
+#else
+  return a->st_mtime == b->st_mtime;
+#endif
+}
+
+static int
 read_full_at(int fd, void *buf, size_t len, uint64_t off) {
   unsigned char *p    = buf;
   size_t         done = 0;
@@ -779,6 +801,16 @@ image_check_task(void *unused) {
     g_img_check.done = done;
     pthread_mutex_unlock(&g_img_check.lock);
   }
+  {
+    struct stat st2;
+
+    if(fstat(fd, &st2) != 0 || !stat_same_file(&st, &st2)) {
+      img_check_fail("source changed during the check; result discarded");
+      close(fd);
+      free(buf);
+      return NULL;
+    }
+  }
   sha256_final(&ctx, digest);
   close(fd);
   free(buf);
@@ -818,6 +850,7 @@ drive_compare_task(void *unused) {
   struct stat    st;
   uint64_t       dev_size = 0, total = 0, compared = 0, diff_sectors = 0;
   uint64_t       block = 1024 * 1024;
+  platform_media_info_t dinfo;
   unsigned       sector    = 512;
   int64_t        first_diff = -1;
   int            sfd = -1, dfd = -1;
@@ -835,7 +868,7 @@ drive_compare_task(void *unused) {
     goto out;
   }
   total = (uint64_t)st.st_size;
-  if(platform_open_media(device, 0, &dfd, NULL) != 0 ||
+  if(platform_open_media(device, 0, &dfd, &dinfo) != 0 ||
      platform_media_size(device, &dev_size, &sector) != 0) {
     drv_check_fail("cannot open drive %s read-only", device);
     goto out;
@@ -865,6 +898,9 @@ drive_compare_task(void *unused) {
   g_drv_check.total         = total;
   g_drv_check.dev_size      = dev_size;
   g_drv_check.sector        = sector;
+  g_drv_check.drv_dev       = (uint64_t)dinfo.device;
+  g_drv_check.drv_fsdev     = (uint64_t)dinfo.fsdev;
+  g_drv_check.drv_ino       = (uint64_t)dinfo.inode;
   g_drv_check.src_dev       = (uint64_t)st.st_dev;
   g_drv_check.src_ino       = (uint64_t)st.st_ino;
 #if defined(__linux__)
@@ -919,6 +955,31 @@ drive_compare_task(void *unused) {
     g_drv_check.diff_sectors = diff_sectors;
     g_drv_check.first_diff   = first_diff;
     pthread_mutex_unlock(&g_drv_check.lock);
+  }
+
+  {
+    struct stat               st2;
+    platform_media_info_t     now;
+    int                       fd2 = -1;
+    int                       changed = 0;
+
+    if(fstat(sfd, &st2) != 0 || !stat_same_file(&st, &st2)) {
+      changed = 1;
+    }
+    if(platform_open_media(device, 0, &fd2, &now) != 0) {
+      changed = 1;
+    } else {
+      if(!platform_media_identity_equal(&now, &dinfo) ||
+         now.size != dev_size || now.sector != sector) {
+        changed = 1;
+      }
+      close(fd2);
+    }
+    if(changed) {
+      drv_check_fail("source or drive changed during the comparison; "
+                     "result discarded");
+      goto out;
+    }
   }
 
   pthread_mutex_lock(&g_drv_check.lock);
@@ -1002,6 +1063,7 @@ drive_check_json(sbuf_t *b) {
   char source[PATH_MAX], device[64], error[256];
   int  busy, state;
   uint64_t compared, total, diff_sectors, src_dev, src_ino, dev_size;
+  uint64_t drv_dev, drv_fsdev, drv_ino;
   int64_t first_diff, src_mtime_sec;
   long     src_mtime_nsec;
   unsigned sector;
@@ -1019,6 +1081,9 @@ drive_check_json(sbuf_t *b) {
   src_mtime_nsec = g_drv_check.src_mtime_nsec;
   dev_size = g_drv_check.dev_size;
   sector = g_drv_check.sector;
+  drv_dev = g_drv_check.drv_dev;
+  drv_fsdev = g_drv_check.drv_fsdev;
+  drv_ino = g_drv_check.drv_ino;
   snprintf(source, sizeof(source), "%s", g_drv_check.source);
   snprintf(device, sizeof(device), "%s", g_drv_check.device);
   snprintf(error, sizeof(error), "%s", g_drv_check.error);
@@ -1028,13 +1093,16 @@ drive_check_json(sbuf_t *b) {
                  "\"diff_sectors\":%llu,\"first_diff\":%lld,"
                  "\"src_dev\":%llu,\"src_ino\":%llu,\"src_mtime_sec\":%lld,"
                  "\"src_mtime_nsec\":%ld,\"dev_size\":%llu,\"sector\":%u,"
+                 "\"drv_dev\":%llu,\"drv_fsdev\":%llu,\"drv_ino\":%llu,"
                  "\"source\":",
               state, busy ? "true" : "false",
               (unsigned long long)compared, (unsigned long long)total,
               (unsigned long long)diff_sectors, (long long)first_diff,
               (unsigned long long)src_dev, (unsigned long long)src_ino,
               (long long)src_mtime_sec, src_mtime_nsec,
-              (unsigned long long)dev_size, sector);
+              (unsigned long long)dev_size, sector,
+              (unsigned long long)drv_dev, (unsigned long long)drv_fsdev,
+              (unsigned long long)drv_ino);
   sbuf_json_string(b, source);
   sbuf_puts(b, ",\"device\":");
   sbuf_json_string(b, device);
@@ -1347,7 +1415,13 @@ resolve_expected_sha(const char *source, const char *supplied, char out[65],
     return -1;
   }
   download_preset_reference(source, pin);
-  download_recent_reference(source, rec);
+  {
+    int rrc = download_recent_reference(source, rec);
+
+    if(rrc < 0) {
+      return -1;
+    }
+  }
   if(src > 0 && rec[0] && strcasecmp(side, rec) != 0) {
     return -2;
   }
@@ -1736,6 +1810,24 @@ h_drive_submit(http_req_t *req, int operation) {
     flash_result(req, -1, "Drive inventory changed. Preview the drive again.");
     return;
   }
+  {
+    /* A comparison started after this preview must not overlap the
+     * approved write: recheck at actual enqueue, not just preview. */
+    int chk_busy;
+
+    pthread_mutex_lock(&g_img_check.lock);
+    chk_busy = g_img_check.busy;
+    pthread_mutex_unlock(&g_img_check.lock);
+    pthread_mutex_lock(&g_drv_check.lock);
+    chk_busy = chk_busy || g_drv_check.busy;
+    pthread_mutex_unlock(&g_drv_check.lock);
+    if(chk_busy) {
+      approval_discard();
+      flash_result(req, -2,
+                   "Wait for the image check / drive comparison to finish");
+      return;
+    }
+  }
   int rc = flash_start_bound(&g_job, binding, confirm, err, sizeof(err));
   approval_discard();
   if(rc == 0) {
@@ -1901,6 +1993,7 @@ h_drive_compare(http_req_t *req) {
   g_drv_check.diff_sectors = 0;
   g_drv_check.first_diff   = -1;
   g_drv_check.src_dev = g_drv_check.src_ino = g_drv_check.dev_size = 0;
+  g_drv_check.drv_dev = g_drv_check.drv_fsdev = g_drv_check.drv_ino = 0;
   g_drv_check.src_mtime_sec = 0;
   g_drv_check.src_mtime_nsec = 0;
   g_drv_check.sector       = 0;

@@ -406,8 +406,8 @@ def expect_success(label, body, payload):
           "size=%s want=%d" % (None if got is None else len(got), len(payload)))
     after = snapshot_download_dir()
     check("%s: only the finished image was added (no staging left)" % label,
-          after - before == {name} or
-          after - before == {name, ".ps5iso-config"},
+          after - before <= {name, ".ps5iso-config", ".ps5iso-receipts"}
+          and name in (after - before),
           "added=%s removed=%s" % (sorted(after - before), sorted(before - after)))
     entry = wait_image(name, timeout=10)
     check("%s: finished image is discovered" % label, entry is not None,

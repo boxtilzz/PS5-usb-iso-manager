@@ -75,7 +75,8 @@ int download_preset_check(const char *preset_id, char *err, size_t errlen);
 void download_preset_check_status(download_preset_check_t *out);
 
 /* All persisted recent-download state (config file in the download
- * folder): lookup by published file path, and clearing. */
+ * folder): checksum receipt lookup by published file path, and
+ * clearing link history (receipts are retained). */
 int download_recent_reference(const char *path, char sha[65]);
 void download_clear_recent(void);
 

@@ -421,6 +421,25 @@ main(void) {
            "recent download persisted to folder config");
   }
 
+  /* Clearing link history must not alter checksum resolution: the
+   * receipt lives separately and survives history clearing. */
+  {
+    char rec_sha[65] = "";
+    char custom_path[700];
+
+    snprintf(custom_path, sizeof(custom_path), "%s/custom.iso", dir);
+    expect(download_recent_reference(custom_path, rec_sha) == 1 &&
+               !strcmp(rec_sha, want),
+           "download receipt resolves before history clear");
+    download_clear_recent();
+    download_status(&st);
+    expect(st.nrecent == 0, "clear empties recent-link history");
+    rec_sha[0] = '\0';
+    expect(download_recent_reference(custom_path, rec_sha) == 1 &&
+               !strcmp(rec_sha, want),
+           "checksum receipt survives history clear");
+  }
+
   download_shutdown();
   printf("download preset test: all passed\n");
   return 0;

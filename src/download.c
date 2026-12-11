@@ -662,6 +662,186 @@ record_recent(const char *url, const char *name, const char *sha) {
   pthread_mutex_unlock(&lock);
 }
 
+
+/* Checksum receipts: durable provenance for downloaded artifacts,
+ * deliberately separate from the recent-link history above.
+ * Clearing history never touches receipts, and history eviction
+ * (10 entries) cannot evict receipts (50).  A receipt binds the
+ * artifact basename to the (query-redacted) source URL and the
+ * published byte size, so a later flash/check of that exact file
+ * resolves the same digest the download was verified against. */
+#define RECEIPTS_MAX 50
+#define RECEIPTS_CONFIG_NAME ".ps5iso-receipts"
+
+typedef struct {
+  char     url[DOWNLOAD_MAX_URL];
+  char     name[DOWNLOAD_MAX_NAME];
+  char     sha256[65];
+  uint64_t size;
+} receipt_entry_t;
+
+static receipt_entry_t g_receipts[RECEIPTS_MAX];
+static int             g_nreceipts;
+static int             g_receipts_loaded;
+static time_t          g_receipts_mtime;
+static long            g_receipts_mtime_nsec;
+
+static void
+receipts_config_path(char *out, size_t outsz) {
+  snprintf(out, outsz, "%s/%s", download_root(), RECEIPTS_CONFIG_NAME);
+}
+
+static void
+receipts_emit_locked(const char *url, const char *name, const char *sha,
+                     const char *size_str) {
+  if(!url || !url[0] || !name || !name[0] || !sha || !sha[0] ||
+     g_nreceipts >= RECEIPTS_MAX) {
+    return;
+  }
+  snprintf(g_receipts[g_nreceipts].url, DOWNLOAD_MAX_URL, "%s", url);
+  snprintf(g_receipts[g_nreceipts].name, DOWNLOAD_MAX_NAME, "%s", name);
+  snprintf(g_receipts[g_nreceipts].sha256, 65, "%s", sha);
+  g_receipts[g_nreceipts].size = size_str ? strtoull(size_str, NULL, 10) : 0;
+  g_nreceipts++;
+}
+
+static void
+receipts_load_locked(void) {
+  char        path[640];
+  struct stat st;
+  char       *text = NULL;
+  size_t      tlen = 0;
+  char        p_url[DOWNLOAD_MAX_URL] = "";
+  char        p_name[DOWNLOAD_MAX_NAME] = "";
+  char        p_sha[65] = "";
+  char        p_size[32] = "";
+
+  receipts_config_path(path, sizeof(path));
+  if(stat(path, &st) != 0) {
+    g_nreceipts = 0;
+    g_receipts_loaded = 1;
+    g_receipts_mtime = 0;
+    g_receipts_mtime_nsec = 0;
+    return;
+  }
+  if(g_receipts_loaded && st.st_mtime == g_receipts_mtime &&
+     (long)st.st_mtim.tv_nsec == g_receipts_mtime_nsec) {
+    return;
+  }
+  g_nreceipts = 0;
+  if(read_small_file(path, &text, &tlen, 256 * 1024) == 0) {
+    char *save = NULL;
+    char *line;
+
+    for(line = strtok_r(text, "\n", &save); line;
+        line = strtok_r(NULL, "\n", &save)) {
+      size_t len = strlen(line);
+
+      while(len && (line[len - 1] == '\r' || line[len - 1] == ' ' ||
+                    line[len - 1] == '\t')) {
+        line[--len] = '\0';
+      }
+      if(line[0] == '#' || !line[0]) {
+        continue;
+      }
+      if(!strncmp(line, "url=", 4)) {
+        receipts_emit_locked(p_url, p_name, p_sha, p_size);
+        snprintf(p_url, sizeof(p_url), "%s", line + 4);
+        p_name[0] = '\0';
+        p_sha[0] = '\0';
+        p_size[0] = '\0';
+      } else if(!strncmp(line, "name=", 5) && p_url[0]) {
+        snprintf(p_name, sizeof(p_name), "%s", line + 5);
+      } else if(!strncmp(line, "sha256=", 7) && p_url[0]) {
+        snprintf(p_sha, sizeof(p_sha), "%s", line + 7);
+      } else if(!strncmp(line, "size=", 5) && p_url[0]) {
+        snprintf(p_size, sizeof(p_size), "%s", line + 5);
+        receipts_emit_locked(p_url, p_name, p_sha, p_size);
+        p_url[0] = '\0';
+        p_name[0] = '\0';
+        p_sha[0] = '\0';
+        p_size[0] = '\0';
+      }
+    }
+    receipts_emit_locked(p_url, p_name, p_sha, p_size);
+    free(text);
+  }
+  g_receipts_loaded     = 1;
+  g_receipts_mtime      = st.st_mtime;
+  g_receipts_mtime_nsec = (long)st.st_mtim.tv_nsec;
+}
+
+static void
+receipts_save_locked(void) {
+  char path[640], tmp[680];
+  FILE *f;
+
+  receipts_config_path(path, sizeof(path));
+  if(port_mkdir_p(download_root(), 0700) != 0) {
+    return;
+  }
+  snprintf(tmp, sizeof(tmp), "%s.tmp%ld", path, (long)getpid());
+  f = fopen(tmp, "w");
+  if(!f) {
+    return;
+  }
+  fprintf(f,
+          "# PS5 USB ISO Manager checksum receipts: artifact name,\n"
+          "# source URL (query redacted) and published size for each\n"
+          "# checksum-verified download. Kept when recent-link\n"
+          "# history is cleared.\n");
+  for(int i = 0; i < g_nreceipts; i++) {
+    fprintf(f, "url=%s\nname=%s\nsha256=%s\nsize=%llu\n",
+            g_receipts[i].url, g_receipts[i].name, g_receipts[i].sha256,
+            (unsigned long long)g_receipts[i].size);
+  }
+  if(fflush(f) != 0 || fsync(fileno(f)) != 0) {
+    fclose(f);
+    unlink(tmp);
+    return;
+  }
+  fclose(f);
+  if(rename(tmp, path) != 0) {
+    unlink(tmp);
+  }
+}
+
+static void
+record_receipt(const char *url, const char *name, const char *sha,
+               uint64_t size) {
+  receipt_entry_t entry;
+  receipt_entry_t rebuilt[RECEIPTS_MAX];
+  char           *query;
+  int             n = 0;
+
+  if(!url || !*url || !name || !*name || !sha || !*sha) {
+    return;
+  }
+  memset(&entry, 0, sizeof(entry));
+  snprintf(entry.url, sizeof(entry.url), "%s", url);
+  query = strchr(entry.url, '?');
+  if(query) {
+    *query = '\0';
+  }
+  snprintf(entry.name, sizeof(entry.name), "%s", name);
+  snprintf(entry.sha256, sizeof(entry.sha256), "%s", sha);
+  entry.size = size;
+
+  pthread_mutex_lock(&lock);
+  receipts_load_locked();
+  rebuilt[n++] = entry;
+  for(int i = 0; i < g_nreceipts && n < RECEIPTS_MAX; i++) {
+    if(strcmp(g_receipts[i].name, entry.name) != 0 ||
+       strcmp(g_receipts[i].url, entry.url) != 0) {
+      rebuilt[n++] = g_receipts[i];
+    }
+  }
+  memcpy(g_receipts, rebuilt, sizeof(receipt_entry_t) * (size_t)n);
+  g_nreceipts = n;
+  receipts_save_locked();
+  pthread_mutex_unlock(&lock);
+}
+
 /* Checksum recorded when this exact file (by name, directly in the
  * download root) was downloaded — the provenance that lets an
  * explicitly upstream-approved download flash later without
@@ -672,7 +852,10 @@ download_recent_reference(const char *path, char sha[65]) {
   const char *slash;
   const char *base;
   size_t      dlen, rlen;
-  int         found = 0;
+  struct stat st;
+  uint64_t    fsize = 0;
+  int         have_stat, found = 0, conflict = 0;
+  char        found_sha[65] = "";
 
   if(!path || !sha) {
     return 0;
@@ -691,19 +874,37 @@ download_recent_reference(const char *path, char sha[65]) {
   if(dlen != rlen || strncmp(path, root, rlen) != 0) {
     return 0;
   }
-  base = slash + 1;
+  base      = slash + 1;
+  have_stat = stat(path, &st) == 0;
+  if(have_stat) {
+    fsize = (uint64_t)st.st_size;
+  }
   pthread_mutex_lock(&lock);
-  recent_load_locked();
-  for(int i = 0; i < g_nrecent; i++) {
-    if(g_recent[i].sha256[0] && !strcmp(g_recent[i].name, base)) {
-      snprintf(sha, 65, "%s", g_recent[i].sha256);
-      found = 1;
-      break;
+  receipts_load_locked();
+  for(int i = 0; i < g_nreceipts; i++) {
+    if(strcmp(g_receipts[i].name, base) != 0) {
+      continue;
     }
+    if(g_receipts[i].size && have_stat && g_receipts[i].size != fsize) {
+      continue;
+    }
+    if(found && strcmp(found_sha, g_receipts[i].sha256) != 0) {
+      conflict = 1;
+    }
+    found = 1;
+    snprintf(found_sha, sizeof(found_sha), "%s", g_receipts[i].sha256);
   }
   pthread_mutex_unlock(&lock);
-  return found;
+  if(conflict) {
+    return -1;
+  }
+  if(found) {
+    snprintf(sha, 65, "%s", found_sha);
+    return 1;
+  }
+  return 0;
 }
+
 
 void
 download_clear_recent(void) {
@@ -1057,8 +1258,8 @@ worker(void *unused) {
   if(request.sha256[0] && strcasecmp(sha, request.sha256)) {
     if(request.preset != DOWNLOAD_PRESET_NONE) {
       snprintf(err, sizeof(err),
-               "Preset %.16s SHA-256 mismatch (got %.64s, want %.64s); refusing to save. "
-               "Pin may be stale (upstream changed)",
+               "Preset %.16s SHA-256 mismatch; refusing to save. "
+               "Got %.64s, want %.64s (pin unchanged)",
                download_preset_id(request.preset), sha, request.sha256);
     } else {
       snprintf(err, sizeof(err), "SHA-256 mismatch (downloaded %.64s)", sha);
@@ -1083,6 +1284,8 @@ worker(void *unused) {
   pthread_mutex_unlock(&lock);
   if(rc == 0) {
     record_recent(request.url, request.name, request.sha256);
+    record_receipt(request.url, request.name, request.sha256,
+                   (uint64_t)st.st_size);
   }
 
 finish:

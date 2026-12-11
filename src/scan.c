@@ -784,6 +784,9 @@ scan_drives_snapshot(drive_info_t *out, int max, const mount_info_t *mounts,
       d->identity_known = probe.identity_known;
       d->size           = probe.info.size;
       d->sector         = probe.info.sector;
+      d->dev_id         = (uint64_t)probe.info.device;
+      d->fsdev          = (uint64_t)probe.info.fsdev;
+      d->ino            = (uint64_t)probe.info.inode;
       d->write_state    = probe.write_state;
 
       if(!probe.identity_known) {

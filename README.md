@@ -450,7 +450,11 @@ leaving unused space alone, and the safety refusals — including that the
 access key is accepted only via the `X-UsbIsoKey` header (URL and
 request-body credentials get 401) and that a wrong `ERASE …` confirmation
 is refused with an untouched drive while the correct one is accepted.
-The suite also runs under AddressSanitizer (`test/run-asan.sh`).
+The unified host-only gate is `bash test/check-host.sh all`
+(normal + ASan/UBSan builds running the same suite list, plus a
+real-Chromium browser test against the host binary;
+`make -f Makefile.host check`). Physical PS5/USB compatibility
+remains a separate, explicit release gate.
 
 The host suites do not exercise the console's native HTTPS service, USB
 device enumeration, or the PC firmware booting the result. If drives are

@@ -171,7 +171,7 @@ export ETCHER_DEV_DIR="$SB/dev"
 export ETCHER_FAKE_MOUNTS="$SB/fake-mounts"
 
 say "=== server ==="
-"$ROOT/build-host/etcher-host" --port "$PORT" --key "$KEY" >"$SB/server.log" 2>&1 &
+"${ETCHER_HOST_BIN:-$ROOT/build-host/etcher-host}" --port "$PORT" --key "$KEY" >"$SB/server.log" 2>&1 &
 SRV_PID=$!
 wait_http && ok "server reachable" || { bad "server did not start"; cat "$SB/server.log"; exit 1; }
 

@@ -149,6 +149,7 @@ function renderImages() {
       S.image = img.path;
       renderImages();
       updateActions();
+      if (S.status) renderImageCheck(S.status);
     };
 
     div.onclick = selectImage;
@@ -266,6 +267,7 @@ function renderDrives() {
         S.drive = d.path;
         renderDrives();
         updateActions();
+        if (S.status) renderDriveCheck(S.status);
       };
 
       div.onclick = selectDrive;
@@ -542,7 +544,7 @@ function openQuickFlash() {
   if (!img || !drv || S.busy || S.previewPending || drv.protected || !drv.accessible) return;
   body = {
     mode: img.kind === "pup" ? "pup" : "image",
-    pc_recovery: false,
+    pc_recovery: $("pc-recovery-preset").checked,
     sanitize: $("opt-sanitize").checked,
     source: img.path,
     device: drv.path,
@@ -563,7 +565,9 @@ function openQuickFlash() {
       (preview.dry_run
         ? "Inspection only. The USB will not be written or unmounted. " +
           effectiveOptionsText(preview)
-        : "Quick flash. " + effectiveOptionsText(preview) +
+        : ($("pc-recovery-preset").checked
+            ? "Clean Linux recovery preset. "
+            : "Quick flash. ") + effectiveOptionsText(preview) +
           " Everything currently on the drive will be lost.");
     showConfirm(preview.confirm, preview.dry_run ? "Inspect only" : "Flash USB",
                 preview.expires_in);
@@ -846,6 +850,8 @@ function downloadChecksum(input, name) {
 var DL_HISTORY_KEY = "usbiso-download-history";
 var lastRecentSig = null;
 var downloadPrefilled = false;
+var mergedRecent = [];
+var autoSha = "";
 
 function downloadHistory() {
   try {
@@ -890,12 +896,14 @@ function renderDownloadHistory(serverList) {
         $("download-source").value = "custom";
         $("download-url").value = e.url || "";
         $("download-name").value = e.name || "";
-        if (e.sha256) $("download-sha").value = e.sha256;
+        $("download-sha").value = e.sha256 || "";
+        autoSha = e.sha256 || "";
         applyDownloadSource();
       };
       box.appendChild(b);
     });
   }
+  mergedRecent = merged;
   return merged;
 }
 
@@ -1067,10 +1075,11 @@ function renderPresetCheck(st) {
     use.hidden = true;
   } else if (c.state === 3) {
     el.className = "hint error";
-    el.textContent = "Publisher has updated the image (upstream SHA-256 " +
+    el.textContent = "A different checksum was fetched from the publisher " +
+      "manifest (not signature-verified): upstream SHA-256 " +
       c.upstream_sha256 + " differs from the pin " + c.pin_sha256 +
-      "). The preset download will refuse until this payload is " +
-      "updated — or use the upstream checksum explicitly:";
+      ". The preset download will refuse until this payload is " +
+      "updated — or use the fetched checksum explicitly (unauthenticated):";
     use.hidden = false;
   } else if (c.state === 4) {
     el.className = "hint error";
@@ -1084,6 +1093,8 @@ function sameImageIdentity(c, img) {
   if (img.size !== undefined && c.total && Number(c.total) !== Number(img.size)) return false;
   if (c.ino && img.ino && Number(c.ino) !== Number(img.ino)) return false;
   if (c.mtime_sec && img.mtime_sec && Number(c.mtime_sec) !== Number(img.mtime_sec)) return false;
+  if (c.mtime_nsec !== undefined && img.mtime_nsec !== undefined &&
+      Number(c.mtime_nsec) !== Number(img.mtime_nsec)) return false;
   return true;
 }
 
@@ -1131,7 +1142,9 @@ function renderDriveCheck(st) {
       mtime_sec: c.src_mtime_sec,
     }, img) &&
     (!drv.size || !c.dev_size || Number(c.dev_size) === Number(drv.size)) &&
-    (!drv.sector || !c.sector || Number(c.sector) === Number(drv.sector));
+    (!drv.sector || !c.sector || Number(c.sector) === Number(drv.sector)) &&
+    (!drv.dev || !c.drv_dev || Number(c.drv_dev) === Number(drv.dev)) &&
+    (!drv.ino || !c.drv_ino || Number(c.drv_ino) === Number(drv.ino));
   if (!mine) {
     el.className = "hint";
     el.textContent = c.busy ? "Comparing another drive/image…" : "";
@@ -1307,6 +1320,24 @@ window.addEventListener("DOMContentLoaded", function () {
   $("update-restart").addEventListener("click", function () { stopForUpdate(true); });
   $("update-stop").addEventListener("click", function () { stopForUpdate(false); });
   $("download-source").addEventListener("change", applyDownloadSource);
+  $("download-url").addEventListener("change", function () {
+    var rec = null;
+
+    for (var i = 0; i < mergedRecent.length; i++) {
+      if (mergedRecent[i].url === this.value) { rec = mergedRecent[i]; break; }
+    }
+    if (rec) {
+      $("download-name").value = rec.name || "";
+      $("download-sha").value = rec.sha256 || "";
+      autoSha = rec.sha256 || "";
+    } else if (autoSha &&
+               ($("download-sha").value || "").toLowerCase() === autoSha) {
+      /* URL no longer matches the entry the digest was filled from:
+       * never carry a previous link's digest into a new download. */
+      $("download-sha").value = "";
+      autoSha = "";
+    }
+  });
   $("pc-recovery-preset").addEventListener("change", updateActions);
   $("download-form").addEventListener("submit", startDownload);
   $("download-cancel").addEventListener("click", function () {
@@ -1375,6 +1406,7 @@ window.addEventListener("DOMContentLoaded", function () {
     $("download-url").value = p.url || "";
     $("download-name").value = p.artifact || "";
     $("download-sha").value = c.upstream_sha256;
+    autoSha = c.upstream_sha256;
     applyDownloadSource();
     $("preset-check-status").textContent =
       "Filled into the custom download form with the upstream " +
