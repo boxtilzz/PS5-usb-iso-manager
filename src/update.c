@@ -1876,7 +1876,7 @@ worker(void *unused) {
     snprintf(err, sizeof(err), "Update directory path is too long");
     goto finish;
   }
-  if(port_mkdir_p(dir, 0755) != 0 && errno != EEXIST) {
+  if(port_mkdir_p(dir, 0777) != 0 && errno != EEXIST) {
     snprintf(err, sizeof(err), "Cannot create update directory: %s",
              strerror(errno));
     goto finish;
@@ -2048,13 +2048,56 @@ worker(void *unused) {
                  "appeared during install; existing payload not "
                  "replaced",
                  version);
-      } else {
+        goto finish; /* finish removes the staged name; dest untouched */
+      }
+      if(!link_unsupported(e)) {
         snprintf(err, sizeof(err),
                  "Cannot install running version %s without replacing "
                  "an existing payload: %s; no payload installed",
                  version, strerror(e));
+        goto finish;
       }
-      goto finish; /* finish removes the staged name; dest untouched */
+      /* Filesystem without hardlinks (the flaky tile/update path):
+       * fall back to an exclusive copy.  O_EXCL in copy_preserve
+       * keeps the no-replace guarantee, and the copy's identity is
+       * adopted for the verification below.  Any failure inside the
+       * copy removes dest again (copy_preserve cleans up itself). */
+      {
+        int  sfd = open(tmp, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        char cerr[256] = "";
+        int  copied = 0;
+
+        if(sfd >= 0) {
+          copied = copy_preserve(sfd, dest, cerr, sizeof(cerr)) == 0;
+          close(sfd);
+        }
+        if(!copied) {
+          snprintf(err, sizeof(err),
+                   "Cannot install running version %s without replacing "
+                   "an existing payload: link failed (%s); copy fallback "
+                   "failed (%s); no payload installed",
+                   version, strerror(e), cerr[0] ? cerr : "cannot open staging file");
+          goto finish;
+        }
+        (void)chmod(dest, 0755);
+        {
+          struct stat dst;
+
+          if(stat(dest, &dst) != 0) {
+            int ce = errno;
+
+            commit_unlink(dest, FAULT_NONE);
+            snprintf(err, sizeof(err),
+                     "Cannot stat copied install payload: %s; no payload "
+                     "installed",
+                     strerror(ce));
+            goto finish;
+          }
+          payload_dev = dst.st_dev;
+          payload_ino = dst.st_ino;
+          payload_size = (uint64_t)dst.st_size;
+        }
+      }
     }
     /* dest now names the staged inode.  From here a failure rolls
      * back by unlinking dest (back to the prior "absent" state); the

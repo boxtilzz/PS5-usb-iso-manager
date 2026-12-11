@@ -148,17 +148,18 @@ ensure_dir(const char *path, char *err, size_t errlen) {
   for(char *p = tmp + 1; *p; p++) {
     if(*p == '/') {
       *p = '\0';
-      if(mkdir(tmp, 0755) != 0) {
+      if(mkdir(tmp, 0777) != 0) {
         e = errno;
         if(e != EEXIST) {
           return tile_fail(err, errlen, "mkdir %s failed: %s (errno %d)",
                            tmp, strerror(e), e);
         }
       }
+      (void)chmod(tmp, 0777);
       *p = '/';
     }
   }
-  if(mkdir(tmp, 0755) != 0) {
+  if(mkdir(tmp, 0777) != 0) {
     e = errno;
     if(e != EEXIST) {
       return tile_fail(err, errlen, "mkdir %s failed: %s (errno %d)",
@@ -175,6 +176,7 @@ ensure_dir(const char *path, char *err, size_t errlen) {
                      "%s exists and is not a directory; not overriding it",
                      path);
   }
+  (void)chmod(path, 0777);
   return 0;
 }
 

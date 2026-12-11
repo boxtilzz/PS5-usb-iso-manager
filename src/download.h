@@ -15,6 +15,11 @@
  * Staging happens in a .download-* subdirectory here and is published
  * without overwriting (see publish_staged() in download.c). */
 #define DOWNLOAD_PS5_DIR "/data/PS5ISOManagerDownloads"
+/* Fallback when the primary directory exists but is owned by a
+ * different payload credential context (created 0700 by an older
+ * build under another launch route): downloads then use this
+ * shared directory instead of failing with EACCES forever. */
+#define DOWNLOAD_PS5_DIR_ALT "/data/PS5ISOManagerDownloads-shared"
 
 /* Built-in pinned presets (table in download.c).
  * A preset download takes its URL, canonical saved filename and expected

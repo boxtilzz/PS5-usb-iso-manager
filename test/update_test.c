@@ -1715,21 +1715,23 @@ main(void) {
   check(dir_has_only_eboot(install_dir), "race refusal removed staging file");
   expect_no_bound("race refusal");
 
-  printf("== running-if-missing fault injection: atomic link fails ==\n");
+  printf("== running-if-missing fault injection: atomic link fails (copy fallback) ==\n");
   check(unlink(installed) == 0, "fixture removes appeared eboot.elf");
   set_update_fault("link_install");
   reset_mock_counts();
   check(run_running_and_wait() == 0, "link-fault running-if-missing ran");
   set_update_fault(NULL);
   s = status_now();
-  check(!strcmp(s.state, "error") &&
-            strstr(s.error, "Cannot install running version") != NULL &&
-            strstr(s.error, "no payload installed") != NULL,
-        "link failure -> error, nothing installed (no copy fallback)");
-  check(stat(installed, &st) != 0 && errno == ENOENT,
-        "link failure left eboot.elf absent");
-  check(dir_is_empty(install_dir), "link failure removed staging file");
-  expect_no_bound("link failure");
+  check(!strcmp(s.state, "done") && s.error[0] == '\0',
+        "link failure falls back to exclusive copy and installs");
+  check(files_equal(installed, good),
+        "copy fallback installed the payload byte-for-byte");
+  check(stat(installed, &st) == 0 && (st.st_mode & 0777) == 0755,
+        "copy fallback installed eboot.elf is 0755");
+  check(dir_has_only_eboot(install_dir),
+        "copy fallback left no staging name or backup");
+  expect_bound(good_sha, ETCHER_VERSION, "copy fallback binds metadata digest");
+  check(unlink(installed) == 0, "fixture removes copy-fallback eboot.elf");
 
   printf("== running-if-missing fault injection: flush after link fails ==\n");
   set_update_fault("dirfsync_install");

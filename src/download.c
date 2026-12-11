@@ -164,14 +164,44 @@ progress(void *ctx, uint64_t bytes, uint64_t total) {
 /* download root, sidecar checksum discovery, recent-download config   */
 /* ------------------------------------------------------------------ */
 
-static const char *
-download_root(void) {
+static char           resolved_root[512];
+static pthread_once_t root_resolve_once = PTHREAD_ONCE_INIT;
+
+static void
+resolve_download_root_once(void) {
   if(platform_is_ps5()) {
-    return DOWNLOAD_PS5_DIR;
+    int fd;
+
+    if(port_mkdir_p(DOWNLOAD_PS5_DIR, 0777) == 0 &&
+       (fd = open(DOWNLOAD_PS5_DIR,
+                  O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)) >= 0) {
+      close(fd);
+      snprintf(resolved_root, sizeof(resolved_root), "%s", DOWNLOAD_PS5_DIR);
+      return;
+    }
+    snprintf(resolved_root, sizeof(resolved_root), "%s",
+             DOWNLOAD_PS5_DIR_ALT);
+    return;
   }
   const char *env = getenv("ETCHER_DOWNLOAD_DIR");
 
-  return env && *env ? env : "downloads";
+  snprintf(resolved_root, sizeof(resolved_root), "%s",
+           env && *env ? env : "downloads");
+}
+
+static const char *
+download_root(void) {
+  if(!platform_is_ps5()) {
+    /* Host/test builds may point ETCHER_DOWNLOAD_DIR at a fresh
+     * sandbox per run (and mid-process in the preset driver):
+     * resolve it live there.  Only the PS5 credential-context
+     * probe is cached. */
+    const char *env = getenv("ETCHER_DOWNLOAD_DIR");
+
+    return env && *env ? env : "downloads";
+  }
+  pthread_once(&root_resolve_once, resolve_download_root_once);
+  return resolved_root;
 }
 
 static int
@@ -592,7 +622,7 @@ recent_save_locked(void) {
   FILE *f;
 
   recent_config_path(path, sizeof(path));
-  if(port_mkdir_p(download_root(), 0700) != 0) {
+  if(port_mkdir_p(download_root(), 0777) != 0) {
     return;
   }
   snprintf(tmp, sizeof(tmp), "%s.tmp%ld", path, (long)getpid());
@@ -777,7 +807,7 @@ receipts_save_locked(void) {
   FILE *f;
 
   receipts_config_path(path, sizeof(path));
-  if(port_mkdir_p(download_root(), 0700) != 0) {
+  if(port_mkdir_p(download_root(), 0777) != 0) {
     return;
   }
   snprintf(tmp, sizeof(tmp), "%s.tmp%ld", path, (long)getpid());
@@ -1021,7 +1051,7 @@ publish_staged(int dirfd, const char *payload, const char *name, char *err,
     return -2;
   }
 
-  claim_fd = openat(dirfd, name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+  claim_fd = openat(dirfd, name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
   if(claim_fd < 0) {
     int e = errno;
     if(e == EEXIST) {
@@ -1080,7 +1110,7 @@ worker(void *unused) {
     snprintf(err, sizeof(err), "Download directory path is too long");
     goto finish;
   }
-  if(port_mkdir_p(root, 0700) != 0 && errno != EEXIST) {
+  if(port_mkdir_p(root, 0777) != 0 && errno != EEXIST) {
     int e = errno;
     snprintf(err, sizeof(err),
              "Cannot create download directory %s: %s (the payload needs write "
@@ -1120,7 +1150,7 @@ worker(void *unused) {
   }
   staged = 1;
   snprintf(payload, sizeof(payload), "%s/image.part", stage);
-  fd = open(payload, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+  fd = open(payload, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
   if(fd < 0) {
     snprintf(err, sizeof(err), "Cannot create temporary download: %s", strerror(errno));
     goto finish;
@@ -1163,7 +1193,7 @@ worker(void *unused) {
     char metadata[sizeof(stage) + 32];
     if(strncasecmp(source, "magnet:?", 8)) {
       snprintf(metadata, sizeof(metadata), "%s/source.torrent", stage);
-      int mfd = open(metadata, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+      int mfd = open(metadata, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
       if(mfd < 0) {
         snprintf(err, sizeof(err), "Cannot create torrent metadata file: %s",
                  strerror(errno));
@@ -1470,7 +1500,7 @@ preset_check_task(void *arg) {
     preset_check_fail("unknown preset");
     return NULL;
   }
-  if(port_mkdir_p(download_root(), 0700) != 0) {
+  if(port_mkdir_p(download_root(), 0777) != 0) {
     preset_check_fail("cannot create the download directory");
     return NULL;
   }

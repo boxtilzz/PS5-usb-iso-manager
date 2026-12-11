@@ -481,11 +481,19 @@ port_mkdir_p(const char *path, int mode) {
       if(mkdir(tmp, mode) != 0 && errno != EEXIST) {
         return -1;
       }
+      /* Payloads launched through different routes (direct sender,
+       * home-screen tile, launcher app) can run under different
+       * credentials on the PS5.  Manager-owned directories are
+       * therefore made group/world accessible (best effort: also
+       * migrates directories an earlier build created 0777-unfriendly
+       * when this process owns them). */
+      (void)chmod(tmp, 0777);
       *p = '/';
     }
   }
   if(mkdir(tmp, mode) != 0 && errno != EEXIST) {
     return -1;
   }
+  (void)chmod(tmp, 0777);
   return 0;
 }

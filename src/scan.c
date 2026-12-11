@@ -179,6 +179,11 @@ scan_images(image_info_t *out, int max, char *err, size_t errlen) {
       }
     }
     roots[nroots++] = downloads;
+    if(platform_is_ps5() && nroots < 32) {
+      /* Alternate shared root used when the primary directory is
+       * owned by another payload credential context. */
+      roots[nroots++] = DOWNLOAD_PS5_DIR_ALT;
+    }
     if(platform_is_ps5()) {
       int nmounts;
       mounts = platform_read_mounts(&nmounts, NULL, 0);
