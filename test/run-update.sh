@@ -28,7 +28,7 @@ echo "=== update test (sandbox: $SB) ==="
 "$CC" -O1 -g -Wall -Wextra -Wno-unused-parameter ${CFLAGS:-} \
   -D_GNU_SOURCE -I"$ROOT/src" \
   -o "$SB/update-test" \
-  "$HERE/update_test.c" "$ROOT/src/update.c" "$ROOT/src/sha256.c" \
+  "$HERE/update_test.c" "$ROOT/src/update.c" "$ROOT/src/util.c" "$ROOT/src/sha256.c" \
   -pthread
 
 "$SB/update-test"

@@ -134,8 +134,31 @@ static int
 ensure_dir(const char *path, char *err, size_t errlen) {
   struct stat st;
   int         e;
+  char        tmp[512];
+  size_t      len;
 
-  if(mkdir(path, 0755) != 0) {
+  /* Create missing parents too (mkdir -p): on a console where the
+   * homebrew tree was never installed, /user/app may have to be
+   * created before the title directory itself. */
+  len = strlen(path);
+  if(len >= sizeof(tmp)) {
+    return tile_fail(err, errlen, "path %s too long", path);
+  }
+  memcpy(tmp, path, len + 1);
+  for(char *p = tmp + 1; *p; p++) {
+    if(*p == '/') {
+      *p = '\0';
+      if(mkdir(tmp, 0755) != 0) {
+        e = errno;
+        if(e != EEXIST) {
+          return tile_fail(err, errlen, "mkdir %s failed: %s (errno %d)",
+                           tmp, strerror(e), e);
+        }
+      }
+      *p = '/';
+    }
+  }
+  if(mkdir(tmp, 0755) != 0) {
     e = errno;
     if(e != EEXIST) {
       return tile_fail(err, errlen, "mkdir %s failed: %s (errno %d)",

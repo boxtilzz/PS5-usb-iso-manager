@@ -4,6 +4,7 @@
 #include "download_transport.h"
 #include "platform.h"
 #include "sha256.h"
+#include "util.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -253,7 +254,7 @@ publish_staged(int dirfd, const char *payload, const char *name, char *err,
   struct stat claimed, now;
   int         claim_fd;
 
-  if(linkat(AT_FDCWD, payload, dirfd, name, 0) == 0) {
+  if(port_linkat(AT_FDCWD, payload, dirfd, name, 0) == 0) {
     return 0;
   }
   if(errno == EEXIST) {
@@ -279,14 +280,14 @@ publish_staged(int dirfd, const char *payload, const char *name, char *err,
   if(fstat(claim_fd, &claimed) != 0 || !S_ISREG(claimed.st_mode)) {
     int e = errno;
     close(claim_fd);
-    unlinkat(dirfd, name, 0);
+    port_unlinkat(dirfd, name, 0);
     snprintf(err, errlen, "Cannot save image '%s' in the download directory: %s",
              name, strerror(e ? e : EIO));
     return -1;
   }
   close(claim_fd);
 
-  if(fstatat(dirfd, name, &now, AT_SYMLINK_NOFOLLOW) != 0 ||
+  if(port_fstatat(dirfd, name, &now, AT_SYMLINK_NOFOLLOW) != 0 ||
      now.st_dev != claimed.st_dev || now.st_ino != claimed.st_ino) {
     /* The name no longer names our (empty) claim: never rename over
      * or unlink an entry that is not provably ours. */
@@ -295,11 +296,11 @@ publish_staged(int dirfd, const char *payload, const char *name, char *err,
              name);
     return -2;
   }
-  if(renameat(AT_FDCWD, payload, dirfd, name) != 0) {
+  if(port_renameat(AT_FDCWD, payload, dirfd, name) != 0) {
     int e = errno;
-    if(fstatat(dirfd, name, &now, AT_SYMLINK_NOFOLLOW) == 0 &&
+    if(port_fstatat(dirfd, name, &now, AT_SYMLINK_NOFOLLOW) == 0 &&
        now.st_dev == claimed.st_dev && now.st_ino == claimed.st_ino) {
-      unlinkat(dirfd, name, 0);
+      port_unlinkat(dirfd, name, 0);
     }
     snprintf(err, errlen, "Cannot save image '%s' in the download directory: %s",
              name, strerror(e));
@@ -328,7 +329,7 @@ worker(void *unused) {
     snprintf(err, sizeof(err), "Download directory path is too long");
     goto finish;
   }
-  if(mkdir(root, 0700) != 0 && errno != EEXIST) {
+  if(port_mkdir_p(root, 0700) != 0 && errno != EEXIST) {
     int e = errno;
     snprintf(err, sizeof(err),
              "Cannot create download directory %s: %s (the payload needs write "
@@ -347,7 +348,7 @@ worker(void *unused) {
     snprintf(err, sizeof(err), "Download path %s is not a directory", root);
     goto finish;
   }
-  if(fstatat(dirfd, request.name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+  if(port_fstatat(dirfd, request.name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
     snprintf(err, sizeof(err),
              "Image '%.96s' already exists in the download directory; refusing to overwrite (choose another name)",
              request.name);
@@ -524,7 +525,7 @@ worker(void *unused) {
     int e = errno;
     snprintf(err, sizeof(err), "Cannot commit download directory %s: %s", root,
              strerror(e));
-    unlinkat(dirfd, request.name, 0);
+    port_unlinkat(dirfd, request.name, 0);
     rc = -1;
   } else {
     snprintf(status.path, sizeof(status.path), "%s", path);

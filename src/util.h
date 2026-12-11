@@ -6,6 +6,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/stat.h>
 
 #define ETCHER_NAME    "PS5 USB ISO Manager"
 #define ETCHER_VERSION "0.2.5"
@@ -60,3 +61,24 @@ int path_is_within(const char *path, const char *root);
 /* "da0", "/dev/da0", "/dev/da0s1", "/dev/da0p1" -> "da0".
  * Returns 0 on success, -1 if the name is not a whole USB disk. */
 int extract_disk(const char *device, char *disk, size_t outsz);
+
+/* Normalized link-family wrappers.  The PS5 SDK's libc implements
+ * link/linkat/fstatat/unlinkat/renameat as bare syscall stubs
+ * (naked `syscall; ret` in libc/syscalls.c): on failure they return
+ * -errno in rax and never set errno, unlike a normal libc (-1 with
+ * errno set).  Callers here branch on errno (EEXIST/ENOENT/...), so
+ * these wrappers normalize both conventions to 0/-1 with errno set.
+ * Return-value-only callers are unaffected. */
+int port_link(const char *oldpath, const char *newpath);
+int port_linkat(int olddirfd, const char *oldpath, int newdirfd,
+                const char *newpath, int flags);
+int port_fstatat(int dirfd, const char *pathname, struct stat *statbuf,
+                 int flags);
+int port_unlinkat(int dirfd, const char *pathname, int flags);
+int port_renameat(int olddirfd, const char *oldpath, int newdirfd,
+                  const char *newpath);
+
+/* mkdir -p: create path and any missing parents with mode; an
+ * already-existing directory is success.  Returns 0, or -1 with
+ * errno from the failing mkdir. */
+int port_mkdir_p(const char *path, int mode);

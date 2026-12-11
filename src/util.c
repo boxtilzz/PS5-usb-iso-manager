@@ -5,10 +5,13 @@
 #include "util.h"
 
 #include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
 
@@ -405,5 +408,84 @@ extract_disk(const char *device, char *disk, size_t outsz) {
 
   memcpy(disk, base, n);
   disk[n] = '\0';
+  return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* bare-stub syscall normalization (see util.h)                        */
+/* ------------------------------------------------------------------ */
+
+static int
+port_finish(int rc) {
+  int e;
+
+  if(rc == 0) {
+    return 0;
+  }
+#if defined(__PROSPERO__) || defined(__SCE__)
+  /* Bare stub: failure returns -errno in rax, errno untouched. */
+  e = rc < 0 ? -rc : EIO;
+#else
+  e = errno ? errno : EIO;
+#endif
+  errno = e > 0 ? e : EIO;
+  return -1;
+}
+
+int
+port_link(const char *oldpath, const char *newpath) {
+  return port_finish(link(oldpath, newpath));
+}
+
+int
+port_linkat(int olddirfd, const char *oldpath, int newdirfd,
+            const char *newpath, int flags) {
+  return port_finish(linkat(olddirfd, oldpath, newdirfd, newpath, flags));
+}
+
+int
+port_fstatat(int dirfd, const char *pathname, struct stat *statbuf,
+             int flags) {
+  return port_finish(fstatat(dirfd, pathname, statbuf, flags));
+}
+
+int
+port_unlinkat(int dirfd, const char *pathname, int flags) {
+  return port_finish(unlinkat(dirfd, pathname, flags));
+}
+
+int
+port_renameat(int olddirfd, const char *oldpath, int newdirfd,
+              const char *newpath) {
+  return port_finish(renameat(olddirfd, oldpath, newdirfd, newpath));
+}
+
+int
+port_mkdir_p(const char *path, int mode) {
+  char   tmp[512];
+  size_t len;
+
+  if(!path || !*path) {
+    errno = EINVAL;
+    return -1;
+  }
+  len = strlen(path);
+  if(len >= sizeof(tmp)) {
+    errno = ENAMETOOLONG;
+    return -1;
+  }
+  memcpy(tmp, path, len + 1);
+  for(char *p = tmp + 1; *p; p++) {
+    if(*p == '/') {
+      *p = '\0';
+      if(mkdir(tmp, mode) != 0 && errno != EEXIST) {
+        return -1;
+      }
+      *p = '/';
+    }
+  }
+  if(mkdir(tmp, mode) != 0 && errno != EEXIST) {
+    return -1;
+  }
   return 0;
 }

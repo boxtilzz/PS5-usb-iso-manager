@@ -269,7 +269,10 @@ commit_link(const char *oldpath, const char *newpath, fault_point_t point) {
     errno = EPERM;
     return -1;
   }
-  return link(oldpath, newpath);
+  /* port_link: the PS5 SDK's link() is a bare syscall stub that
+   * returns -errno without setting errno; normalize it so callers'
+   * errno checks (EEXIST etc.) see the real cause. */
+  return port_link(oldpath, newpath);
 }
 
 static int
@@ -1873,7 +1876,7 @@ worker(void *unused) {
     snprintf(err, sizeof(err), "Update directory path is too long");
     goto finish;
   }
-  if(mkdir(dir, 0755) != 0 && errno != EEXIST) {
+  if(port_mkdir_p(dir, 0755) != 0 && errno != EEXIST) {
     snprintf(err, sizeof(err), "Cannot create update directory: %s",
              strerror(errno));
     goto finish;
