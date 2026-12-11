@@ -769,8 +769,8 @@ capture_ok(int mode, const char *source, const char *device, int dry,
            const char *sha, flash_binding_t *b, char *err, size_t errlen) {
   return flash_preview_capture(mode, source, device, 0 /*verify*/, dry,
                                0 /*fill*/, 0 /*reserve*/, 0 /*overwrite*/,
-                               IMAGE_UUID_KEEP, NULL, sha, 0, 0, "", b, err,
-                               errlen);
+                               IMAGE_UUID_KEEP, NULL, sha, 0, 0, "", -1, -1,
+                               "", b, err, errlen);
 }
 
 /* P0 core: a same-name/same-size replacement between preview capture

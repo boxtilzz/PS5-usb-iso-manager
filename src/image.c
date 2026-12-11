@@ -692,10 +692,7 @@ fat32_find(int fd, const fat32_view_t *v, uint32_t dir_cluster,
               at += base + (size_t)(k - pos[part][0]) / 2;
             }
             if(at < sizeof(lfn) - 1) {
-              lfn[at] = (ch >= 0x20 && ch < 0x7F) ? (char)ch : '?';
-              if(at + 1 > lfn_len) {
-                lfn_len = at + 1;
-              }
+              if(ch >= 0x20 && ch < 0x7F) { lfn[at] = (char)ch; if(at + 1 > lfn_len) { lfn_len = at + 1; } }
             }
           }
         }
@@ -1341,10 +1338,7 @@ fat32_list_dir(int fd, const fat32_view_t *v, uint32_t dir_cluster,
             at = (size_t)(seq - 1) * 13 + base +
                  (size_t)(k - pos[part][0]) / 2;
             if(at < sizeof(lfn) - 1) {
-              lfn[at] = (ch >= 0x20 && ch < 0x7F) ? (char)ch : '?';
-              if(at + 1 > lfn_len) {
-                lfn_len = at + 1;
-              }
+              if(ch >= 0x20 && ch < 0x7F) { lfn[at] = (char)ch; if(at + 1 > lfn_len) { lfn_len = at + 1; } }
             }
           }
         }
@@ -1563,6 +1557,9 @@ sb_locate(int fd, uint64_t part_off, const unsigned char *bs,
      fat32_read_file(fd, &loc->v, &loc->loader_hit, &loc->loader_content,
                      &loc->loader_chain, &loc->loader_nch) != 0) {
     return -1;
+  }
+  if(loc->has_loader) {
+    loc->loader_size = loc->loader_hit.size;
   }
   /* entries dir */
   {

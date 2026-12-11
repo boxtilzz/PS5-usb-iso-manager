@@ -1387,11 +1387,13 @@ typedef struct {
   char       *string;
   size_t      capacity;
   int        *boolean;
+  int64_t    *integer;
   int         seen;
 } drive_field_t;
 
-#define DRIVE_TEXT(name, buf) {name, buf, sizeof(buf), NULL, 0}
-#define DRIVE_BOOL(name, var) {name, NULL, 0, &var, 0}
+#define DRIVE_TEXT(name, buf) {name, buf, sizeof(buf), NULL, NULL, 0}
+#define DRIVE_BOOL(name, var) {name, NULL, 0, &var, NULL, 0}
+#define DRIVE_INT(name, var) {name, NULL, 0, NULL, &var, 0}
 
 /* Drive requests are flat objects of strings and JSON booleans. Reject
  * duplicates, unknown keys, malformed strings and trailing input. Paths
@@ -1458,6 +1460,19 @@ drive_object(const http_req_t *req, drive_field_t *fields, size_t count) {
       if(drive_string(&p, field->string, field->capacity) != 0) {
         return -1;
       }
+    } else if(field->integer) {
+      char     *end = NULL;
+      long long v;
+
+      if(!(*p == '-' || (*p >= '0' && *p <= '9'))) {
+        return -1;
+      }
+      v = strtoll(p, &end, 10);
+      if(end == p) {
+        return -1;
+      }
+      *field->integer = (int64_t)v;
+      p               = end;
     } else if(!strncmp(p, "true", 4)) {
       *field->boolean = 1;
       p += 4;
@@ -1540,6 +1555,9 @@ typedef struct {
   int  mode, verify, dry, fill, reserve, overwrite, uuid_mode, pc_recovery,
     sanitize;
   uint64_t reserve_mb;
+  int64_t reserve_mb_i64;
+  int64_t grub_default_i64;
+  int64_t grub_timeout_i64;
   int remove_fat;
   char grub_params[256];
   int grub_default;
@@ -1560,9 +1578,14 @@ parse_flash(const http_req_t *req, drive_options_t *o) {
     DRIVE_BOOL("sanitize", o->sanitize),
     DRIVE_BOOL("remove_fat", o->remove_fat),
     DRIVE_TEXT("grub_params", o->grub_params),
-    DRIVE_TEXT("grub_entry_params", o->grub_entry_params)
+    DRIVE_TEXT("grub_entry_params", o->grub_entry_params),
+    DRIVE_INT("reserve_mb", o->reserve_mb_i64),
+    DRIVE_INT("grub_default", o->grub_default_i64),
+    DRIVE_INT("grub_timeout", o->grub_timeout_i64)
   };
   o->verify = 1;
+  o->grub_default_i64 = -1;
+  o->grub_timeout_i64 = -1;
   if(drive_object(req, fields, sizeof(fields) / sizeof(fields[0])) != 0 ||
      !o->source[0] || !o->device[0]) {
     return "Invalid flash options: source and device are required; use JSON booleans";
@@ -1571,29 +1594,20 @@ parse_flash(const http_req_t *req, drive_options_t *o) {
     return "sha256 must be 64 hex characters";
   }
   {
-    int64_t       rmb = 0;
     unsigned char *gp;
 
-    if(req->body && json_get_i64(req->body, "reserve_mb", &rmb) == 0) {
-      if(rmb < 0 || rmb > 8388608) {
-        return "reserve_mb out of range (0 = all leftover)";
-      }
-      o->reserve_mb = (uint64_t)rmb;
+    if(o->reserve_mb_i64 < 0 || o->reserve_mb_i64 > 8388608) {
+      return "reserve_mb out of range (0 = all leftover)";
     }
-    o->grub_default = -1;
-    o->grub_timeout = -1;
-    if(req->body && json_get_i64(req->body, "grub_default", &rmb) == 0) {
-      if(rmb < -1 || rmb > 64) {
-        return "grub_default out of range (-1..64)";
-      }
-      o->grub_default = (int)rmb;
+    o->reserve_mb = (uint64_t)o->reserve_mb_i64;
+    if(o->grub_default_i64 < -1 || o->grub_default_i64 > 64) {
+      return "grub_default out of range (-1..64)";
     }
-    if(req->body && json_get_i64(req->body, "grub_timeout", &rmb) == 0) {
-      if(rmb < -1 || rmb > 3600) {
-        return "grub_timeout out of range (-1..3600)";
-      }
-      o->grub_timeout = (int)rmb;
+    o->grub_default = (int)o->grub_default_i64;
+    if(o->grub_timeout_i64 < -1 || o->grub_timeout_i64 > 3600) {
+      return "grub_timeout out of range (-1..3600)";
     }
+    o->grub_timeout = (int)o->grub_timeout_i64;
     /* grub_params land inside grub.cfg linux lines: printable only,
      * no shell/grub metachars that could smuggle extra lines. */
     for(gp = (unsigned char *)o->grub_params; *gp; gp++) {
@@ -2015,7 +2029,7 @@ h_grub_scan(http_req_t *req) {
     flash_result(req, -1, "Expected a source image path");
     return;
   }
-  refresh_scans(0);
+  refresh_scans(1);
   pthread_mutex_lock(&g_scan_lock);
   for(int i = 0; i < g_nimages; i++) {
     if(!strcmp(g_images[i].path, source)) {

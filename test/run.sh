@@ -1085,7 +1085,7 @@ out=$(flash "$SB/dev/da8" "$SB/images/grub.iso" '{"dry":true,"grub_params":"nomo
 st=$(wait_job)
 notes=$(curl -sf -H "X-UsbIsoKey: $KEY" "http://127.0.0.1:$PORT/api/status" \
   | python3 -c 'import json,sys; print("\n".join(json.load(sys.stdin)["job"].get("notes", [])))')
-echo "$notes" | grep -q "GRUB cmdline +=" \
+echo "$notes" | grep -q "GRUB edited in" \
   && ok "dry run plans GRUB edit" || bad "dry run GRUB plan: $notes"
 
 out=$(flash "$SB/dev/da8" "$SB/images/grub.iso" '{"grub_params":"nomodeset console=ttyS0","uuid":"keep"}')
@@ -1124,6 +1124,186 @@ echo "$errtxt" | grep -q GRUB \
   && ok "oversize GRUB edit refused" || bad "oversize GRUB refusal: $errtxt"
 after=$(sha256sum "$SB/dev/da8" | cut -d' ' -f1)
 [ "$before" = "$after" ] && ok "refused GRUB edit wrote nothing" || bad "refused GRUB edit modified device"
+
+say "=== 6k. boot editor scan + systemd-boot (Dakota) edits ==="
+python3 - "$SB" "$PORT" "$KEY" <<'EOF'
+import json, os, struct, sys, time, urllib.request, urllib.error, zlib
+sb, port, key = sys.argv[1], sys.argv[2], sys.argv[3]
+H = {"X-UsbIsoKey": key, "Content-Type": "application/json"}
+def api(method, path, body=None):
+    req = urllib.request.Request(
+        "http://127.0.0.1:%s%s" % (port, path),
+        data=json.dumps(body).encode() if body is not None else None,
+        headers=H, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.status, json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read().decode() or "{}")
+
+# --- scan the GRUB fixture from 6j ---
+gsrc = os.path.join(sb, "images/grub.iso")
+code, d = api("POST", "/api/grub/scan", {"source": gsrc})
+assert code == 200 and d.get("found") and d.get("kind") == "grub", (code, d)
+assert d["timeout"] == 5 and len(d["entries"]) == 1, d
+assert d["entries"][0]["title"] == "Test", d
+assert "quiet" in d["entries"][0]["params"], d
+print("ok: grub scan (kind/timeout/entry/params)")
+
+# --- build a systemd-boot (Dakota-style) ESP image ---
+vol = bytearray(2048 * 512)
+spc, rsv, nfats = 1, 32, 2
+fat_secs = 1
+while True:
+    data_secs = 2048 - rsv - nfats * fat_secs
+    need = ((data_secs // spc + 2) * 4 + 511) // 512
+    if need <= fat_secs:
+        break
+    fat_secs = need
+bs = bytearray(512)
+bs[0:3] = b"\xeb\x58\x90"; bs[3:11] = b"MSWIN4.1"
+struct.pack_into("<H", bs, 11, 512); bs[13] = spc
+struct.pack_into("<H", bs, 14, rsv); bs[16] = nfats
+struct.pack_into("<I", bs, 32, 2048)
+struct.pack_into("<I", bs, 36, fat_secs)
+struct.pack_into("<I", bs, 44, 2)
+struct.pack_into("<H", bs, 48, 1); struct.pack_into("<H", bs, 50, 6)
+bs[66] = 0x80
+struct.pack_into("<I", bs, 67, 0x1234ABCD)
+bs[82:90] = b"FAT32   "
+bs[510] = 0x55; bs[511] = 0xAA
+vol[0:512] = bs; vol[6 * 512:7 * 512] = bs
+data_off = (rsv + nfats * fat_secs) * 512
+def coff(c):
+    return data_off + (c - 2) * spc * 512
+fat = bytearray(fat_secs * 512)
+def setfat(c, v):
+    struct.pack_into("<I", fat, c * 4, v)
+setfat(0, 0x0FFFFF8); setfat(1, 0x0FFFFFFF)
+for c in (2, 3, 4, 5, 6, 7):
+    setfat(c, 0x0FFFFFFF)
+vol[rsv * 512:rsv * 512 + fat_secs * 512] = fat
+vol[(rsv + fat_secs) * 512:(rsv + 2 * fat_secs) * 512] = fat
+def dirent(name11, attr, cluster, size):
+    e = bytearray(32); e[0:11] = name11; e[11] = attr
+    struct.pack_into("<H", e, 20, (cluster >> 16) & 0xFFFF)
+    struct.pack_into("<H", e, 26, cluster & 0xFFFF)
+    struct.pack_into("<I", e, 28, size)
+    return e
+vol[coff(2):coff(2) + 32] = dirent(b"LOADER     ", 0x10, 3, 0)
+vol[coff(3):coff(3) + 32] = dirent(b"ENTRIES    ", 0x10, 4, 0)
+loader_conf = b"default a.conf\ntimeout 5\n"
+a_conf = (b"title Bluefin\nlinux /vmlinuz\ninitrd /initrd.img\n"
+          b"options root=/dev/nbd0 quiet splash\n")
+b_conf = b"title Bluefin fallback\nlinux /vmlinuz\ninitrd /initrd.img\noptions root=/dev/sda2\n"
+def lfn_file(lfn, alias11, attr, cluster, size):
+    # .conf needs LFN (ext > 3 chars); emit LFN fragments + 8.3 alias.
+    units = [ord(c) for c in lfn] + [0]
+    while len(units) % 13:
+        units.append(0xFFFF)
+    frags = [units[i:i + 13] for i in range(0, len(units), 13)]
+    out = bytearray()
+    pos = [(1, 10), (14, 25), (28, 31)]
+    for fi in range(len(frags) - 1, -1, -1):
+        e = bytearray(32)
+        e[0] = (fi + 1) | (0x40 if fi == len(frags) - 1 else 0)
+        e[11] = 0x0F
+        base = 0
+        for (a, b) in pos:
+            cnt = (b - a) // 2 + 1
+            for k in range(cnt):
+                v = frags[fi][base + k] if base + k < len(frags[fi]) else 0xFFFF
+                struct.pack_into("<H", e, a + k * 2, v)
+            base += cnt
+        out += e
+    out += dirent(alias11, attr, cluster, size)
+    return bytes(out)
+ent = lfn_file("loader.conf", b"LOADER~1CON", 0x20, 7, len(loader_conf))
+vol[coff(3) + 32:coff(3) + 32 + len(ent)] = ent
+vol[coff(7):coff(7) + len(loader_conf)] = loader_conf
+ent = lfn_file("a.conf", b"A~1     CON", 0x20, 5, len(a_conf))
+vol[coff(4):coff(4) + 32] = ent[:32]
+vol[coff(4) + 32:coff(4) + 64] = ent[32:]
+vol[coff(5):coff(5) + len(a_conf)] = a_conf
+ent = lfn_file("b.conf", b"B~1     CON", 0x20, 6, len(b_conf))
+vol[coff(4) + 64:coff(4) + 96] = ent[:32]
+vol[coff(4) + 96:coff(4) + 128] = ent[32:]
+vol[coff(6):coff(6) + len(b_conf)] = b_conf
+img = bytearray(8192 * 512)
+img[2048 * 512:2048 * 512 + len(vol)] = vol
+img[446 + 4] = 0xEE
+struct.pack_into("<I", img, 446 + 8, 1)
+struct.pack_into("<I", img, 446 + 12, 8191)
+img[510] = 0x55; img[511] = 0xAA
+entries = bytearray(128 * 128)
+entries[0:16] = bytes([0x28,0x73,0x2A,0xC1,0x1F,0xF8,0xD2,0x11,
+                       0xBA,0x4B,0x00,0xA0,0xC9,0x3E,0xC9,0x3B])
+entries[16:32] = bytes(range(16))
+struct.pack_into("<Q", entries, 32, 2048)
+struct.pack_into("<Q", entries, 40, 4095)
+img[2 * 512:2 * 512 + len(entries)] = entries
+hdr = bytearray(512)
+hdr[0:8] = b"EFI PART"
+struct.pack_into("<I", hdr, 8, 0x00010000)
+struct.pack_into("<I", hdr, 12, 92)
+struct.pack_into("<Q", hdr, 24, 1); struct.pack_into("<Q", hdr, 32, 8191)
+struct.pack_into("<Q", hdr, 40, 34); struct.pack_into("<Q", hdr, 48, 8158)
+hdr[56:72] = bytes(range(16, 32))
+struct.pack_into("<Q", hdr, 72, 2)
+struct.pack_into("<I", hdr, 80, 128); struct.pack_into("<I", hdr, 84, 128)
+struct.pack_into("<I", hdr, 88, zlib.crc32(bytes(entries)) & 0xFFFFFFFF)
+struct.pack_into("<I", hdr, 16, zlib.crc32(bytes(hdr[:92])) & 0xFFFFFFFF)
+img[512:1024] = hdr
+img[8159 * 512:8159 * 512 + len(entries)] = entries
+bhdr = bytearray(hdr)
+struct.pack_into("<Q", bhdr, 24, 8191); struct.pack_into("<Q", bhdr, 32, 1)
+struct.pack_into("<Q", bhdr, 72, 8159)
+struct.pack_into("<I", bhdr, 16, 0)
+struct.pack_into("<I", bhdr, 16, zlib.crc32(bytes(bhdr[:92])) & 0xFFFFFFFF)
+img[8191 * 512:8192 * 512] = bhdr
+src = os.path.join(sb, "images/sb.iso")
+open(src, "wb").write(img)
+
+code, d = api("POST", "/api/grub/scan", {"source": src})
+assert code == 200 and d.get("found") and d.get("kind") == "systemd-boot", (code, d)
+assert d["timeout"] == 5 and d["default"] == 0, d
+titles = [e["title"] for e in d["entries"]]
+assert titles == ["Bluefin", "Bluefin fallback"], d
+assert "root=/dev/nbd0" in d["entries"][0]["params"], d
+print("ok: systemd-boot scan (kind/default/timeout/entries)")
+
+# flash with edits: default -> entry 1, timeout 30, entry0 += nomodeset
+dev = os.path.join(sb, "dev/da8")
+body = {"source": src, "device": dev, "verify": True, "uuid": "keep",
+        "grub_default": 1, "grub_timeout": 30,
+        "grub_entry_params": "0:nomodeset"}
+code, pv = api("POST", "/api/flash/preview", body)
+assert code == 200 and pv.get("token"), (code, pv)
+code, r = api("POST", "/api/flash", {"token": pv["token"], "confirm": "ERASE da8"})
+assert code == 202, (code, r)
+deadline = time.time() + 60
+while time.time() < deadline:
+    _, st = api("GET", "/api/status")
+    if st["job"]["state"] in ("done", "error"):
+        break
+    time.sleep(0.1)
+assert st["job"]["state"] == "done", st["job"]
+
+disk = open(dev, "rb").read()
+part = 2048 * 512
+fatsz = struct.unpack_from("<I", disk, part + 36)[0]
+doff = part + (32 + 2 * fatsz) * 512
+def coff2(c):
+    return doff + (c - 2) * 512
+def readfile(c, n):
+    return disk[coff2(c):coff2(c) + n].decode()
+loader = readfile(7, 80)
+assert "default b.conf" in loader and "timeout 30" in loader, loader
+aout = readfile(5, 200)
+assert "nomodeset" in aout, aout
+print("ok: systemd-boot edits applied on drive (default/timeout/options)")
+EOF
+[ $? -eq 0 ] && ok "boot editor scan + systemd-boot edits verified" || bad "boot editor"
 
 say "=== 7. oversize image is rejected (preview or job) ==="
 # Bad size may reject at preview (no token/final) or, if preview lets
