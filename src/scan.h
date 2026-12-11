@@ -105,6 +105,15 @@ typedef struct {
 #define DRIVE_WRITE_READ_ONLY 1 /* positively write-protected/read-only */
 
 int scan_images(image_info_t *out, int max, char *err, size_t errlen);
+/* 1 when path lives under an app download root (never a USB mount).
+ * Used to gate app-folder file deletion. */
+int scan_image_in_app_roots(const char *path);
+/* Remove orphaned ".download-XXXXXX/image.part|payload.part" staging
+ * dirs left in app download roots by a crashed download.  Only exact
+ * mkdtemp-template dirs containing only known staging payload files
+ * are removed; anything else is left untouched.  Returns the number
+ * of staging dirs removed.  Call once at startup, before serving. */
+int scan_sweep_staging(void);
 int scan_drives(drive_info_t *out, int max);
 int scan_drives_snapshot(drive_info_t *out, int max, const mount_info_t *mounts,
                          int nmounts, int probe_metadata);

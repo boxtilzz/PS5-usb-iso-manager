@@ -131,7 +131,7 @@ main {
 }
 .item:hover { border-color: #454c56; }
 .item.dis:hover { border-color: var(--line); }
-.item:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.item:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
 .item.sel {
   border-color: var(--accent);
   box-shadow: 0 0 0 1px var(--accent) inset;
@@ -231,6 +231,14 @@ main {
 }
 .btn.danger { border-color: #5c2b2b; color: var(--bad); }
 .btn.small { padding: 5px 12px; font-size: 13px; }
+/* Per-image delete (app folder only), two-press armed state. */
+.img-delete { margin-top: 8px; }
+.btn.danger.armed {
+  background: var(--bad);
+  border-color: var(--bad);
+  color: #fff;
+  font-weight: 700;
+}
 
 .progress h2, .result h2 { margin: 0 0 10px; font-size: 18px; }
 .progress { margin-bottom: 16px; }

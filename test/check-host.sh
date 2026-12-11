@@ -92,6 +92,7 @@ run_all() {
   run_cmd usb-reset        python3 test/run-usb-reset.py
   run_cmd target-safety    bash test/run-target-safety.sh
   run_cmd confirmation-api python3 test/run-confirmation-api.py
+  run_cmd image-delete     python3 test/run-image-delete.py
   run_cmd pc-recovery      python3 test/run-pc-recovery.py
   run_cmd native-download  python3 test/run-native-download.py
   run_cmd range-download   python3 test/run-range-download.py

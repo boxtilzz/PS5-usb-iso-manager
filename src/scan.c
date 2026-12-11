@@ -7,6 +7,7 @@
 #include "platform.h"
 #include "util.h"
 
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -214,6 +215,187 @@ scan_images(image_info_t *out, int max, char *err, size_t errlen) {
 
   err[0] = '\0';
   return count;
+}
+
+/* ------------------------------------------------------------------ */
+/* app download roots, staging sweep (BFpilot private-staging pattern) */
+/* ------------------------------------------------------------------ */
+
+/* The app's own download roots (never USB mounts): primary + shared
+ * alternate on PS5; ETCHER_ROOTS / ETCHER_DOWNLOAD_DIR on host builds.
+ * `copy` backs the ETCHER_ROOTS tokenisation. */
+static int
+collect_app_roots(const char **roots, int max, char *copy, size_t copylen) {
+  int n = 0;
+  const char *roots_env = platform_is_ps5() ? NULL : getenv("ETCHER_ROOTS");
+
+  if(roots_env && *roots_env && max > 0) {
+    snprintf(copy, copylen, "%s", roots_env);
+    char *save = NULL;
+    for(char *tok = strtok_r(copy, ":", &save);
+        tok && n < max; tok = strtok_r(NULL, ":", &save)) {
+      roots[n++] = tok;
+    }
+    return n;
+  }
+  if(platform_is_ps5()) {
+    roots[n++] = DOWNLOAD_PS5_DIR;
+    if(n < max) {
+      roots[n++] = DOWNLOAD_PS5_DIR_ALT;
+    }
+  } else {
+    const char *d = getenv("ETCHER_DOWNLOAD_DIR");
+
+    roots[n++] = (d && *d) ? d : "downloads";
+  }
+  return n;
+}
+
+int
+scan_image_in_app_roots(const char *path) {
+  const char *roots[8];
+  char        copy[1024];
+  int         n;
+
+  if(!path) {
+    return 0;
+  }
+  n = collect_app_roots(roots, 8, copy, sizeof(copy));
+  for(int i = 0; i < n; i++) {
+    size_t rl = strlen(roots[i]);
+
+    while(rl > 1 && roots[i][rl - 1] == '/') {
+      rl--;
+    }
+    if(!strncmp(path, roots[i], rl) && path[rl] == '/') {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/* Download staging dirs are created by mkdtemp(".download-XXXXXX")
+ * inside a download root and hold a single "image.part" (HTTP) or
+ * "payload.part" (torrent) file.  A crash mid-download orphans them;
+ * scan already skips dot-names, but the bytes stay on disk.  The
+ * sweep removes only exact-template dirs containing only known
+ * staging payload files; anything else is left untouched. */
+static int
+staging_dir_name(const char *name) {
+  if(strncmp(name, ".download-", 10) != 0 || strlen(name) != 16) {
+    return 0;
+  }
+  for(int i = 10; i < 16; i++) {
+    unsigned char c = (unsigned char)name[i];
+
+    if(!isalnum(c) && c != '_' && c != '-') {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+static int
+sweep_one_staging_dir(int rootfd, const char *name) {
+  struct stat st;
+  char        entries[8][32];
+  int         nentries = 0;
+  int         subfd;
+
+  if(port_fstatat(rootfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0 ||
+     !S_ISDIR(st.st_mode)) {
+    return 0;
+  }
+  subfd = openat(rootfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if(subfd < 0) {
+    return 0;
+  }
+  {
+    int   dfd = dup(subfd);
+    DIR  *dir = dfd >= 0 ? fdopendir(dfd) : NULL;
+    struct dirent *dp;
+
+    if(!dir) {
+      if(dfd >= 0) {
+        close(dfd);
+      }
+      close(subfd);
+      return 0;
+    }
+    while((dp = readdir(dir)) != NULL) {
+      if(!strcmp(dp->d_name, ".") || !strcmp(dp->d_name, "..")) {
+        continue;
+      }
+      if(strcmp(dp->d_name, "image.part") &&
+         strcmp(dp->d_name, "payload.part")) {
+        closedir(dir);
+        close(subfd);
+        return 0; /* unknown content: never delete recursively */
+      }
+      if(nentries >= 8) {
+        closedir(dir);
+        close(subfd);
+        return 0;
+      }
+      snprintf(entries[nentries++], sizeof(entries[0]), "%s", dp->d_name);
+    }
+    closedir(dir);
+  }
+  for(int i = 0; i < nentries; i++) {
+    if(port_fstatat(subfd, entries[i], &st, AT_SYMLINK_NOFOLLOW) != 0 ||
+       !S_ISREG(st.st_mode) ||
+       port_unlinkat(subfd, entries[i], 0) != 0) {
+      close(subfd);
+      return 0;
+    }
+  }
+  close(subfd);
+  return port_unlinkat(rootfd, name, AT_REMOVEDIR) == 0;
+}
+
+int
+scan_sweep_staging(void) {
+  const char *roots[8];
+  char        copy[1024];
+  char        names[256][20];
+  int         swept = 0;
+  int         nroots = collect_app_roots(roots, 8, copy, sizeof(copy));
+
+  for(int i = 0; i < nroots; i++) {
+    int rootfd = open(roots[i],
+                      O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int nnames = 0;
+
+    if(rootfd < 0) {
+      continue;
+    }
+    {
+      int dfd = dup(rootfd);
+      DIR *dir = dfd >= 0 ? fdopendir(dfd) : NULL;
+      struct dirent *dp;
+
+      if(!dir) {
+        if(dfd >= 0) {
+          close(dfd);
+        }
+        close(rootfd);
+        continue;
+      }
+      while((dp = readdir(dir)) != NULL && nnames < 256) {
+        if(staging_dir_name(dp->d_name)) {
+          snprintf(names[nnames++], sizeof(names[0]), "%s", dp->d_name);
+        }
+      }
+      closedir(dir);
+    }
+    for(int k = 0; k < nnames; k++) {
+      if(sweep_one_staging_dir(rootfd, names[k])) {
+        swept++;
+      }
+    }
+    close(rootfd);
+  }
+  return swept;
 }
 
 /* ------------------------------------------------------------------ */

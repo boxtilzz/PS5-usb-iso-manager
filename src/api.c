@@ -524,13 +524,14 @@ images_json(sbuf_t *b) {
     sbuf_json_string(b, g_images[i].name);
     sbuf_printf(b, ",\"size\":%llu,\"kind\":\"%s\","
                    "\"dev\":%llu,\"ino\":%llu,\"mtime_sec\":%lld,"
-                   "\"mtime_nsec\":%ld}",
+                   "\"mtime_nsec\":%ld,\"app\":%s}",
                 (unsigned long long)g_images[i].size,
                 image_kind_name(g_images[i].kind),
                 (unsigned long long)g_images[i].dev,
                 (unsigned long long)g_images[i].ino,
                 (long long)g_images[i].mtime_sec,
-                g_images[i].mtime_nsec);
+                g_images[i].mtime_nsec,
+                scan_image_in_app_roots(g_images[i].path) ? "true" : "false");
   }
   sbuf_putc(b, ']');
 }
@@ -2214,6 +2215,132 @@ h_update_stop(http_req_t *req, int restart) {
   http_request_shutdown();
 }
 
+static int
+image_stat_matches(const image_info_t *img, const struct stat *st) {
+  int64_t sec;
+  long    nsec;
+
+  if(!S_ISREG(st->st_mode) ||
+     (uint64_t)st->st_dev != img->dev ||
+     (uint64_t)st->st_ino != img->ino ||
+     (uint64_t)st->st_size != img->size) {
+    return 0;
+  }
+#if defined(__linux__)
+  sec = (int64_t)st->st_mtim.tv_sec;
+  nsec = (long)st->st_mtim.tv_nsec;
+#elif defined(__FreeBSD__) || defined(__PROSPERO__)
+  sec = (int64_t)st->st_mtimespec.tv_sec;
+  nsec = (long)st->st_mtimespec.tv_nsec;
+#else
+  sec = (int64_t)st->st_mtime;
+  nsec = 0;
+#endif
+  return sec == img->mtime_sec && nsec == img->mtime_nsec;
+}
+
+/* Delete one image file from an app download folder (never a USB
+ * mount).  The file must be in the current scan snapshot and still
+ * match its scanned identity (dev/ino/size/mtime) when re-stat'ed
+ * through its parent dirfd with AT_SYMLINK_NOFOLLOW. */
+static void
+h_image_delete(http_req_t *req) {
+  char         path[512];
+  char         parent[512];
+  const char  *base;
+  image_info_t img;
+  int          found = 0;
+  int          pfd;
+
+  if(operations_busy()) {
+    flash_result(req, -2, "Wait for the current operation to finish");
+    return;
+  }
+  if(!req->body ||
+     json_get_str(req->body, "path", path, sizeof(path)) != 0 ||
+     !path[0]) {
+    flash_result(req, -1, "Image path required");
+    return;
+  }
+  memset(&img, 0, sizeof(img));
+  pthread_mutex_lock(&g_scan_lock);
+  for(int i = 0; i < g_nimages; i++) {
+    if(!strcmp(g_images[i].path, path)) {
+      img = g_images[i];
+      found = 1;
+      break;
+    }
+  }
+  pthread_mutex_unlock(&g_scan_lock);
+  if(!found) {
+    flash_result(req, -1,
+                 "Image is not in the current image list; rescan and "
+                 "try again");
+    return;
+  }
+  if(!scan_image_in_app_roots(img.path)) {
+    flash_result(req, -1,
+                 "Only images in the app download folder can be "
+                 "deleted here; files on USB drives are left alone");
+    return;
+  }
+  snprintf(parent, sizeof(parent), "%s", img.path);
+  {
+    char *slash = strrchr(parent, '/');
+
+    if(!slash || !slash[1] || strchr(slash + 1, '/')) {
+      flash_result(req, -1, "Refusing to delete: malformed image path");
+      return;
+    }
+    base = slash + 1;
+    if(slash == parent) {
+      parent[1] = '\0';
+    } else {
+      *slash = '\0';
+    }
+  }
+  pfd = open(parent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if(pfd < 0) {
+    flash_result(req, -1,
+                 "Cannot open the image folder to delete the file");
+    return;
+  }
+  {
+    struct stat st;
+
+    if(port_fstatat(pfd, base, &st, AT_SYMLINK_NOFOLLOW) != 0 ||
+       !image_stat_matches(&img, &st)) {
+      close(pfd);
+      flash_result(req, -1,
+                   "Image changed since it was listed; rescan and "
+                   "try again");
+      return;
+    }
+  }
+  if(port_unlinkat(pfd, base, 0) != 0) {
+    int e = errno;
+
+    close(pfd);
+    flash_result(req, -1,
+                 e == ENOENT
+                     ? "Image vanished before it could be deleted"
+                     : "Cannot delete the image file");
+    return;
+  }
+  close(pfd);
+  refresh_scans(1);
+  {
+    sbuf_t b;
+
+    sbuf_init(&b);
+    sbuf_puts(&b, "{\"ok\":true,\"deleted\":");
+    sbuf_json_string(&b, img.path);
+    sbuf_printf(&b, ",\"bytes\":%llu}", (unsigned long long)img.size);
+    http_reply(req, 200, "application/json", b.data, b.len);
+    sbuf_free(&b);
+  }
+}
+
 static void
 h_local_key(http_req_t *req) {
   /* The native browser opens a literal loopback address. The Host check
@@ -2317,6 +2444,10 @@ api_handle(http_req_t *req) {
   }
   if(!strcmp(req->method, "POST") && !strcmp(p, "/api/image/check")) {
     h_image_check(req);
+    return;
+  }
+  if(!strcmp(req->method, "POST") && !strcmp(p, "/api/image/delete")) {
+    h_image_delete(req);
     return;
   }
   if(!strcmp(req->method, "POST") && !strcmp(p, "/api/drive/compare")) {

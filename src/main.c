@@ -8,6 +8,7 @@
 #include "http.h"
 #include "log.h"
 #include "platform.h"
+#include "scan.h"
 #include "update.h"
 #include "util.h"
 
@@ -765,6 +766,17 @@ main(int argc, char **argv) {
                     "characters and differ from the control key");
     close(lfd);
     return 1;
+  }
+
+  /* Remove orphaned download staging dirs from a crashed previous
+   * run (BFpilot private-staging pattern).  Only this serving
+   * instance reaches here, and no download job can be running yet. */
+  {
+    int swept = scan_sweep_staging();
+
+    if(swept > 0) {
+      log_msg("removed %d orphaned download staging folder(s)", swept);
+    }
   }
 
   if(effective_port != port) {

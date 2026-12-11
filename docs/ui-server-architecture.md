@@ -8,6 +8,10 @@ to the current tree; routes were inventoried from `src/api.c`.
 
 One dark theme, orange accent, built for a controller-operated PS5
 browser and phone/desktop browsers. No webfonts, no frameworks.
+The canonical shared language (tokens, controller model,
+two-press destructive pattern, BFpilot adoptions) lives in
+[`PS5_DESIGN_LANGUAGE.md`](PS5_DESIGN_LANGUAGE.md); this section is
+the ISO Manager's instance of it.
 
 ### Tokens (`web/style.css` `:root`)
 

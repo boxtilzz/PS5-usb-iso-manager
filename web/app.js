@@ -11,6 +11,7 @@ var S = {
   lastState: "idle",
   timer: null,
   jobShown: false,
+  delArm: null,
   pendingJobId: 0,
   renderedJobId: 0,
   jobBaselineSet: false
@@ -100,6 +101,42 @@ function renderConn(up) {
 var imagesEmptyHTML = null;
 var imgListSig = null;
 
+/* Two-press delete for app-folder images: the first press arms the
+ * button ("Press Delete again to erase file") for 5 seconds; the
+ * second press erases the file.  USB-mount images show no button. */
+function deleteImage(img, button) {
+  var now = Date.now();
+
+  if (S.delArm && S.delArm.path === img.path && now < S.delArm.until) {
+    S.delArm = null;
+    if (button) button.disabled = true;
+    api("/api/image/delete", { path: img.path }).then(function (r) {
+      if (r.json && r.json.error) {
+        showAlert(r.json.error);
+        poll();
+        return;
+      }
+      if (S.image === img.path) S.image = null;
+      poll();
+    }, function () {
+      showAlert("Could not delete the image file.");
+      poll();
+    });
+    return;
+  }
+  S.delArm = { path: img.path, until: now + 5000 };
+  if (button) {
+    button.textContent = "Press Delete again to erase file";
+    button.classList.add("armed");
+  }
+  setTimeout(function () {
+    if (S.delArm && S.delArm.path === img.path) {
+      S.delArm = null;
+      renderImages();
+    }
+  }, 5000);
+}
+
 function renderImages() {
   var st = S.status;
   var q = ($("img-search").value || "").toLowerCase();
@@ -145,6 +182,22 @@ function renderImages() {
       '<span class="badge' + (img.kind === "pup" ? " pup" : "") + '">' +
       kind + "</span></div>" +
       '<div class="s">' + esc(img.path) + " · " + fmtBytes(img.size) + "</div>";
+    if (img.app) {
+      var delBtn = document.createElement("button");
+
+      delBtn.className = "btn danger small img-delete";
+      if (S.delArm && S.delArm.path === img.path) {
+        delBtn.textContent = "Press Delete again to erase file";
+        delBtn.classList.add("armed");
+      } else {
+        delBtn.textContent = "Delete file";
+      }
+      delBtn.onclick = function (e) {
+        e.stopPropagation();
+        deleteImage(img, delBtn);
+      };
+      div.appendChild(delBtn);
+    }
     var selectImage = function () {
       S.image = img.path;
       renderImages();
