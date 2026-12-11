@@ -10,6 +10,7 @@
  */
 #include "tile_install.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
@@ -26,9 +27,14 @@
  * libSceAppInstUtil.sprx NEEDs libSceIpmi.sprx, and both are linked
  * by Makefile/package.sh.  The single-title entry point itself is
  * resolved by NID like websrv/ftpsrv do, so a firmware without it is
- * a reported failure here instead of a load-time failure - and,
- * unlike upstream, there is NO sceAppInstUtilAppInstallAll fallback:
- * that would register every title directory under /user/app. */
+ * a reported failure here instead of a load-time failure.  Upstream
+ * (pldmgr, BFpilot) falls back to sceAppInstUtilAppInstallAll when
+ * the single-title export is missing, which DOES happen on some
+ * firmwares (verified on hardware 2026-12-11).  That call registers
+ * every title dir under /user/app, so we only use it with a safety
+ * precondition upstream lacks: every other entry under /user/app
+ * must already be registered (appmeta present), i.e. the broad call
+ * cannot publish anything new besides our own title. */
 int sceAppInstUtilInitialize(void);
 
 typedef int (*xmb_install_title_fn)(const char *, const char *, void *);
@@ -36,6 +42,11 @@ typedef int (*xmb_install_title_fn)(const char *, const char *, void *);
 /* NID of sceAppInstUtilAppInstallTitleDir, verified with the SDK's
  * prospero-nid against libSceAppInstUtil (same value upstream uses). */
 #define XMB_INSTALL_TITLE_NID "Wudg3Xe3heE"
+
+/* NID of sceAppInstUtilAppInstallAll (prospero-nid, same method). */
+#define XMB_INSTALL_ALL_NID "+scQA5stvjs"
+
+typedef int (*xmb_install_all_fn)(void *);
 
 #define TILE_APPMETA_PARAM XMB_TILE_APPMETA_DIR "/param.json"
 #define TILE_SYSDIR        XMB_TILE_APP_DIR "/sce_sys"
@@ -491,10 +502,51 @@ ensure_websrv_html(char *err, size_t errlen) {
                                XMB_TILE_APP_DIR, err, errlen);
 }
 
+/* AppInstallAll registers EVERY title dir under /user/app.  Only
+ * use it when every other entry there is already registered
+ * (appmeta param.json present), so the broad call cannot publish
+ * anything new besides our own title.  Returns 0 or -1 (err set). */
+static int
+user_app_safe_for_install_all(char *err, size_t errlen) {
+  DIR           *d;
+  struct dirent *dp;
+
+  d = opendir("/user/app");
+  if(!d) {
+    return tile_fail(err, errlen,
+                     "cannot open /user/app to bound the InstallAll "
+                     "fallback: %s",
+                     strerror(errno));
+  }
+  while((dp = readdir(d)) != NULL) {
+    char meta[512];
+
+    if(!strcmp(dp->d_name, ".") || !strcmp(dp->d_name, "..")) {
+      continue;
+    }
+    if(!strcmp(dp->d_name, XMB_TILE_TITLE_ID)) {
+      continue;
+    }
+    snprintf(meta, sizeof(meta), "/user/appmeta/%s/param.json",
+             dp->d_name);
+    if(access(meta, F_OK) != 0) {
+      closedir(d);
+      return tile_fail(err, errlen,
+                       "InstallAll fallback refused: '%s' under "
+                       "/user/app has no appmeta registration yet; "
+                       "the broad call would publish it too",
+                       dp->d_name);
+    }
+  }
+  closedir(d);
+  return 0;
+}
+
 int
 xmb_tile_install(const xmb_tile_blob_t *payload_or_null, char *err,
                  size_t errlen) {
   xmb_install_title_fn install_title;
+  xmb_install_all_fn   install_all;
   struct stat          st;
   uint32_t             handle;
   int                  serr, rc, e;
@@ -544,13 +596,14 @@ xmb_tile_install(const xmb_tile_blob_t *payload_or_null, char *err,
   }
   install_title = (xmb_install_title_fn)kernel_dynlib_resolve(
       -1, handle, XMB_INSTALL_TITLE_NID);
-  if(!install_title) {
+  install_all = (xmb_install_all_fn)kernel_dynlib_resolve(
+      -1, handle, XMB_INSTALL_ALL_NID);
+  if(!install_title && !install_all) {
     return tile_fail(err, errlen,
-                     "sceAppInstUtilAppInstallTitleDir unresolved (NID %s "
-                     "missing in libSceAppInstUtil.sprx); tile not "
-                     "registered - the AppInstallAll fallback is not "
-                     "used because it would register every title dir",
-                     XMB_INSTALL_TITLE_NID);
+                     "neither sceAppInstUtilAppInstallTitleDir (NID %s) "
+                     "nor sceAppInstUtilAppInstallAll (NID %s) resolves "
+                     "in libSceAppInstUtil.sprx; tile not registered",
+                     XMB_INSTALL_TITLE_NID, XMB_INSTALL_ALL_NID);
   }
 
   if(ensure_dir(XMB_TILE_APP_DIR, err, errlen) != 0 ||
@@ -574,13 +627,33 @@ xmb_tile_install(const xmb_tile_blob_t *payload_or_null, char *err,
     return -1;
   }
 
-  serr = install_title(XMB_TILE_TITLE_ID, "/user/app/", NULL);
+  serr = 0;
+  if(install_title) {
+    serr = install_title(XMB_TILE_TITLE_ID, "/user/app/", NULL);
+  }
+  if(!install_title || serr != 0) {
+    /* Bounded AppInstallAll fallback (see header comment): some
+     * firmwares do not export AppInstallTitleDir at all, which
+     * upstream handles exactly this way. */
+    if(!install_all) {
+      return tile_fail(err, errlen,
+                       "sceAppInstUtilAppInstallTitleDir(%s, "
+                       "\"/user/app/\") failed: 0x%08X and "
+                       "sceAppInstUtilAppInstallAll unresolved; tile "
+                       "not registered",
+                       XMB_TILE_TITLE_ID, (unsigned)serr);
+    }
+    if(user_app_safe_for_install_all(err, errlen) != 0) {
+      return -1;
+    }
+    serr = install_all(NULL);
+  }
   if(serr != 0) {
     return tile_fail(err, errlen,
-                     "sceAppInstUtilAppInstallTitleDir(%s, "
-                     "\"/user/app/\") failed: 0x%08X; tile files under "
-                     "%s are unchanged and a retry will reuse identical "
-                     "files; no title was unregistered or replaced",
+                     "sceAppInstUtil tile install for %s failed: "
+                     "0x%08X; tile files under %s are unchanged and "
+                     "a retry will reuse identical files; no title "
+                     "was unregistered or replaced",
                      XMB_TILE_TITLE_ID, (unsigned)serr, XMB_TILE_APP_DIR);
   }
 
