@@ -82,6 +82,14 @@ Rules:
 5. **Minimise controller typing.** Paste-free flows first: folder
    import/rescan, presets with compiled-in checksums, one-click
    update, phone/LAN entry points where the app offers them.
+6. **Hints follow the last-used input** (from ps5term): detect
+   gamepad vs keyboard/mouse activity and swap the footer legend
+   to name that device's keys. A controller-only user must never
+   be told to press F-keys.
+7. **Show credentials on the TV screen.** Anything the user must
+   type on another device (LAN key, SSH password) is displayed
+   in the UI/console notification — never only in stdout, which
+   a payload user cannot see.
 
 ## Server conventions that shape the UI
 
