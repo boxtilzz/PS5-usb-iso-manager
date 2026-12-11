@@ -98,6 +98,9 @@ typedef struct {
   uint64_t                reserve_mb; /* 0 = all leftover */
   int                     remove_fat;
   char                    grub_params[256];
+  int                     grub_default; /* -1 leave */
+  int                     grub_timeout; /* -1 leave */
+  char                    grub_entry_params[512];
   unsigned char           custom_guid[16]; /* parsed; valid iff CUSTOM */
   char                    expected_sha[65]; /* lowercase hex64, or "" */
 } flash_binding_t;
@@ -124,6 +127,8 @@ int flash_preview_capture(int mode, const char *source, const char *device,
                           int uuid_mode, const char *custom_hex,
                           const char *expected_sha, uint64_t reserve_mb,
                           int remove_fat, const char *grub_params,
+                          int grub_default, int grub_timeout,
+                          const char *grub_entry_params,
                           flash_binding_t *out, char *err, size_t errlen);
 
 /* Read-only single-target inspect: one O_RDONLY open, identity +
@@ -168,6 +173,9 @@ struct flash_job_s {
   uint64_t reserve_mb;
   int   remove_fat;
   char  grub_params[256];
+  int   grub_default;
+  int   grub_timeout;
+  char  grub_entry_params[512];
   unsigned char custom_guid[16];
   char  source[PATH_MAX];
   char  device[64];

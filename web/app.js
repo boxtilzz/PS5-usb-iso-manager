@@ -11,6 +11,8 @@ var S = {
   lastState: "idle",
   timer: null,
   jobShown: false,
+  grub: null,
+  grubDirty: false,
   delArm: null,
   pendingJobId: 0,
   renderedJobId: 0,
@@ -218,6 +220,11 @@ function renderImages() {
       div.appendChild(delBtn);
     }
     var selectImage = function () {
+      if (S.image !== img.path) {
+        S.grub = null;
+        S.grubDirty = false;
+        renderGrubEditor();
+      }
       S.image = img.path;
       renderImages();
       updateActions();
@@ -426,15 +433,22 @@ function updateActions() {
   $("opt-sanitize").disabled = readOnly || preset.checked;
   $("custom-flash-options").disabled = preset.checked || !img || readOnly;
   $("btn-img-check").disabled = !img || readOnly || S.busy || S.previewPending;
+  if ($("btn-grub-scan")) {
+    $("btn-grub-scan").disabled = !img || readOnly || S.busy;
+  }
 
   if (!img || !drv) {
     btn.disabled = true;
     $("btn-quickflash").disabled = true;
     $("btn-compare").disabled = true;
-    sum.textContent = drv && !unavailable && drv.recoverable !== false &&
-      drv.mounts_known === true && !(drv.mounts || []).length
-      ? "USB detected but not mounted. For PS5 storage, Erase and format FAT32 erases this drive. If you need its files, stop and back them up on another computer."
-      : (drv ? "Choose a drive action or an image to flash." : "Select a drive");
+    sum.textContent =
+      "Selection: " + (img ? "✓ image " + img.name : "✗ no image selected") +
+      " · " + (drv ? "✓ drive " + drv.path : "✗ no drive selected") +
+      ". Tap an image and a USB drive above to select them." +
+      (drv && !unavailable && drv.recoverable !== false &&
+       drv.mounts_known === true && !(drv.mounts || []).length
+        ? " USB detected but not mounted. For PS5 storage, Erase and format FAT32 erases this drive. If you need its files, stop and back them up on another computer."
+        : "");
     return;
   }
 
@@ -442,7 +456,11 @@ function updateActions() {
     (img.kind === "pup" ? "PS5 recovery stick" : "image flash");
   sum.innerHTML =
     "<b>" + esc(img.name) + "</b> (" + fmtBytes(img.size) + ") → <b>" +
-    esc(drv.path) + "</b> · " + mode;
+    esc(drv.path) + "</b> · " + mode +
+    (drv.protected ? " · drive is protected and cannot be written" :
+     (!drv.accessible ? " · drive is not accessible" :
+      (scan && scan.stalled ? " · USB scan stalled — reconnect the drive" :
+       (scan && !scan.ready ? " · USB scan not ready yet" : ""))));
 
   btn.disabled = S.busy || S.previewPending || unavailable;
   $("btn-quickflash").disabled = btn.disabled;
@@ -613,7 +631,10 @@ function effectiveOptionsText(p) {
     (p.pc_recovery ? ", clean-recovery preset" : "") +
     (p.reserve_mb ? ", reserve " + p.reserve_mb + "MB" : "") +
     (p.remove_fat ? ", FAT partition removed" : "") +
-    (p.grub_params ? ", GRUB += " + p.grub_params : "") + ". " +
+    (p.grub_params ? ", boot params += " + p.grub_params : "") +
+    (p.grub_default >= 0 ? ", boot default #" + p.grub_default : "") +
+    (p.grub_timeout >= 0 ? ", boot timeout " + p.grub_timeout + "s" : "") +
+    (p.grub_entry_params ? ", per-entry boot edits" : "") + ". " +
     checksumText(p) + ".";
 }
 
@@ -681,6 +702,9 @@ function openModal() {
     reserve_mb: parseInt($("opt-reserve-mb").value || "0", 10) || 0,
     remove_fat: $("opt-removefat").checked,
     grub_params: ($("opt-grub").value || "").trim(),
+    grub_default: grubEdits().deflt,
+    grub_timeout: grubEdits().timeout,
+    grub_entry_params: grubEdits().entryParams,
     overwrite: $("opt-overwrite").checked,
     uuid: uuid,
     guid: uuid === "custom" ? guid : "",
@@ -1223,6 +1247,75 @@ function renderImageCheck(st) {
   }
 }
 
+function grubEdits() {
+  var out = { deflt: -1, timeout: -1, entryParams: "" };
+
+  if (!S.grub || !S.grubDirty) return out;
+  var r = document.querySelector('input[name="grub-default"]:checked');
+
+  if (r) out.deflt = parseInt(r.value, 10);
+  var t = parseInt($("grub-timeout").value, 10);
+
+  if (!isNaN(t)) out.timeout = t;
+  var parts = [];
+
+  document.querySelectorAll(".grub-entry-add").forEach(function (inp) {
+    var v = (inp.value || "").trim();
+
+    if (v) parts.push(inp.getAttribute("data-idx") + ":" + v);
+  });
+  out.entryParams = parts.join("|");
+  return out;
+}
+
+function renderGrubEditor() {
+  var box = $("grub-entries");
+  var st = $("grub-status");
+  var g = S.grub;
+
+  if (!box || !st) return;
+  box.innerHTML = "";
+  if (!g) {
+    st.textContent = "";
+    return;
+  }
+  if (!g.found) {
+    st.textContent = "No GRUB or systemd-boot config found on the ESP of this image.";
+    return;
+  }
+  st.textContent = "Found " +
+    (g.kind === "systemd-boot" ? "systemd-boot (Dakota-style)" : "GRUB") +
+    " config at " + g.path + " — " + g.entries.length + " entr" +
+    (g.entries.length === 1 ? "y" : "ies") + ".";
+  if (typeof g.timeout === "number" && g.timeout >= 0) {
+    $("grub-timeout").value = g.timeout;
+  }
+  g.entries.forEach(function (e, i) {
+    var row = document.createElement("div");
+    var lab = document.createElement("label");
+
+    row.className = "opt";
+    lab.innerHTML = '<input type="radio" name="grub-default" value="' + i + '"' +
+      (i === g.default ? " checked" : "") + "> <span><b>" +
+      esc(e.title || e.id || ("Entry " + (i + 1))) + '</b> <em class="hint">current: ' +
+      esc(e.params || "(no params)") + "</em></span>";
+    row.appendChild(lab);
+    var inp = document.createElement("input");
+
+    inp.type = "text";
+    inp.className = "grub-entry-add";
+    inp.setAttribute("data-idx", String(i));
+    inp.placeholder = "add params for this entry, e.g. nomodeset";
+    inp.spellcheck = false;
+    inp.addEventListener("input", function () { S.grubDirty = true; });
+    row.appendChild(inp);
+    box.appendChild(row);
+  });
+  box.querySelectorAll('input[name="grub-default"]').forEach(function (r) {
+    r.addEventListener("change", function () { S.grubDirty = true; });
+  });
+}
+
 function renderDiffDetail(c) {
   var el = $("drive-diff-detail");
   var rows, more, i, d;
@@ -1543,6 +1636,30 @@ window.addEventListener("DOMContentLoaded", function () {
       $("uuid-custom").classList.toggle("hidden", r.value !== "custom");
     });
   });
+
+  if ($("btn-grub-scan")) {
+    $("btn-grub-scan").addEventListener("click", function () {
+      var img = selectedImage();
+
+      if (!img) return;
+      $("grub-status").textContent = "Loading boot config…";
+      api("/api/grub/scan", { source: img.path }).then(function (r) {
+        if (r.status !== 200) {
+          $("grub-status").textContent =
+            (r.json && r.json.error) || "scan failed";
+          return;
+        }
+        S.grub = r.json;
+        S.grubDirty = false;
+        renderGrubEditor();
+      }).catch(function () {
+        $("grub-status").textContent = "scan request failed";
+      });
+    });
+    $("grub-timeout").addEventListener("input", function () {
+      S.grubDirty = true;
+    });
+  }
 
   $("btn-flash").addEventListener("click", openModal);
   $("btn-quickflash").addEventListener("click", openQuickFlash);

@@ -694,6 +694,9 @@ flash_binding_equal(const flash_binding_t *a, const flash_binding_t *b) {
          a->reserve_hidden == b->reserve_hidden &&
          a->reserve_mb == b->reserve_mb && a->remove_fat == b->remove_fat &&
          !strcmp(a->grub_params, b->grub_params) &&
+         a->grub_default == b->grub_default &&
+         a->grub_timeout == b->grub_timeout &&
+         !strcmp(a->grub_entry_params, b->grub_entry_params) &&
          a->overwrite_all == b->overwrite_all &&
          a->uuid_mode == b->uuid_mode &&
          (!!a->pc_recovery) == (!!b->pc_recovery) &&
@@ -1313,6 +1316,10 @@ image_worker(flash_job_t *j, int imgfd, int devfd) {
     opts.remove_fat     = j->remove_fat;
     snprintf(opts.grub_params, sizeof(opts.grub_params), "%s",
              j->grub_params);
+    opts.grub_default       = j->grub_default;
+    opts.grub_timeout       = j->grub_timeout;
+    snprintf(opts.grub_entry_params, sizeof(opts.grub_entry_params), "%s",
+             j->grub_entry_params);
     opts.fill_random    = j->fill_random;
     opts.reserve_hidden = j->reserve_hidden;
     opts.overwrite_all  = j->overwrite_all;
@@ -3528,7 +3535,8 @@ flash_preview_capture(int mode, const char *source, const char *device,
                       int reserve_hidden, int overwrite_all, int uuid_mode,
                       const char *custom_hex, const char *expected_sha,
                       uint64_t reserve_mb, int remove_fat,
-                      const char *grub_params,
+                      const char *grub_params, int grub_default,
+                      int grub_timeout, const char *grub_entry_params,
                       flash_binding_t *out, char *err, size_t errlen) {
   char                    rp[PATH_MAX] = "";
   char                    disk[16], canon[64];
@@ -3630,6 +3638,10 @@ flash_preview_capture(int mode, const char *source, const char *device,
   out->remove_fat      = !!remove_fat;
   snprintf(out->grub_params, sizeof(out->grub_params), "%s",
            grub_params ? grub_params : "");
+  out->grub_default = grub_default;
+  out->grub_timeout = grub_timeout;
+  snprintf(out->grub_entry_params, sizeof(out->grub_entry_params), "%s",
+           grub_entry_params ? grub_entry_params : "");
   memcpy(out->custom_guid, guid, 16);
   snprintf(out->expected_sha, sizeof(out->expected_sha), "%s", norm_sha);
 
@@ -3795,6 +3807,10 @@ flash_start_bound(flash_job_t *j, const flash_binding_t *binding,
   j->reserve_mb      = b.reserve_mb;
   j->remove_fat      = b.remove_fat;
   snprintf(j->grub_params, sizeof(j->grub_params), "%s", b.grub_params);
+  j->grub_default = b.grub_default;
+  j->grub_timeout = b.grub_timeout;
+  snprintf(j->grub_entry_params, sizeof(j->grub_entry_params), "%s",
+           b.grub_entry_params);
   memcpy(j->custom_guid, b.custom_guid, 16);
   j->sha_src[0] = '\0';
   j->sha_checked = 0;
@@ -3881,7 +3897,7 @@ flash_start(flash_job_t *j, int mode, const char *source, const char *device,
   rc = flash_preview_capture(mode, source, device, verify, dry_run,
                              fill_random, reserve_hidden, overwrite_all,
                              uuid_mode, custom_hex, expected_sha, 0, 0, "",
-                             &b, err, errlen);
+                             -1, -1, "", &b, err, errlen);
   if(rc != 0) {
     return rc;
   }

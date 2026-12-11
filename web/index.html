@@ -76,6 +76,12 @@
 
   <section class="card options">
     <h2>Advanced options</h2>
+    <p class="muted">Which options apply depends on the button you press:
+      <strong>Quick flash</strong> uses safe defaults (verify on, IDs kept,
+      no fill) and ignores the custom section below.
+      <strong>Flash with options</strong> uses everything here.
+      The two presets override the custom section.</p>
+    <h3>Presets (override everything below)</h3>
     <label class="opt">
       <input id="pc-recovery-preset" type="checkbox" disabled>
       <span>Clean Linux recovery USB</span>
@@ -87,6 +93,7 @@
       <em class="hint">random-fills everything outside the image and verifies it; use for sticks that carried malware or unknown data (verify + wipe forced on)</em>
     </label>
     <fieldset id="custom-flash-options" class="custom-flash-options" aria-label="Custom flash options">
+    <legend>Custom options (Flash with options button)</legend>
     <label class="opt"><input type="checkbox" id="opt-verify" checked>
       <span>Verify after write</span>
       <em class="hint">reads the drive back and compares it byte-for-byte; off = no read-back check</em></label>
@@ -133,6 +140,23 @@
       <div class="hint">Paste the checksum from the image's download page. If supplied it must be exactly 64 hex characters and must match the source before anything is written, otherwise the flash is refused. Without it the image is written as-is: its computed hash is still shown in the result, but that alone does not prove authenticity.</div>
     </div>
 </section>
+
+  <section class="card" id="boot-editor">
+    <h2>Boot entries editor (GRUB / systemd-boot)</h2>
+    <p class="muted">Load the bootloader config from the selected image, then
+      edit kernel parameters per entry, the default entry, and the timeout.
+      Edits are applied to the ESP config when you flash — the image file
+      itself is never modified. GRUB images use grub.cfg; Dakota/systemd-boot
+      images use /loader/entries. On the PS5 itself the loader reads
+      cmdline.txt instead, so combine this with the GRUB params field above
+      for console boot options.</p>
+    <button id="btn-grub-scan" type="button" class="btn" disabled>Load boot config from selected image</button>
+    <p id="grub-status" class="hint" role="status"></p>
+    <div id="grub-entries"></div>
+    <label class="opt">Menu timeout (seconds, -1 = leave unchanged)
+      <input type="number" id="grub-timeout" min="-1" max="3600" value="-1">
+    </label>
+  </section>
 
   <section id="progress" class="card progress hidden">
     <div class="p-head"><h2 id="p-phase">Working</h2><span id="p-pct">0%</span></div>

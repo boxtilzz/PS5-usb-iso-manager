@@ -25,6 +25,10 @@ typedef struct {
   int remove_fat; /* drop FAT-volume GPT entries from the table */
   char grub_params[256]; /* extra kernel cmdline params for ESP grub.cfg;
                             "" = untouched */
+  int grub_default;    /* GRUB default entry index; -1 = leave */
+  int grub_timeout;    /* GRUB timeout seconds; -1 = leave */
+  char grub_entry_params[512]; /* per-entry appends "idx:params|idx:params";
+                                  "" = none */
   int overwrite_all; /* wipe entire drive before writing (paranoid) */
 } image_opts_t;
 
@@ -63,6 +67,28 @@ typedef struct {
 #define IMAGE_FS_NTFS  0x04
 #define IMAGE_FS_EXFAT 0x08
 #define IMAGE_FS_EXT   0x10
+
+typedef struct {
+  char title[128];
+  char params[256]; /* kernel params (GRUB: after kernel token;
+                       systemd-boot: the options line) */
+  char id[64];      /* systemd-boot entry filename; "" for GRUB */
+} grub_entry_t;
+
+typedef struct {
+  int          found;
+  int          kind; /* 1 = GRUB (grub.cfg), 2 = systemd-boot (Dakota) */
+  char         path[64]; /* ESP path of the config that was scanned */
+  int          timeout;  /* -1 unknown */
+  int          deflt;    /* entry index; -1 unknown / non-numeric */
+  int          nentries;
+  grub_entry_t entries[16];
+} grub_scan_t;
+
+/* Read-only scan for a grub.cfg on any FAT32 volume in the image
+ * (GPT/MBR partitions, then superfloppy). 1 = found, 0 = none. */
+int image_grub_scan(int fd, uint64_t image_size, grub_scan_t *out,
+                    char *err, size_t errlen);
 
 int image_build_patches(int fd, uint64_t image_size, uint64_t device_size,
                         unsigned device_sector, const image_opts_t *opts,
