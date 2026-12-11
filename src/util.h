@@ -9,7 +9,7 @@
 #include <sys/stat.h>
 
 #define ETCHER_NAME    "PS5 USB ISO Manager"
-#define ETCHER_VERSION "0.2.8"
+#define ETCHER_VERSION "0.2.9"
 
 /* Unique per-source-tree build identifier ("<git-sha>[-dirty]"),
  * generated into $(BUILD)/build_id.h by tools/gen-build-id.sh and
