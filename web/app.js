@@ -307,6 +307,11 @@ function renderDrives() {
       '<div class="s">' + sub.join(" · ") +
       (diagnosis ? "<br>" + esc(diagnosis) : "") +
       (d.next_action ? "<br>" + esc(d.next_action) : "") +
+      (d.leftover_regions > 0
+        ? "<br>⚠ Leftover data outside partitions: " +
+          esc(d.leftover_desc || "") +
+          " — use Clean Recovery / Sanitize to clear it"
+        : "") +
       "</div>";
 
     div.tabIndex = blocked ? -1 : 0;

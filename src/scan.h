@@ -99,6 +99,14 @@ typedef struct {
   uint64_t dev_id;           /* st_rdev of the device node (identity) */
   uint64_t fsdev;            /* st_dev of the containing filesystem */
   uint64_t ino;              /* node inode within fsdev */
+  /* Leftover-data scan (read-only sampling of gaps outside the
+   * partition layout: pre-partition gap, inter-partition free
+   * space, tail beyond the last partition, stale GPT backup).
+   * leftover_checked=1 when sampling ran; leftover_regions counts
+   * gaps whose sampled bytes were not all zero. */
+  int      leftover_checked;
+  int      leftover_regions;
+  char     leftover_desc[256];
 } drive_info_t;
 
 #define DRIVE_WRITE_UNKNOWN   0 /* not tested; destructive worker tests O_RDWR */

@@ -653,12 +653,234 @@ scan_gpt_header_ok(const unsigned char *h, uint64_t my_lba, uint64_t sectors,
 #define SCAN_MD_CORRUPT   1
 #define SCAN_MD_UNREADABLE 2
 
+/* --- leftover-region scan -------------------------------------------
+ * Regions outside the partition layout (pre-partition gap,
+ * inter-partition free space, tail, stale GPT backup area) are
+ * sampled read-only: any nonzero byte means old data survives
+ * there — the classic "reflashing over an old install leaves the
+ * old world intact in the gaps" failure the user hit.  Sampling
+ * is bounded (first 8 KiB + last sector of each gap); it proves
+ * presence, not absence beyond the samples. */
+
+struct scan_interval {
+  uint64_t lo, hi; /* inclusive LBA range */
+};
+
+static int
+scan_sample_nonzero(int fd, uint64_t lba, uint64_t nbytes) {
+  unsigned char buf[8192];
+  uint64_t      total = 0;
+  ssize_t       n;
+
+  if(nbytes > sizeof(buf)) {
+    nbytes = sizeof(buf);
+  }
+  while(total < nbytes) {
+    size_t want = (size_t)(nbytes - total);
+
+    if(want > sizeof(buf)) {
+      want = sizeof(buf);
+    }
+    n = pread(fd, buf, want, (off_t)(lba * 512 + total));
+    if(n <= 0) {
+      return 0;
+    }
+    for(ssize_t i = 0; i < n; i++) {
+      if(buf[i] != 0) {
+        return 1;
+      }
+    }
+    total += (uint64_t)n;
+  }
+  return 0;
+}
+
+static void
+scan_leftover_scan(int fd, const unsigned char *mbr,
+                   const unsigned char *hdr, uint64_t sectors,
+                   drive_info_t *d) {
+  struct scan_interval iv[40];
+  int                  niv = 0;
+  uint64_t             last_lba = sectors - 1;
+  char                 why[128];
+  int                  gpt_ok = 0;
+
+  d->leftover_checked = 1;
+  d->leftover_regions = 0;
+  d->leftover_desc[0] = '\0';
+
+  if(scan_gpt_header_ok(hdr, 1, sectors, why, sizeof(why))) {
+    uint64_t entries_lba = scan_rd64le(hdr + 72);
+    uint32_t nentries    = scan_rd32le(hdr + 80);
+    uint32_t entry_size  = scan_rd32le(hdr + 84);
+    uint64_t alt         = scan_rd64le(hdr + 32);
+    uint64_t ent_bytes   = (uint64_t)nentries * entry_size;
+    uint64_t ent_sectors = (ent_bytes + 511) / 512;
+
+    gpt_ok = 1;
+    if(niv < 40) {
+      iv[niv].lo = 0;
+      iv[niv].hi = entries_lba + ent_sectors - 1;
+      niv++;
+    }
+    {
+      unsigned char *entries = malloc(ent_bytes ? ent_bytes : 512);
+
+      if(entries && pread(fd, entries, (size_t)ent_bytes,
+                          (off_t)(entries_lba * 512)) == (ssize_t)ent_bytes) {
+        for(uint32_t i = 0; i < nentries && niv < 38; i++) {
+          const unsigned char *e = entries + (size_t)i * entry_size;
+          uint64_t             first = scan_rd64le(e + 32);
+          uint64_t             last  = scan_rd64le(e + 40);
+
+          if(first == 0 && last == 0) {
+            continue;
+          }
+          if(last >= sectors) {
+            last = last_lba;
+          }
+          iv[niv].lo = first;
+          iv[niv].hi = last;
+          niv++;
+        }
+      }
+      free(entries);
+    }
+    if(alt < sectors && alt > ent_sectors && niv < 40) {
+      iv[niv].lo = alt - ent_sectors;
+      iv[niv].hi = last_lba;
+      niv++;
+    }
+  }
+
+  if(!gpt_ok) {
+    /* MBR layout: sector 0 covered, partitions from the entries. */
+    if(niv < 40) {
+      iv[niv].lo = 0;
+      iv[niv].hi = 0;
+      niv++;
+    }
+    for(int k = 0; k < 4 && niv < 40; k++) {
+      const unsigned char *e = mbr + 446 + 16 * k;
+      uint32_t             type = e[4];
+      uint32_t             lba  = scan_rd32le(e + 8);
+      uint32_t             count = scan_rd32le(e + 12);
+
+      if(type == 0 || count == 0) {
+        continue;
+      }
+      iv[niv].lo = lba;
+      iv[niv].hi = (uint64_t)lba + count - 1;
+      if(iv[niv].hi > last_lba) {
+        iv[niv].hi = last_lba;
+      }
+      niv++;
+    }
+  }
+
+  /* sort intervals by lo (insertion sort, tiny n) */
+  for(int i = 1; i < niv; i++) {
+    struct scan_interval tmp = iv[i];
+    int                  j   = i - 1;
+
+    while(j >= 0 && iv[j].lo > tmp.lo) {
+      iv[j + 1] = iv[j];
+      j--;
+    }
+    iv[j + 1] = tmp;
+  }
+
+  {
+    uint64_t cursor = 0;
+    int      gap_index = 0;
+
+    for(int i = 0; i <= niv; i++) {
+      uint64_t gap_lo, gap_hi;
+      int      is_tail = 0;
+
+      if(i < niv) {
+        if(iv[i].lo <= cursor) {
+          if(iv[i].hi >= cursor) {
+            cursor = iv[i].hi + 1;
+          }
+          continue;
+        }
+        gap_lo = cursor;
+        gap_hi = iv[i].lo - 1;
+      } else {
+        if(cursor > last_lba) {
+          break;
+        }
+        gap_lo  = cursor;
+        gap_hi  = last_lba;
+        is_tail = 1;
+      }
+      if(gap_hi < gap_lo) {
+        continue;
+      }
+      {
+        uint64_t gap_sectors = gap_hi - gap_lo + 1;
+        int      nonzero     = scan_sample_nonzero(fd, gap_lo, 8192);
+
+        if(!nonzero && gap_sectors > 16) {
+          nonzero = scan_sample_nonzero(fd, gap_hi - 15, 8192);
+        }
+        if(nonzero) {
+          char        where[64];
+          unsigned char tailsec[512];
+          int           stale_gpt = 0;
+
+          if(is_tail &&
+             pread(fd, tailsec, sizeof(tailsec),
+                   (off_t)(last_lba * 512)) == (ssize_t)sizeof(tailsec) &&
+             !memcmp(tailsec, "EFI PART", 8)) {
+            stale_gpt = 1;
+          }
+          if(gap_lo == 0 || (gap_index == 0 && gap_lo <= 2048 && gpt_ok)) {
+            snprintf(where, sizeof(where), "pre-partition gap");
+          } else if(is_tail) {
+            snprintf(where, sizeof(where), "tail after last partition");
+          } else {
+            snprintf(where, sizeof(where), "free space");
+          }
+          if(d->leftover_regions == 0) {
+            snprintf(d->leftover_desc, sizeof(d->leftover_desc),
+                     "%s LBA %llu-%llu has data", where,
+                     (unsigned long long)gap_lo,
+                     (unsigned long long)gap_hi);
+          } else if(strlen(d->leftover_desc) < 200) {
+            size_t used = strlen(d->leftover_desc);
+
+            snprintf(d->leftover_desc + used,
+                     sizeof(d->leftover_desc) - used, "; %s LBA %llu-%llu",
+                     where, (unsigned long long)gap_lo,
+                     (unsigned long long)gap_hi);
+          }
+          if(stale_gpt &&
+             strlen(d->leftover_desc) < 220) {
+            size_t used = strlen(d->leftover_desc);
+
+            snprintf(d->leftover_desc + used,
+                     sizeof(d->leftover_desc) - used,
+                     "; stale GPT backup header at last LBA");
+          }
+          d->leftover_regions++;
+        }
+      }
+      gap_index++;
+      if(i < niv) {
+        cursor = iv[i].hi + 1;
+      }
+    }
+  }
+}
+
 /* Read-only look at the old MBR/GPT.  A blank or MBR-only drive is fine;
  * a recognisable GPT that fails validation (or cannot be read) is
  * reported, but is not itself a reason to refuse a full reset. */
 static int
 scan_probe_metadata(const char *path, uint64_t size, unsigned sector,
-                    char *reason, size_t reasonlen) {
+                    char *reason, size_t reasonlen, drive_info_t *d) {
   unsigned char mbr[512];
   unsigned char hdr[512];
   unsigned char backup[512];
@@ -721,6 +943,9 @@ scan_probe_metadata(const char *path, uint64_t size, unsigned sector,
     }
   } else {
     memset(backup, 0, sizeof(backup));
+  }
+  if(d) {
+    scan_leftover_scan(fd, mbr, hdr, sectors, d);
   }
   close(fd);
 
@@ -1027,7 +1252,7 @@ scan_drives_snapshot(drive_info_t *out, int max, const mount_info_t *mounts,
         char md_reason[192];
         int  md = scan_probe_metadata(d->path, probe.info.size,
                                       probe.info.sector, md_reason,
-                                      sizeof(md_reason));
+                                      sizeof(md_reason), d);
         if(md == SCAN_MD_OK) {
           d->metadata_ok = 1;
         } else {

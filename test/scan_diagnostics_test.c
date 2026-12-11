@@ -269,6 +269,22 @@ test_read_only_scan_and_typed_states(void) {
   dev_path("da5", path, sizeof(path));
   check(make_file(path, 8 * 1024 * 1024) == 0, "da5 fixture (mode 0444)");
   check(chmod(path, 0444) == 0, "da5 is read-only for normal open(O_RDWR)");
+
+  /* da6: valid GPT plus a marker in the unallocated gap (LBA 40). */
+  dev_path("da6", path, sizeof(path));
+  check(build_valid_gpt(path, 8 * 1024 * 1024) == 0,
+        "da6 fixture (valid GPT + leftover marker)");
+  {
+    int fd = open(path, O_RDWR);
+
+    check(fd >= 0 &&
+              pwrite_all(fd, "LEFTOVER", 8, (off_t)40 * 512) == 0,
+          "da6 marker written at LBA 40 (gap after GPT entries)");
+    if(fd >= 0) {
+      close(fd);
+    }
+  }
+  dev_path("da5", path, sizeof(path));
   da5_hash = file_hash(path);
 
   set_fake_mounts("");
@@ -318,6 +334,16 @@ test_read_only_scan_and_typed_states(void) {
     check(d && d->diag == DRIVE_DIAG_OK && d->metadata_ok,
           "valid old GPT: diag=ok, metadata valid");
     check(d && d->recoverable == 1, "valid GPT fixture is recoverable");
+    check(d && d->leftover_checked && d->leftover_regions == 0,
+          "clean GPT: leftover scan ran, no leftover data");
+  }
+
+  {
+    drive_info_t *d = find_drive(drives, n, "da6");
+    check(d && d->leftover_checked && d->leftover_regions >= 1,
+          "marker in gap: leftover data reported");
+    check(d && strstr(d->leftover_desc, "LBA") != NULL,
+          "leftover description names the region");
   }
 
   {
