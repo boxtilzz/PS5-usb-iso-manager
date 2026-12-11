@@ -631,10 +631,13 @@ fat32_find(int fd, const fat32_view_t *v, uint32_t dir_cluster,
            const char *want83, const char *want_lfn, fat32_hit_t *hit) {
   uint32_t *chain = NULL;
   uint32_t  nch = 0, ci;
+  char      lfn[256];
+  size_t    lfn_len = 0;
 
   if(fat32_chain(fd, v, dir_cluster, &chain, &nch) != 0) {
     return -1;
   }
+  lfn[0] = '\0';
   for(ci = 0; ci < nch; ci++) {
     uint64_t off = fat32_cluster_off(v, chain[ci]);
     uint32_t coff = 0;
@@ -642,8 +645,6 @@ fat32_find(int fd, const fat32_view_t *v, uint32_t dir_cluster,
 
     while(coff < clen) {
       unsigned char e[32];
-      char          lfn[256];
-      size_t        lfn_len = 0;
 
       if(read_at(fd, off + coff, e, 32) != 0) {
         free(chain);
@@ -654,7 +655,8 @@ fat32_find(int fd, const fat32_view_t *v, uint32_t dir_cluster,
         return 0;
       }
       if(e[0] == 0xE5) {
-        coff += 32;
+        lfn_len = 0;
+        coff   += 32;
         continue;
       }
       if(e[11] == 0x0F) {
@@ -1502,7 +1504,7 @@ sb_name_is_conf(const fat32_listent_t *e) {
     n = strlen(e->lfn);
     return n > 5 && !strcasecmp(e->lfn + n - 5, ".conf");
   }
-  return !memcmp(e->name83 + 8, "CONF", 4);
+  return !memcmp(e->name83 + 8, "CON", 3); /* 8.3 alias truncates .conf */
 }
 
 /* 1 = systemd-boot config found, 0 = absent, -1 = error. */
