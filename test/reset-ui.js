@@ -45,6 +45,22 @@ assert.equal(element("btn-restore").disabled, true);
 assert.doesNotMatch(element("flash-summary").textContent, /Restore FAT32 erases/);
 drive.recoverable = true;
 
+// Flash options stay disabled until an image is selected, and the
+// clean-recovery preset follows the same rule (also in view-only).
+assert.equal(element("custom-flash-options").disabled, true);
+page.S.status.images = [{ path: "/x/test.iso", name: "test.iso",
+                          size: 1024 * 1024, kind: "iso" }];
+page.S.image = "/x/test.iso";
+page.updateActions();
+assert.equal(element("custom-flash-options").disabled, false);
+assert.equal(element("pc-recovery-preset").disabled, false);
+page.S.status.view_only = true;
+page.updateActions();
+assert.equal(element("pc-recovery-preset").disabled, true);
+assert.equal(element("custom-flash-options").disabled, true);
+page.S.status.view_only = false;
+page.updateActions();
+
 async function checkReset() {
   const calls = [];
   page.submitDriveJob = (route, body) => calls.push([route, body.device, body.token, body.confirm]);

@@ -97,6 +97,8 @@ function renderConn(up) {
   $("conn-text").textContent = up ? "Connected" : "Reconnecting…";
 }
 
+var imagesEmptyHTML = null;
+
 function renderImages() {
   var st = S.status;
   var q = ($("img-search").value || "").toLowerCase();
@@ -116,20 +118,39 @@ function renderImages() {
     var div = document.createElement("div");
     div.className = "item" +
       (S.image === img.path ? " sel" : "");
+    div.tabIndex = 0;
+    if (div.setAttribute) {
+      div.setAttribute("role", "radio");
+      div.setAttribute("aria-checked", S.image === img.path ? "true" : "false");
+    }
     div.innerHTML =
       '<div class="t"><span>' + esc(img.name) + '</span>' +
       '<span class="badge' + (img.kind === "pup" ? " pup" : "") + '">' +
       kind + "</span></div>" +
       '<div class="s">' + esc(img.path) + " · " + fmtBytes(img.size) + "</div>";
-    div.onclick = function () {
+    var selectImage = function () {
       S.image = img.path;
       renderImages();
       updateActions();
     };
+    div.onclick = selectImage;
+    div.onkeydown = function (e) {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        selectImage();
+      }
+    };
     list.appendChild(div);
   });
 
-  $("images-empty").style.display = shown ? "none" : "";
+  var empty = $("images-empty");
+
+  if (imagesEmptyHTML === null) imagesEmptyHTML = empty.innerHTML || "";
+  empty.style.display = shown ? "none" : "";
+  empty.innerHTML = shown ? imagesEmptyHTML
+    : (imgs.length
+        ? 'No images match your filter. Clear the filter to see all images.'
+        : imagesEmptyHTML);
 }
 
 function renderDrives() {
@@ -175,18 +196,32 @@ function renderDrives() {
       (d.next_action ? "<br>" + esc(d.next_action) : "") +
       "</div>";
 
-    if (!(d["protected"] || !d.accessible)) {
-      div.onclick = function () {
+    div.tabIndex = blocked ? -1 : 0;
+    if (div.setAttribute) {
+      div.setAttribute("role", "radio");
+      div.setAttribute("aria-checked", S.drive === d.path ? "true" : "false");
+      if (blocked) div.setAttribute("aria-disabled", "true");
+    }
+    if (!blocked) {
+      var selectDrive = function () {
         S.drive = d.path;
         renderDrives();
         updateActions();
+      };
+      div.onclick = selectDrive;
+      div.onkeydown = function (e) {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          selectDrive();
+        }
       };
     }
     shown++;
     list.appendChild(div);
   });
 
-  $("drives-empty").style.display = shown ? "none" : "";
+  $("drives-empty").style.display =
+    shown || (scan && !scan.ready) ? "none" : "";
 }
 
 function selectedImage() {
@@ -217,9 +252,9 @@ function updateActions() {
   $("btn-restore").disabled = $("btn-reset").disabled;
   $("btn-inspect").disabled = S.busy || S.previewPending || unavailable;
   var preset = $("pc-recovery-preset");
-  preset.disabled = !img || img.kind === "pup";
+  preset.disabled = readOnly || !img || img.kind === "pup";
   if (preset.disabled) preset.checked = false;
-  $("custom-flash-options").disabled = preset.checked;
+  $("custom-flash-options").disabled = preset.checked || !img || readOnly;
 
   if (!img || !drv) {
     btn.disabled = true;
@@ -430,6 +465,14 @@ function inspectReset() {
   submitDriveJob("/api/reset/inspect", { device: drv.path });
 }
 
+function showAlert(message) {
+  var alert = $("alert");
+
+  alert.textContent = message;
+  alert.classList.remove("hidden");
+  if (alert.scrollIntoView) alert.scrollIntoView();
+}
+
 function previewDriveJob(route, body, render) {
   S.previewPending = true;
   S.driveApproval = null;
@@ -441,9 +484,7 @@ function previewDriveJob(route, body, render) {
     S.driveApproval = { route: route, token: r.json.token };
     render(r.json);
   }).catch(function (err) {
-    var alert = $("alert");
-    alert.classList.remove("hidden");
-    alert.textContent = err.message;
+    showAlert(err.message);
   }).then(function () {
     S.previewPending = false;
     updateActions();
@@ -481,15 +522,10 @@ function submitDriveJob(route, body) {
       updateActions();
       poll();
     } else {
-      var a = $("alert");
-      a.classList.remove("hidden");
-      a.textContent = r.json && r.json.error
-        ? r.json.error : "Failed to start";
+      showAlert(r.json && r.json.error ? r.json.error : "Failed to start");
     }
   }).catch(function () {
-    var a = $("alert");
-    a.classList.remove("hidden");
-    a.textContent = "Could not start the drive operation.";
+    showAlert("Could not start the drive operation.");
   });
 }
 
@@ -711,6 +747,10 @@ function poll() {
     renderPresetInfo();
     renderUpdate(r.json);
     $("btn-quit").hidden = !!r.json.view_only;
+    $("btn-quit").disabled = S.busy ||
+      !!(r.json.download && r.json.download.busy) ||
+      !!(r.json.update && r.json.update.busy);
+    $("btn-rescan").disabled = !!r.json.view_only;
     if (r.json.view_only) {
       $("conn-text").textContent = "Connected · view only";
       $("download-form").hidden = true;
@@ -845,8 +885,13 @@ window.addEventListener("DOMContentLoaded", function () {
   });
   $("img-search").addEventListener("input", renderImages);
   $("btn-rescan").addEventListener("click", function (e) {
+    var button = this;
+
     e.preventDefault();
-    api("/api/rescan", {}).then(poll).catch(poll);
+    button.disabled = true;
+    api("/api/rescan", {}).then(function () { poll(); },
+                                function () { poll(); })
+      .then(function () { button.disabled = false; });
   });
 
   $("opt-uuid").addEventListener("change", function () {
@@ -858,12 +903,16 @@ window.addEventListener("DOMContentLoaded", function () {
   $("btn-restore").addEventListener("click", function () { openEraseModal(true); });
   $("btn-inspect").addEventListener("click", inspectReset);
   $("m-cancel").addEventListener("click", closeModal);
+  $("modal").addEventListener("click", function (e) {
+    if (e.target === this) closeModal();
+  });
   $("m-go").addEventListener("click", startFlash);
   $("m-input").addEventListener("input", function () {
     var code = $("m-code").textContent;
     $("m-go").disabled = this.value !== code;
   });
   $("m-input").addEventListener("keydown", function (e) {
+    if (e.key === "Escape") closeModal();
     if (e.key === "Enter" && !$("m-go").disabled) startFlash();
   });
 

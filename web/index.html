@@ -33,7 +33,7 @@
     <section class="card step">
       <div class="step-head"><span class="num">1</span><h2>Choose image</h2></div>
       <div class="search"><input id="img-search" type="search" placeholder="Filter images…" autocomplete="off"></div>
-      <div id="images" class="list"></div>
+      <div id="images" class="list" role="radiogroup" aria-label="Images"></div>
       <div id="images-empty" class="empty">
         No images found. Put an <b>.iso</b>, <b>.img</b> or <b>.pup</b> on a USB
         stick or in <span class="mono">/data/PS5ISOManagerDownloads</span>, or download one below.
@@ -70,23 +70,23 @@
             <textarea id="download-sha" rows="2" maxlength="16384" spellcheck="false"
                       placeholder="Paste the SHA-256 or the publisher’s checksum file"></textarea>
           </label>
-          <label id="download-torrent-option" hidden>
+          <label id="download-torrent-option" class="opt" hidden>
             <input id="download-torrent" type="checkbox"> Link points to a .torrent file
           </label>
           </fieldset>
-          <div class="diag-actions">
-            <button id="download-start" type="submit" class="btn small" disabled>Download</button>
-            <button id="download-cancel" type="button" class="btn small" hidden>Cancel</button>
+            <div class="diag-actions">
+            <button id="download-start" type="submit" class="btn" disabled>Download</button>
+            <button id="download-cancel" type="button" class="btn" hidden>Cancel</button>
           </div>
         </form>
-        <p id="download-error" class="hint" role="alert"></p>
+        <p id="download-error" class="hint error" role="alert"></p>
         <p id="download-status" class="hint" role="status"></p>
       </details>
     </section>
 
     <section class="card step">
       <div class="step-head"><span class="num">2</span><h2>Select drive</h2></div>
-      <div id="drives" class="list"></div>
+      <div id="drives" class="list" role="radiogroup" aria-label="USB drives"></div>
       <p id="drive-scan" class="hint" role="status"></p>
       <div id="drives-empty" class="empty">No USB drives detected.</div>
       <button id="btn-rescan" type="button" class="btn small">Check USB again</button>
@@ -103,7 +103,7 @@
     <summary>Advanced options</summary>
     <div class="diag-actions">
       <button id="btn-inspect" class="btn small" type="button" disabled>Inspect only</button>
-      <button id="btn-reset" class="btn small danger" type="button" disabled>Erase to empty GPT</button>
+      <button id="btn-reset" class="btn danger" type="button" disabled>Erase to empty GPT</button>
     </div>
     <label class="opt">
       <input id="pc-recovery-preset" type="checkbox" disabled>
@@ -130,14 +130,15 @@
       <input type="text" id="opt-guid" placeholder="Custom GUID, e.g. 123e4567-e89b-42d3-a456-426614174000" spellcheck="false">
       <div class="hint">Used for the GPT disk GUID / MBR disk signature.</div>
     </div>
-    </fieldset>
     <label class="opt"><input type="checkbox" id="opt-dry">
-      <span>Dry run (no writes)</span></label>
+      <span>Dry run (no writes)</span>
+      <em class="hint">checks the image without writing or unmounting the drive</em></label>
     <div class="uuid-custom">
       <input type="text" id="opt-sha" placeholder="Expected SHA-256 (optional) — refuses to write on mismatch" spellcheck="false">
       <div class="hint">Paste the checksum from the image's download page. If supplied it must be exactly 64 hex characters and must match the source before anything is written, otherwise the flash is refused. Without it the image is written as-is: its computed hash is still shown in the result, but that alone does not prove authenticity.</div>
     </div>
-  </details>
+</fieldset>
+</details>
 
   <section id="progress" class="card progress hidden">
     <div class="p-head"><h2 id="p-phase">Working</h2><span id="p-pct">0%</span></div>
@@ -179,7 +180,7 @@
       </div>
     </form>
     <p id="update-status" class="hint" role="status"></p>
-    <p id="update-error" class="hint" role="alert"></p>
+    <p id="update-error" class="hint error" role="alert"></p>
   </details>
 
   <p class="foot">A raw write destroys all data on the target drive. After
