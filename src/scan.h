@@ -106,6 +106,9 @@ typedef struct {
    * gaps whose sampled bytes were not all zero. */
   int      leftover_checked;
   int      leftover_regions;
+  /* 1 when part of the check could not be read (entries unreadable
+   * or a sample read failed): the result is unknown, not clean. */
+  int      leftover_unknown;
   char     leftover_desc[256];
 } drive_info_t;
 

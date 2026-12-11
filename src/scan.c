@@ -641,9 +641,14 @@ scan_gpt_header_ok(const unsigned char *h, uint64_t my_lba, uint64_t sectors,
   nentries    = scan_rd32le(h + 80);
   entry_size  = scan_rd32le(h + 84);
   entries_bytes = (uint64_t)nentries * entry_size;
-  if(nentries == 0 || entry_size == 0 ||
+  /* Bound disk-supplied geometry before any allocation based on
+   * it: real GPTs use 128-byte entries and <=128 entries; the
+   * field reads below need entry_size >= 56 (fields end at 48). */
+  if(nentries == 0 || nentries > 16384 ||
+     entry_size < 56 || entry_size > 4096 ||
+     entries_bytes > 16 * 1024 * 1024 ||
      entries_lba >= sectors || entries_bytes > (sectors - entries_lba) * 512) {
-    snprintf(why, whylen, "partition entry array is out of range");
+    snprintf(why, whylen, "partition entry geometry out of range");
     return 0;
   }
   return 1;
@@ -666,6 +671,8 @@ struct scan_interval {
   uint64_t lo, hi; /* inclusive LBA range */
 };
 
+/* Returns 1 = nonzero found, 0 = all sampled bytes zero,
+ * -1 = read error (unknown; must not be reported as clean). */
 static int
 scan_sample_nonzero(int fd, uint64_t lba, uint64_t nbytes) {
   unsigned char buf[8192];
@@ -683,7 +690,7 @@ scan_sample_nonzero(int fd, uint64_t lba, uint64_t nbytes) {
     }
     n = pread(fd, buf, want, (off_t)(lba * 512 + total));
     if(n <= 0) {
-      return 0;
+      return -1;
     }
     for(ssize_t i = 0; i < n; i++) {
       if(buf[i] != 0) {
@@ -707,6 +714,7 @@ scan_leftover_scan(int fd, const unsigned char *mbr,
 
   d->leftover_checked = 1;
   d->leftover_regions = 0;
+  d->leftover_unknown = 0;
   d->leftover_desc[0] = '\0';
 
   if(scan_gpt_header_ok(hdr, 1, sectors, why, sizeof(why))) {
@@ -725,9 +733,22 @@ scan_leftover_scan(int fd, const unsigned char *mbr,
     }
     {
       unsigned char *entries = malloc(ent_bytes ? ent_bytes : 512);
+      int            entries_read = 0;
 
       if(entries && pread(fd, entries, (size_t)ent_bytes,
                           (off_t)(entries_lba * 512)) == (ssize_t)ent_bytes) {
+        entries_read = 1;
+      }
+      if(!entries_read) {
+        /* Without the partition layout every "gap" would be a
+         * guess. Report unknown instead of sampling blind. */
+        free(entries);
+        d->leftover_unknown = 1;
+        snprintf(d->leftover_desc, sizeof(d->leftover_desc),
+                 "leftover check incomplete (partition entries unreadable)");
+        return;
+      }
+      {
         for(uint32_t i = 0; i < nentries && niv < 38; i++) {
           const unsigned char *e = entries + (size_t)i * entry_size;
           uint64_t             first = scan_rd64le(e + 32);
@@ -747,8 +768,11 @@ scan_leftover_scan(int fd, const unsigned char *mbr,
       free(entries);
     }
     if(alt < sectors && alt > ent_sectors && niv < 40) {
+      /* Covered: backup entry array + backup header only. The
+       * tail beyond alt is NOT covered (a copied GPT whose
+       * backup sits mid-disk must not hide the tail). */
       iv[niv].lo = alt - ent_sectors;
-      iv[niv].hi = last_lba;
+      iv[niv].hi = alt;
       niv++;
     }
   }
@@ -820,10 +844,24 @@ scan_leftover_scan(int fd, const unsigned char *mbr,
       }
       {
         uint64_t gap_sectors = gap_hi - gap_lo + 1;
-        int      nonzero     = scan_sample_nonzero(fd, gap_lo, 8192);
+        int      sr          = scan_sample_nonzero(fd, gap_lo, 8192);
+        int      nonzero     = (sr > 0);
 
-        if(!nonzero && gap_sectors > 16) {
-          nonzero = scan_sample_nonzero(fd, gap_hi - 15, 8192);
+        if(sr < 0) {
+          d->leftover_unknown = 1;
+        }
+        if(sr == 0 && gap_sectors > 16) {
+          /* Last 16 sectors of THIS gap, clamped to the gap:
+           * start+size ends exactly at gap_hi, never spilling
+           * into the following partition. */
+          uint64_t tail_start = gap_hi - 15;
+          int      sr2        = scan_sample_nonzero(fd, tail_start, 8192);
+
+          if(sr2 > 0) {
+            nonzero = 1;
+          } else if(sr2 < 0) {
+            d->leftover_unknown = 1;
+          }
         }
         if(nonzero) {
           char        where[64];

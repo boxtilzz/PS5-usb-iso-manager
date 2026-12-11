@@ -258,7 +258,9 @@ function renderDrives() {
     (scan && scan.stalled ? "s" : "-") + "|" + drives.map(function (d) {
       return d.path + ":" + d.size + ":" + d.sector + ":" +
         (d.protected ? 1 : 0) + (d.accessible ? 1 : 0) + ":" +
-        (d.diagnosis_label || "") + ":" + (d.mounts || []).join(",");
+        (d.diagnosis_label || "") + ":" + (d.mounts || []).join(",") + ":" +
+        (d.leftover_regions || 0) + (d.leftover_unknown ? 1 : 0) + ":" +
+        (d.leftover_desc || "");
     }).join("|");
   var ae = document.activeElement;
   var focusKey = ae && ae._rowkey ? ae._rowkey : null;
@@ -311,6 +313,10 @@ function renderDrives() {
         ? "<br>⚠ Leftover data outside partitions: " +
           esc(d.leftover_desc || "") +
           " — use Clean Recovery / Sanitize to clear it"
+        : "") +
+      (d.leftover_unknown
+        ? "<br>⚠ Leftover-data check incomplete (a region could not " +
+          "be read) — treat as unknown, not verified clean"
         : "") +
       "</div>";
 

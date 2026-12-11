@@ -579,8 +579,9 @@ drives_json(sbuf_t *b) {
     sbuf_puts(b, ",\"next_action\":");
     sbuf_json_string(b, d->diag_action);
     sbuf_printf(b, ",\"leftover_regions\":%d,\"leftover_checked\":%s,"
-                   "\"leftover_desc\":",
-                d->leftover_regions, d->leftover_checked ? "true" : "false");
+                   "\"leftover_unknown\":%s,\"leftover_desc\":",
+                d->leftover_regions, d->leftover_checked ? "true" : "false",
+                d->leftover_unknown ? "true" : "false");
     sbuf_json_string(b, d->leftover_desc);
     sbuf_puts(b, ",\"mounts\":[");
     for(int m = 0; m < d->mount_count; m++) {

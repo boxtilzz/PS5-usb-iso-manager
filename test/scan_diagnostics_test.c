@@ -236,6 +236,92 @@ find_drive(drive_info_t *drives, int n, const char *name) {
   return NULL;
 }
 
+/* Valid GPT whose backup header sits mid-disk (a copied GPT, as
+ * after a raw image copy): the tail beyond the backup header is
+ * not covered by any structure and must be sampled. */
+static int
+build_gpt_alt_middle(const char *path, uint64_t size) {
+  const uint64_t sectors = size / 512;
+  const uint64_t last    = sectors - 1;
+  const uint64_t alt     = sectors / 2;
+  unsigned char  entries[128 * 128];
+  unsigned char  hdr[512];
+  uint32_t       entries_crc;
+  int            fd;
+
+  if(size < 512 || size % 512 || sectors < 200) {
+    return -1;
+  }
+  if(make_file(path, size) != 0) {
+    return -1;
+  }
+  fd = open(path, O_RDWR);
+  if(fd < 0) {
+    return -1;
+  }
+  memset(entries, 0, sizeof(entries));
+  entries_crc = crc32_buf(entries, sizeof(entries));
+  if(pwrite_all(fd, entries, sizeof(entries), 2 * 512) != 0 ||
+     pwrite_all(fd, entries, sizeof(entries),
+                (off_t)(alt - 32) * 512) != 0) {
+    close(fd);
+    return -1;
+  }
+  gpt_header(hdr, 1, alt, 34, alt - 33, 2, entries_crc);
+  if(pwrite_all(fd, hdr, sizeof(hdr), 512) != 0) {
+    close(fd);
+    return -1;
+  }
+  gpt_header(hdr, alt, 1, 34, alt - 33, alt - 32, entries_crc);
+  if(pwrite_all(fd, hdr, sizeof(hdr), (off_t)alt * 512) != 0) {
+    close(fd);
+    return -1;
+  }
+  /* Marker in the uncovered tail, inside the last-16-sectors sample. */
+  if(pwrite_all(fd, "TAILMARK", 8, (off_t)(last - 5) * 512) != 0) {
+    close(fd);
+    return -1;
+  }
+  close(fd);
+  return 0;
+}
+
+/* GPT header with a valid CRC but absurd entry geometry
+ * (entry_size=8): must be rejected as corrupt geometry, never
+ * parsed field-by-field out of neighbouring entries. */
+static int
+build_gpt_tiny_entries(const char *path, uint64_t size) {
+  unsigned char entries[1024];
+  unsigned char hdr[512];
+  uint32_t      entries_crc;
+  int           fd;
+
+  if(make_file(path, size) != 0) {
+    return -1;
+  }
+  fd = open(path, O_RDWR);
+  if(fd < 0) {
+    return -1;
+  }
+  memset(entries, 0, sizeof(entries));
+  entries_crc = crc32_buf(entries, sizeof(entries));
+  if(pwrite_all(fd, entries, sizeof(entries), 2 * 512) != 0) {
+    close(fd);
+    return -1;
+  }
+  gpt_header(hdr, 1, size / 512 - 1, 34, size / 512 - 34, 2, entries_crc);
+  wr32le(hdr + 84, 8); /* entry_size = 8: below the 56-byte field floor */
+  wr32le(hdr + 16, 0);
+  wr32le(hdr + 16, crc32_buf(hdr, 92));
+  if(pwrite_all(fd, hdr, sizeof(hdr), 512) != 0) {
+    close(fd);
+    return -1;
+  }
+  close(fd);
+  return 0;
+}
+
+
 static void
 test_read_only_scan_and_typed_states(void) {
   drive_info_t drives[ETCHER_MAX_DRIVES];
@@ -270,7 +356,7 @@ test_read_only_scan_and_typed_states(void) {
   check(make_file(path, 8 * 1024 * 1024) == 0, "da5 fixture (mode 0444)");
   check(chmod(path, 0444) == 0, "da5 is read-only for normal open(O_RDWR)");
 
-  /* da6: valid GPT plus a marker in the unallocated gap (LBA 40). */
+/* da6: valid GPT plus a marker in the unallocated gap (LBA 40). */
   dev_path("da6", path, sizeof(path));
   check(build_valid_gpt(path, 8 * 1024 * 1024) == 0,
         "da6 fixture (valid GPT + leftover marker)");
@@ -284,6 +370,16 @@ test_read_only_scan_and_typed_states(void) {
       close(fd);
     }
   }
+  /* da7: backup GPT mid-disk; marker in the uncovered tail. */
+  dev_path("da7", path, sizeof(path));
+  check(build_gpt_alt_middle(path, 8 * 1024 * 1024) == 0,
+        "da7 fixture (mid-disk backup GPT + tail marker)");
+
+  /* da8: valid CRC, absurd entry geometry (entry_size=8). */
+  dev_path("da8", path, sizeof(path));
+  check(build_gpt_tiny_entries(path, 8 * 1024 * 1024) == 0,
+        "da8 fixture (undersized GPT entry geometry)");
+
   dev_path("da5", path, sizeof(path));
   da5_hash = file_hash(path);
 
@@ -344,6 +440,25 @@ test_read_only_scan_and_typed_states(void) {
           "marker in gap: leftover data reported");
     check(d && strstr(d->leftover_desc, "LBA") != NULL,
           "leftover description names the region");
+  }
+
+  {
+    drive_info_t *d = find_drive(drives, n, "da7");
+    check(d && d->leftover_checked && d->leftover_regions >= 1 &&
+              !d->leftover_unknown,
+          "mid-disk backup GPT: tail beyond backup header sampled");
+  }
+
+  {
+    drive_info_t *d = find_drive(drives, n, "da8");
+    check(d && d->diag == DRIVE_DIAG_METADATA_CORRUPT,
+          "undersized entry geometry: metadata_corrupt, not parsed");
+  }
+
+  {
+    drive_info_t *d = find_drive(drives, n, "da4");
+    check(d && !d->leftover_unknown,
+          "clean GPT: leftover state is known-clean, not unknown");
   }
 
   {
