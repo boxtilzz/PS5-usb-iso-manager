@@ -32,46 +32,81 @@
 /* low level io                                                        */
 /* ------------------------------------------------------------------ */
 
+/* One whole-buffer write attempt sequence: restart the chunk up to
+ * three times on EIO/EAGAIN/EBUSY (the FreeBSD da driver already
+ * retries each SCSI command, but a USB bridge can still surface a
+ * single failed command; rewriting identical bytes is idempotent).
+ * errno from the final failure is preserved for the caller. */
 static int
 write_at_fd(int fd, uint64_t off, const void *buf, size_t len) {
-  const unsigned char *p = buf;
+  for(int attempt = 0;; attempt++) {
+    const unsigned char *p     = buf;
+    size_t               left  = len;
+    int                  saved = 0;
 
-  if(lseek(fd, (off_t)off, SEEK_SET) < 0) {
-    return -1;
-  }
-  while(len) {
-    ssize_t n = write(fd, p, len);
-    if(n < 0 && errno == EINTR) {
+    if(lseek(fd, (off_t)off, SEEK_SET) < 0) {
+      saved = errno ? errno : EIO;
+    } else {
+      while(left) {
+        ssize_t n = write(fd, p, left);
+
+        if(n < 0 && errno == EINTR) {
+          continue;
+        }
+        if(n <= 0) {
+          saved = errno ? errno : EIO;
+          break;
+        }
+        p += n;
+        left -= (size_t)n;
+      }
+      if(!left) {
+        return 0;
+      }
+    }
+    if((saved == EIO || saved == EAGAIN || saved == EBUSY) && attempt < 2) {
+      sleep_ms(100u * (unsigned)(attempt + 1));
       continue;
     }
-    if(n <= 0) {
-      return -1;
-    }
-    p += n;
-    len -= (size_t)n;
+    errno = saved;
+    return -1;
   }
-  return 0;
 }
 
 static int
 read_at_fd(int fd, uint64_t off, void *buf, size_t len) {
-  unsigned char *p = buf;
+  for(int attempt = 0;; attempt++) {
+    unsigned char *p     = buf;
+    size_t         left  = len;
+    int            saved = 0;
 
-  if(lseek(fd, (off_t)off, SEEK_SET) < 0) {
-    return -1;
-  }
-  while(len) {
-    ssize_t n = read(fd, p, len);
-    if(n < 0 && errno == EINTR) {
+    if(lseek(fd, (off_t)off, SEEK_SET) < 0) {
+      saved = errno ? errno : EIO;
+    } else {
+      while(left) {
+        ssize_t n = read(fd, p, left);
+
+        if(n < 0 && errno == EINTR) {
+          continue;
+        }
+        if(n <= 0) {
+          saved = errno ? errno : EIO;
+          break;
+        }
+        p += n;
+        left -= (size_t)n;
+      }
+      if(!left) {
+        return 0;
+      }
+    }
+    if((saved == EIO || saved == EAGAIN || saved == EBUSY) && attempt < 2) {
+      sleep_ms(100u * (unsigned)(attempt + 1));
       continue;
     }
-    if(n <= 0) {
-      return -1;
-    }
-    p += n;
-    len -= (size_t)n;
+    errno = saved;
+    return -1;
   }
-  return 0;
 }
 
 static uint64_t
@@ -1997,23 +2032,32 @@ reset_new_disk_guid(uint64_t seed, const unsigned char old_primary[16],
   }
 }
 
-/* Both source-less erase jobs wipe the complete pinned target. */
+/* Zero [0, end) of the pinned target.  Returns 0 on success, -1 on
+ * cancellation (job state already set), or -2 on a write failure
+ * with *fail_off set to the chunk offset that failed and
+ * *fail_errno to its errno (job error NOT set: the caller decides
+ * whether the failure is salvageable or fatal). */
 static int
-zero_target(flash_job_t *j, int devfd, unsigned char *zero) {
+zero_range(flash_job_t *j, int devfd, unsigned char *zero, uint64_t end,
+           uint64_t *fail_off, int *fail_errno) {
   set_state(j, FJ_FILLING, "Erasing drive", "Zeroing every addressable sector");
   memset(zero, 0, IO_CHUNK);
-  for(uint64_t off = 0; off < j->device_size;) {
+  for(uint64_t off = 0; off < end;) {
     if(check_cancel(j)) {
       set_state(j, FJ_CANCELLED, "Cancelled", "USB erase cancelled");
       return -1;
     }
-    size_t count = j->device_size - off > IO_CHUNK
-                     ? IO_CHUNK : (size_t)(j->device_size - off);
+    size_t count = end - off > IO_CHUNK ? IO_CHUNK : (size_t)(end - off);
+
     note_target_write_attempt(j);
     if(write_at_fd(devfd, off, zero, count) != 0) {
-      set_error(j, "USB erase write failed at +%llu: %s",
-                (unsigned long long)off, strerror(errno));
-      return -1;
+      if(fail_off) {
+        *fail_off = off;
+      }
+      if(fail_errno) {
+        *fail_errno = errno ? errno : EIO;
+      }
+      return -2;
     }
     off += count;
     tick(j, count);
@@ -2021,103 +2065,208 @@ zero_target(flash_job_t *j, int devfd, unsigned char *zero) {
   return 0;
 }
 
+/* Both source-less erase jobs wipe the complete pinned target. */
+static int
+zero_target(flash_job_t *j, int devfd, unsigned char *zero) {
+  uint64_t fail_off = 0;
+  int      fail_errno = EIO;
+  int      rc         = zero_range(j, devfd, zero, j->device_size, &fail_off,
+                                   &fail_errno);
+
+  if(rc == -2) {
+    set_error(j, "USB erase write failed at +%llu: %s",
+              (unsigned long long)fail_off, strerror(fail_errno));
+    return -1;
+  }
+  return rc;
+}
+
 static int
 restore_cancelled(void *ctx) {
   return check_cancel(ctx);
 }
 
+/* Can formatting end at `cand` (the start of the chunk/sector that
+ * just failed)?  Only when a valid empty FAT32 layout fits entirely
+ * before it: the boot/FAT/root metadata region must be on healthy
+ * sectors, which the completed zero writes before `cand` plus the
+ * read-back below have already proven writable and readable. */
+static int
+restore_salvage_candidate(uint64_t fail_off, uint64_t usable) {
+  fat32_t probe;
+  char    err[128];
+  uint64_t cand = fail_off & ~(uint64_t)511;
+
+  if(!cand || cand >= usable) {
+    return 0;
+  }
+  if(fat32_compute_empty_layout(cand / 512, "USB", &probe, err,
+                                sizeof(err)) != 0) {
+    return 0;
+  }
+  return probe.fs_end_off <= cand;
+}
+
 static void
 restore_worker(flash_job_t *j, int devfd) {
-  fat32_t layout;
   unsigned char sig[4];
   unsigned char *zero = malloc(IO_CHUNK);
   unsigned char *readback = malloc(IO_CHUNK);
   uint64_t size = j->device_size;
-  uint64_t sectors = size / 512;
+  uint64_t usable = size;
   char err[256];
+  int  salvaged = 0;
   fat32_io_t io = { .cancelled = restore_cancelled, .cancel_ctx = j };
 
   if(!zero || !readback) {
     set_error(j, "out of memory before restoring FAT32");
     goto out;
   }
-  if(fat32_compute_empty_layout(sectors, "USB", &layout, err, sizeof(err)) != 0) {
-    set_error(j, "%s", err);
-    goto out;
-  }
-  if(reset_csprng(sig, sizeof(sig)) != 0 ||
-     reset_csprng(layout.volume_serial, sizeof(layout.volume_serial)) != 0) {
+  if(reset_csprng(sig, sizeof(sig)) != 0) {
     set_error(j, "could not generate fresh FAT32 volume and MBR identifiers");
     goto out;
   }
 
-  uint64_t metadata = 512 + layout.fs_end_off - layout.part_start_lba * 512;
-  pthread_mutex_lock(&j->lock);
-  j->fill_start = 0;
-  j->fill_end = size;
-  pthread_mutex_unlock(&j->lock);
-  set_total(j, 2 * size + 2 * metadata);
-  if(zero_target(j, devfd, zero) != 0) {
-    goto out;
-  }
-  if(fsync(devfd) != 0) {
-    set_error(j, "could not flush the USB erase: %s", strerror(errno));
-    goto out;
-  }
+  /* One salvage retry: if the erase or its read-back hits a bad
+   * sector beyond the FAT32 metadata region, format only the
+   * healthy region before it instead of aborting the whole
+   * recovery.  A failure inside the metadata region, or a second
+   * failure on the salvaged region, aborts exactly as before. */
+  for(int attempt = 0; attempt < 2; attempt++) {
+    fat32_t  layout;
+    uint64_t sectors = usable / 512;
+    uint64_t metadata;
+    uint64_t fail_off   = 0;
+    int      fail_errno = EIO;
+    uint64_t salvage_at = 0;
+    int      zrc;
 
-  set_state(j, FJ_VERIFYING, "Checking erase", "Reading every erased sector");
-  for(uint64_t off = 0; off < size;) {
-    if(check_cancel(j)) {
-      set_state(j, FJ_CANCELLED, "Cancelled", "USB erase check cancelled");
+    if(fat32_compute_empty_layout(sectors, "USB", &layout, err,
+                                  sizeof(err)) != 0) {
+      set_error(j, "%s", err);
       goto out;
     }
-    size_t count = size - off > IO_CHUNK ? IO_CHUNK : (size_t)(size - off);
-    if(read_at_fd(devfd, off, readback, count) != 0) {
-      set_error(j, "USB erase read-back failed at +%llu: %s",
-                (unsigned long long)off, strerror(errno));
+    if(reset_csprng(layout.volume_serial,
+                    sizeof(layout.volume_serial)) != 0) {
+      set_error(j, "could not generate fresh FAT32 volume and MBR identifiers");
       goto out;
     }
-    if(memcmp(zero, readback, count) != 0) {
-      set_error(j, "USB erase read-back mismatch in range starting at +%llu",
-                (unsigned long long)off);
+    metadata = 512 + layout.fs_end_off - layout.part_start_lba * 512;
+    pthread_mutex_lock(&j->lock);
+    j->fill_start = 0;
+    j->fill_end   = usable;
+    j->done       = 0;
+    pthread_mutex_unlock(&j->lock);
+    set_total(j, 2 * usable + 2 * metadata);
+
+    zrc = zero_range(j, devfd, zero, usable, &fail_off, &fail_errno);
+    if(zrc == -1) {
+      goto out; /* cancelled; state already set */
+    }
+    if(zrc == -2) {
+      if(attempt == 0 &&
+         restore_salvage_candidate(fail_off, usable)) {
+        salvage_at = fail_off & ~(uint64_t)511;
+      } else {
+        set_error(j, "USB erase write failed at +%llu: %s",
+                  (unsigned long long)fail_off, strerror(fail_errno));
+        goto out;
+      }
+    } else {
+      if(fsync(devfd) != 0) {
+        set_error(j, "could not flush the USB erase: %s", strerror(errno));
+        goto out;
+      }
+
+      set_state(j, FJ_VERIFYING, "Checking erase", "Reading every erased sector");
+      for(uint64_t off = 0; off < usable;) {
+        if(check_cancel(j)) {
+          set_state(j, FJ_CANCELLED, "Cancelled", "USB erase check cancelled");
+          goto out;
+        }
+        size_t count = usable - off > IO_CHUNK ? IO_CHUNK : (size_t)(usable - off);
+
+        if(read_at_fd(devfd, off, readback, count) != 0) {
+          int e = errno;
+
+          if(attempt == 0 &&
+             restore_salvage_candidate(off, usable)) {
+            salvage_at = off & ~(uint64_t)511;
+            break;
+          }
+          set_error(j, "USB erase read-back failed at +%llu: %s",
+                    (unsigned long long)off, strerror(e));
+          goto out;
+        }
+        if(memcmp(zero, readback, count) != 0) {
+          if(attempt == 0 &&
+             restore_salvage_candidate(off, usable)) {
+            salvage_at = off & ~(uint64_t)511;
+            break;
+          }
+          set_error(j, "USB erase read-back mismatch in range starting at +%llu",
+                    (unsigned long long)off);
+          goto out;
+        }
+        off += count;
+        tick(j, count);
+      }
+    }
+
+    if(salvage_at) {
+      usable   = salvage_at;
+      salvaged = 1;
+      note_add(j,
+               "bad sector at +%llu: formatting only the healthy %llu "
+               "bytes before it; the rest of the stick is left unused",
+               (unsigned long long)salvage_at,
+               (unsigned long long)usable);
+      set_state(j, FJ_PREPARING, "Preparing",
+                "Salvaging the healthy region before the bad sector");
+      continue;
+    }
+
+    set_state(j, FJ_WRITING, "Creating FAT32", "Writing a single empty FAT32 volume");
+    int rc = fat32_build_empty(devfd, &layout, &io, err, sizeof(err));
+
+    if(rc == 1 || check_cancel(j)) {
+      set_state(j, FJ_CANCELLED, "Cancelled", "FAT32 formatting cancelled");
       goto out;
     }
-    off += count;
-    tick(j, count);
-  }
+    if(rc != 0 || fat32_write_mbr(devfd, &layout, sig, 0, sectors,
+                                  err, sizeof(err)) != 0) {
+      set_error(j, "%s", err);
+      goto out;
+    }
+    if(fsync(devfd) != 0) {
+      set_error(j, "could not flush the FAT32 volume: %s", strerror(errno));
+      goto out;
+    }
+    tick(j, metadata);
 
-  set_state(j, FJ_WRITING, "Creating FAT32", "Writing a single empty FAT32 volume");
-  int rc = fat32_build_empty(devfd, &layout, &io, err, sizeof(err));
-  if(rc == 1 || check_cancel(j)) {
-    set_state(j, FJ_CANCELLED, "Cancelled", "FAT32 formatting cancelled");
+    set_state(j, FJ_VERIFYING, "Checking FAT32", "Verifying the new partition and filesystem");
+    rc = fat32_verify_empty(devfd, &layout, &io, err, sizeof(err));
+    if(rc == 1 || check_cancel(j)) {
+      set_state(j, FJ_CANCELLED, "Cancelled", "FAT32 verification cancelled");
+      goto out;
+    }
+    if(rc != 0 || fat32_verify_mbr(devfd, &layout, sig, 0, sectors,
+                                   err, sizeof(err)) != 0) {
+      set_error(j, "%s", err);
+      goto out;
+    }
+    tick(j, metadata);
+    note_add(j, "Verified every sector erased before formatting.");
+    note_add(j, "Verified one empty FAT32 partition and both FAT copies.");
+    if(salvaged) {
+      note_add(j,
+               "Formatted only the healthy %llu bytes before the bad "
+               "sector; the remainder of the stick was not used.",
+               (unsigned long long)usable);
+    }
+    set_state(j, FJ_DONE, "Done", "USB erased and FAT32 volume verified.");
     goto out;
   }
-  if(rc != 0 || fat32_write_mbr(devfd, &layout, sig, 0, sectors,
-                               err, sizeof(err)) != 0) {
-    set_error(j, "%s", err);
-    goto out;
-  }
-  if(fsync(devfd) != 0) {
-    set_error(j, "could not flush the FAT32 volume: %s", strerror(errno));
-    goto out;
-  }
-  tick(j, metadata);
-
-  set_state(j, FJ_VERIFYING, "Checking FAT32", "Verifying the new partition and filesystem");
-  rc = fat32_verify_empty(devfd, &layout, &io, err, sizeof(err));
-  if(rc == 1 || check_cancel(j)) {
-    set_state(j, FJ_CANCELLED, "Cancelled", "FAT32 verification cancelled");
-    goto out;
-  }
-  if(rc != 0 || fat32_verify_mbr(devfd, &layout, sig, 0, sectors,
-                                err, sizeof(err)) != 0) {
-    set_error(j, "%s", err);
-    goto out;
-  }
-  tick(j, metadata);
-  note_add(j, "Verified every sector erased before formatting.");
-  note_add(j, "Verified one empty FAT32 partition and both FAT copies.");
-  set_state(j, FJ_DONE, "Done", "USB erased and FAT32 volume verified.");
 
 out:
   free(zero);
@@ -2313,6 +2462,59 @@ reset_worker(flash_job_t *j, int devfd) {
    * Flags such as fill_random/overwrite_all/verify from the request do
    * not narrow this: a reset always covers the whole device. */
   set_total(j, size + RESET_GPT_REBUILD_BYTES + size);
+
+  /* Fail fast on the sectors an empty GPT cannot do without: the
+   * protective MBR, the primary header/entries, and the backup
+   * entries/header at the very end of the device.  A bad sector in
+   * the backup structures would otherwise only surface after the
+   * whole-device erase below - potentially hours of writes later.
+   * These probe writes are zeroes the erase pass writes anyway;
+   * nothing outside the confirmed erase scope is touched. */
+  {
+    const uint64_t probe_off[] = {0, 512, backup_entries_lba * 512,
+                                  last_lba * 512};
+    const size_t   nprobe      = sizeof(probe_off) / sizeof(probe_off[0]);
+    int            failed      = 0;
+
+    for(size_t i = 0; i < nprobe && !failed; i++) {
+      if(check_cancel(j)) {
+        set_state(j, FJ_CANCELLED, "Cancelled",
+                  "Cancelled during reset - drive state is undefined");
+        goto out;
+      }
+      memset(buf, 0, 512);
+      note_target_write_attempt(j);
+      if(write_at_fd(devfd, probe_off[i], buf, 512) != 0) {
+        set_error(j,
+                  "reset cannot proceed: critical sector at +%llu is "
+                  "not writable (errno %d) - aborting before the erase",
+                  (unsigned long long)probe_off[i], errno);
+        failed = 1;
+      }
+    }
+    if(failed) {
+      goto out;
+    }
+    if(fsync(devfd) != 0) {
+      set_error(j, "reset critical-sector probe flush failed (errno %d)",
+                errno);
+      goto out;
+    }
+    for(size_t i = 0; i < nprobe && !failed; i++) {
+      memset(buf, 0, 512);
+      if(read_at_fd(devfd, probe_off[i], dev, 512) != 0 ||
+         memcmp(dev, buf, 512) != 0) {
+        set_error(j,
+                  "reset cannot proceed: critical sector at +%llu did "
+                  "not retain written data - aborting before the erase",
+                  (unsigned long long)probe_off[i]);
+        failed = 1;
+      }
+    }
+    if(failed) {
+      goto out;
+    }
+  }
 
   if(zero_target(j, devfd, buf) != 0) {
     goto out;

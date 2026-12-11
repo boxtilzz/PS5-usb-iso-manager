@@ -59,52 +59,86 @@ static void wr16le(unsigned char *p, uint16_t v) {
 
 static int
 write_at(int fd, uint64_t off, const void *buf, size_t len) {
-  const unsigned char *p = buf;
-
   if(!sector_aligned(off, len)) {
     errno = EINVAL;
     return -1;
   }
-  if(lseek(fd, (off_t)off, SEEK_SET) < 0) {
-    return -1;
-  }
-  while(len) {
-    ssize_t n = write(fd, p, len);
-    if(n < 0 && errno == EINTR) {
+  /* Restart the whole buffer up to three times on EIO/EAGAIN/EBUSY:
+   * rewriting identical bytes is idempotent, and a single failed
+   * command from a flaky USB bridge should not abort a format whose
+   * later verify pass would catch a genuinely bad sector anyway. */
+  for(int attempt = 0;; attempt++) {
+    const unsigned char *p     = buf;
+    size_t               left  = len;
+    int                  saved = 0;
+
+    if(lseek(fd, (off_t)off, SEEK_SET) < 0) {
+      saved = errno ? errno : EIO;
+    } else {
+      while(left) {
+        ssize_t n = write(fd, p, left);
+
+        if(n < 0 && errno == EINTR) {
+          continue;
+        }
+        if(n <= 0) {
+          saved = errno ? errno : EIO;
+          break;
+        }
+        p += n;
+        left -= (size_t)n;
+      }
+      if(!left) {
+        return 0;
+      }
+    }
+    if((saved == EIO || saved == EAGAIN || saved == EBUSY) && attempt < 2) {
+      usleep(100000u * (unsigned)(attempt + 1));
       continue;
     }
-    if(n <= 0) {
-      return -1;
-    }
-    p += n;
-    len -= (size_t)n;
+    errno = saved;
+    return -1;
   }
-  return 0;
 }
 
 static int
 read_at(int fd, uint64_t off, void *buf, size_t len) {
-  unsigned char *p = buf;
-
   if(!sector_aligned(off, len)) {
     errno = EINVAL;
     return -1;
   }
-  if(lseek(fd, (off_t)off, SEEK_SET) < 0) {
-    return -1;
-  }
-  while(len) {
-    ssize_t n = read(fd, p, len);
-    if(n < 0 && errno == EINTR) {
+  for(int attempt = 0;; attempt++) {
+    unsigned char *p     = buf;
+    size_t         left  = len;
+    int            saved = 0;
+
+    if(lseek(fd, (off_t)off, SEEK_SET) < 0) {
+      saved = errno ? errno : EIO;
+    } else {
+      while(left) {
+        ssize_t n = read(fd, p, left);
+
+        if(n < 0 && errno == EINTR) {
+          continue;
+        }
+        if(n <= 0) {
+          saved = errno ? errno : EIO;
+          break;
+        }
+        p += n;
+        left -= (size_t)n;
+      }
+      if(!left) {
+        return 0;
+      }
+    }
+    if((saved == EIO || saved == EAGAIN || saved == EBUSY) && attempt < 2) {
+      usleep(100000u * (unsigned)(attempt + 1));
       continue;
     }
-    if(n <= 0) {
-      return -1;
-    }
-    p += n;
-    len -= (size_t)n;
+    errno = saved;
+    return -1;
   }
-  return 0;
 }
 
 /* ------------------------------------------------------------------ */

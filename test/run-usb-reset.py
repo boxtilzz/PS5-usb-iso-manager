@@ -804,6 +804,92 @@ def main():
             check("independent fsck.fat accepts the restored filesystem",
                   result.returncode == 0, result.stdout + result.stderr)
 
+        print("=== restore salvage: bad sector beyond metadata ===")
+        base1 = API_BASE
+        da7 = dev_dir / "da7"
+        with da7.open("wb") as target:
+            for _ in range(48):
+                target.write(b"\xa7" * (1024 * 1024))
+        bad_start = 40 * 1024 * 1024
+        bad_end = 41 * 1024 * 1024
+        cc = shutil.which("cc") or shutil.which("gcc")
+        check("cc available for fault-injection preload", cc is not None)
+        so_path = sb / "badsector.so"
+        subprocess.run(
+            [cc, "-O1", "-shared", "-fPIC", "-o", str(so_path),
+             str(ROOT / "test/badsector_preload.c"), "-ldl"],
+            check=True, capture_output=True, timeout=60)
+        port2 = free_port()
+        API_BASE = "http://127.0.0.1:%d" % port2
+        env2 = dict(env)
+        env2["LD_PRELOAD"] = str(so_path)
+        env2["BADSECTOR_TARGET"] = str(da7)
+        env2["BADSECTOR_START"] = str(bad_start)
+        env2["BADSECTOR_END"] = str(bad_end)
+        server2_log = open(sb / "server2.log", "wb")
+        proc2 = subprocess.Popen(
+            [str(BIN), "--bind", "localhost", "--port", str(port2),
+             "--key", KEY],
+            env=env2, cwd=str(sb), stdout=server2_log,
+            stderr=subprocess.STDOUT)
+        try:
+            ready = False
+            deadline = time.time() + 10
+            while time.time() < deadline and proc2.poll() is None:
+                code, _js, _raw = api("GET", "/api/status", timeout=5)
+                if code == 200:
+                    ready = True
+                    break
+                time.sleep(0.05)
+            check("fault-injection server starts", ready,
+                  "exit=%s" % proc2.poll())
+            if not ready:
+                raise AbortSuite()
+            code, js, raw, token = preview_token(
+                "/api/restore/preview", {"device": str(da7)})
+            check("salvage target preview accepted",
+                  code == 200 and bool(token), raw[:400])
+            if code != 200 or not token:
+                raise AbortSuite()
+            code, js, raw = api("POST", "/api/restore", body={
+                "token": token, "confirm": "FORMAT da7"})
+            check("salvage restore -> 202", code == 202, raw[:400])
+            if code != 202:
+                raise AbortSuite()
+            job = wait_job()
+            check("restore salvages the healthy region before the "
+                  "bad sector and completes",
+                  job.get("state") == "done" and job.get("mode") == "restore"
+                  and any("bad sector" in note
+                          for note in job.get("notes", [])),
+                  repr(job))
+            salvaged = da7.read_bytes()
+            start, length = struct.unpack_from("<II", salvaged, 454)
+            check("salvaged partition ends exactly before the bad region",
+                  start == 2048 and length == bad_start // SECTOR - 2048,
+                  "start=%d length=%d" % (start, length))
+            check("bytes at/after the bad region were left untouched",
+                  salvaged[bad_start:] == b"\xa7" * (len(salvaged) - bad_start))
+            if fsck:
+                volume = sb / "salvaged-fat32.img"
+                volume.write_bytes(salvaged[start * SECTOR:bad_start])
+                result = subprocess.run([fsck, "-vn", str(volume)],
+                                        text=True, capture_output=True,
+                                        timeout=12)
+                check("independent fsck.fat accepts the salvaged volume",
+                      result.returncode == 0,
+                      result.stdout + result.stderr)
+        finally:
+            if proc2.poll() is None:
+                proc2.terminate()
+                try:
+                    proc2.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc2.kill()
+                    proc2.wait(timeout=5)
+            server2_log.close()
+            API_BASE = base1
+
         print("=== GPT geometry edge cases ===")
         for path, before in ((da2, too_small), (da4, unaligned)):
             # Bad geometry may now refuse at preview (reset_start
