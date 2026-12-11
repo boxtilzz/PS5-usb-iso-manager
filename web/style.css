@@ -377,3 +377,5 @@ main {
   gap: 10px;
   margin-top: 16px;
 }
+
+#drive-diff-detail{background:#14161a;border:1px solid #2a2e36;border-radius:8px;color:#e8e6e1;font-family:ui-monospace,Menlo,monospace;font-size:12px;line-height:1.5;padding:10px 12px;white-space:pre-wrap;word-break:break-all}

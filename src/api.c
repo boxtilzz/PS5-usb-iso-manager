@@ -101,6 +101,22 @@ static image_check_t g_img_check = {
  * differing sectors + first differing offset.  Raw comparison: a
  * stick flashed with changed IDs legitimately differs in the ID
  * sectors, which the diff report makes visible. */
+/* Per-sector diff detail for the compare inspector: which
+ * sectors differ, by how much, and a short byte preview at the
+ * first differing offset (image vs drive). */
+#define DRV_DIFF_MAX 512
+
+typedef struct {
+  uint64_t      lba;
+  uint64_t      offset; /* byte offset of this sector's start */
+  uint32_t      nbytes; /* compared bytes in this sector */
+  uint32_t      diff_bytes;
+  uint32_t      first_in_sector;
+  uint32_t      preview_len;
+  unsigned char img[16];
+  unsigned char drv[16];
+} drv_diff_sector_t;
+
 typedef struct {
   pthread_mutex_t lock;
   int             busy;
@@ -109,6 +125,8 @@ typedef struct {
   char            device[64];
   char            error[256];
   uint64_t        compared, total, diff_sectors;
+  drv_diff_sector_t diffs[DRV_DIFF_MAX];
+  uint32_t        diffs_stored;
   int64_t         first_diff; /* -1 until the first differing byte */
   uint64_t        src_dev, src_ino, dev_size;
   uint64_t        drv_dev, drv_fsdev, drv_ino;
@@ -855,6 +873,8 @@ drive_compare_task(void *unused) {
   unsigned char *dbuf = NULL;
   struct stat    st;
   uint64_t       dev_size = 0, total = 0, compared = 0, diff_sectors = 0;
+  drv_diff_sector_t local_diffs[DRV_DIFF_MAX];
+  uint32_t        local_stored = 0;
   uint64_t       block = 1024 * 1024;
   platform_media_info_t dinfo;
   unsigned       sector    = 512;
@@ -901,6 +921,7 @@ drive_compare_task(void *unused) {
     goto out;
   }
   pthread_mutex_lock(&g_drv_check.lock);
+  g_drv_check.diffs_stored  = 0;
   g_drv_check.total         = total;
   g_drv_check.dev_size      = dev_size;
   g_drv_check.sector        = sector;
@@ -944,14 +965,34 @@ drive_compare_task(void *unused) {
       size_t n = slen - off > sector ? sector : slen - off;
 
       if(memcmp(sbuf + off, dbuf + off, n) != 0) {
-        diff_sectors++;
-        if(first_diff < 0) {
-          size_t k = 0;
+        size_t k = 0;
 
-          while(k < n && sbuf[off + k] == dbuf[off + k]) {
-            k++;
-          }
+        diff_sectors++;
+        while(k < n && sbuf[off + k] == dbuf[off + k]) {
+          k++;
+        }
+        if(first_diff < 0) {
           first_diff = (int64_t)(compared + off + k);
+        }
+        if(local_stored < DRV_DIFF_MAX) {
+          drv_diff_sector_t *ds = &local_diffs[local_stored];
+          uint32_t          db  = 0;
+
+          for(size_t j = 0; j < n; j++) {
+            if(sbuf[off + j] != dbuf[off + j]) {
+              db++;
+            }
+          }
+          memset(ds, 0, sizeof(*ds));
+          ds->lba              = (compared + off) / sector;
+          ds->offset           = compared + off;
+          ds->nbytes           = (uint32_t)n;
+          ds->diff_bytes       = db;
+          ds->first_in_sector  = (uint32_t)k;
+          ds->preview_len      = (uint32_t)((n - k) < 16 ? (n - k) : 16);
+          memcpy(ds->img, sbuf + off + k, ds->preview_len);
+          memcpy(ds->drv, dbuf + off + k, ds->preview_len);
+          local_stored++;
         }
       }
     }
@@ -960,6 +1001,11 @@ drive_compare_task(void *unused) {
     g_drv_check.compared     = compared;
     g_drv_check.diff_sectors = diff_sectors;
     g_drv_check.first_diff   = first_diff;
+    if(local_stored > 0) {
+      memcpy(g_drv_check.diffs, local_diffs,
+             local_stored * sizeof(local_diffs[0]));
+      g_drv_check.diffs_stored = local_stored;
+    }
     pthread_mutex_unlock(&g_drv_check.lock);
   }
 
@@ -1073,6 +1119,8 @@ drive_check_json(sbuf_t *b) {
   int64_t first_diff, src_mtime_sec;
   long     src_mtime_nsec;
   unsigned sector;
+  drv_diff_sector_t diffs_snap[DRV_DIFF_MAX];
+  uint32_t diffs_count = 0;
 
   pthread_mutex_lock(&g_drv_check.lock);
   busy = g_drv_check.busy;
@@ -1093,6 +1141,18 @@ drive_check_json(sbuf_t *b) {
   snprintf(source, sizeof(source), "%s", g_drv_check.source);
   snprintf(device, sizeof(device), "%s", g_drv_check.device);
   snprintf(error, sizeof(error), "%s", g_drv_check.error);
+  {
+    uint32_t want = g_drv_check.diffs_stored;
+
+    if(want > DRV_DIFF_MAX) {
+      want = DRV_DIFF_MAX;
+    }
+    diffs_count = want;
+    if(want > 0) {
+      memcpy(diffs_snap, g_drv_check.diffs,
+             want * sizeof(diffs_snap[0]));
+    }
+  }
   pthread_mutex_unlock(&g_drv_check.lock);
 
   sbuf_printf(b, "{\"state\":%d,\"busy\":%s,\"compared\":%llu,\"total\":%llu,"
@@ -1114,7 +1174,34 @@ drive_check_json(sbuf_t *b) {
   sbuf_json_string(b, device);
   sbuf_puts(b, ",\"error\":");
   sbuf_json_string(b, error);
-  sbuf_putc(b, '}');
+  sbuf_printf(b, ",\"diff_sectors_stored\":%u,\"diffs\":[",
+              diffs_count);
+  for(uint32_t i = 0; i < diffs_count; i++) {
+    const drv_diff_sector_t *ds = &diffs_snap[i];
+    char                     imghex[33], drvhex[33];
+    static const char        hexd[] = "0123456789abcdef";
+
+    for(uint32_t j = 0; j < 16; j++) {
+      unsigned char ib = j < ds->preview_len ? ds->img[j] : 0;
+      unsigned char db = j < ds->preview_len ? ds->drv[j] : 0;
+
+      imghex[j * 2] = hexd[ib >> 4];
+      imghex[j * 2 + 1] = hexd[ib & 15];
+      drvhex[j * 2] = hexd[db >> 4];
+      drvhex[j * 2 + 1] = hexd[db & 15];
+    }
+    imghex[32] = '\0';
+    drvhex[32] = '\0';
+    sbuf_printf(b, "%s{\"lba\":%llu,\"offset\":%llu,\"nbytes\":%u,"
+                   "\"diff_bytes\":%u,\"first\":%u,"
+                   "\"preview_len\":%u,\"img\":\"%s\",\"drv\":\"%s\"}",
+                i ? "," : "",
+                (unsigned long long)ds->lba,
+                (unsigned long long)ds->offset, ds->nbytes,
+                ds->diff_bytes, ds->first_in_sector, ds->preview_len,
+                imghex, drvhex);
+  }
+  sbuf_puts(b, "]}");
 }
 
 static void

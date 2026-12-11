@@ -1216,6 +1216,35 @@ function renderImageCheck(st) {
   }
 }
 
+function renderDiffDetail(c) {
+  var el = $("drive-diff-detail");
+  var rows, more, i, d;
+
+  if (!el) return;
+  if (!c || c.state !== 3 || !c.diffs || !c.diffs.length) {
+    el.hidden = true;
+    el.textContent = "";
+    return;
+  }
+  rows = [];
+  for (i = 0; i < c.diffs.length && i < 64; i++) {
+    d = c.diffs[i];
+    rows.push("sector LBA " + d.lba + " (offset " + d.offset + "): " +
+      d.diff_bytes + "/" + d.nbytes + " bytes differ, first at +" +
+      d.first + "\n  image: " + d.img.slice(0, d.preview_len * 2) +
+      "\n  drive: " + d.drv.slice(0, d.preview_len * 2));
+  }
+  more = "";
+  if (c.diff_sectors > c.diffs.length) {
+    more = "\n… and " + (c.diff_sectors - c.diffs.length) +
+      " more differing sector(s) (first " + c.diffs.length +
+      " recorded)";
+  }
+  el.textContent = "Differing sectors (image vs drive, hex preview " +
+    "from first differing byte):\n" + rows.join("\n") + more;
+  el.hidden = false;
+}
+
 function renderDriveCheck(st) {
   var c = st.drive_check;
   var el, img, drv, mine;
@@ -1236,25 +1265,30 @@ function renderDriveCheck(st) {
   if (!mine) {
     el.className = "hint";
     el.textContent = c.busy ? "Comparing another drive/image…" : "";
+    renderDiffDetail(null);
     return;
   }
   if (c.busy) {
     el.className = "hint";
     el.textContent = "Comparing image bytes on drive… " + fmtBytes(c.compared) +
       (c.total ? " / " + fmtBytes(c.total) : "");
+    renderDiffDetail(null);
   } else if (c.state === 2) {
     el.className = "hint";
     el.textContent = "Image bytes match the drive prefix exactly (" +
       fmtBytes(c.compared) +
       " compared; drive tail beyond the image was not checked).";
+    renderDiffDetail(null);
   } else if (c.state === 3) {
     el.className = "hint error";
     el.textContent = "Drive differs from image: " + c.diff_sectors +
       " sector(s) differ, first at byte " + c.first_diff +
       ". If IDs were changed when flashing, those sectors differ legitimately.";
+    renderDiffDetail(c);
   } else if (c.state === 4) {
     el.className = "hint error";
     el.textContent = c.error || "Comparison failed.";
+    renderDiffDetail(null);
   }
 }
 

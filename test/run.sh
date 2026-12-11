@@ -880,7 +880,19 @@ code, _ = api("POST", "/api/drive/compare",
 assert code == 202, code
 c = wait_check("drive_check")
 assert c["state"] == 3 and c["first_diff"] == 100000 and c["diff_sectors"] >= 1, c
-print("image check + drive compare verified")
+
+# Sector-level diff detail: LBA 195 (99840), 1 byte at +160, previews
+# bracket the flipped byte (image=orig, drive=orig^0xFF).
+assert c.get("diff_sectors_stored", 0) >= 1 and len(c.get("diffs", [])) >= 1, c
+d = c["diffs"][0]
+with open(src_path, "rb") as f:
+    f.seek(100000)
+    ibyte = f.read(1)[0]
+assert d["lba"] == 195 and d["offset"] == 99840, d
+assert d["diff_bytes"] == 1 and d["first"] == 160, d
+assert d["img"][:2] == format(ibyte, "02x"), d
+assert d["drv"][:2] == format(ibyte ^ 0xFF, "02x"), d
+print("image check + drive compare verified (incl. sector diff detail)")
 EOF
 [ $? -eq 0 ] && ok "SHA-only check and drive compare verified" || bad "SHA check / drive compare"
 
