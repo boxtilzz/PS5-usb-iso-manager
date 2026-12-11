@@ -387,6 +387,61 @@ verify_fill(flash_job_t *j, int devfd, uint64_t start, uint64_t end,
   return 0;
 }
 
+/* Fill only the given ranges with the same stream random_fill /
+ * verify_fill use over [start, end): the stream is generated for
+ * the whole range (identical chunk alignment and bytes) but only
+ * the range-sectors are written.  This avoids writing the image
+ * region twice when the fill surrounds an image that is written
+ * separately.  Partial sectors at range edges are aligned inward:
+ * bytes outside the ranges (image/patch content) are never touched. */
+static int
+random_fill_gaps(flash_job_t *j, int devfd, uint64_t start, uint64_t end,
+                 uint64_t seed, const fill_range_t *ranges, int nranges) {
+  uint64_t       state = seed;
+  uint64_t       sect  = j->device_sector ? j->device_sector : 512;
+  unsigned char *buf   = malloc(FILL_CHUNK);
+
+  if(!buf) {
+    set_error(j, "out of memory while erasing");
+    return -1;
+  }
+  if(!state) {
+    state = 0x2545F4914F6CDD1Dull;
+  }
+  for(uint64_t off = start; off < end;) {
+    if(check_cancel(j)) {
+      free(buf);
+      return 1;
+    }
+    uint64_t left  = end - off;
+    size_t   chunk = left > FILL_CHUNK ? FILL_CHUNK : (size_t)left;
+
+    fill_generate(&state, buf, chunk);
+    for(int r = 0; r < nranges; r++) {
+      uint64_t from = ranges[r].from > off ? ranges[r].from : off;
+      uint64_t to = ranges[r].to < off + chunk ? ranges[r].to : off + chunk;
+
+      from = (from + sect - 1) & ~(sect - 1);
+      to &= ~(sect - 1);
+      if(from >= to) {
+        continue;
+      }
+      note_target_write_attempt(j);
+      if(write_at_fd(devfd, from, buf + (size_t)(from - off),
+                     (size_t)(to - from)) != 0) {
+        set_error(j, "erase write failed at +%llu (errno %d)",
+                  (unsigned long long)from, errno);
+        free(buf);
+        return -1;
+      }
+    }
+    tick(j, chunk);
+    off += chunk;
+  }
+  free(buf);
+  return 0;
+}
+
 /* ------------------------------------------------------------------ */
 /* mount handling                                                      */
 /* ------------------------------------------------------------------ */
@@ -1340,21 +1395,6 @@ image_worker(flash_job_t *j, int imgfd, int devfd) {
     goto out;
   }
 
-  /* ---- erase leftover space ---- */
-  if(j->fill_end > j->fill_start) {
-    set_state(j, FJ_FILLING, "Erasing leftover space",
-              "Overwriting space outside the image with random data");
-    int rc = random_fill(j, devfd, j->fill_start, j->fill_end, j->fill_seed);
-    if(rc < 0) {
-      goto out;
-    }
-    if(rc == 1) {
-      set_state(j, FJ_CANCELLED, "Cancelled",
-                "Cancelled during erase - drive state is undefined");
-      goto out;
-    }
-  }
-
   /* ---- write image (patched) ---- */
   set_state(j, FJ_WRITING, "Writing image", "Writing image to drive");
   sha256_ctx_t wsc;
@@ -1403,6 +1443,28 @@ image_worker(flash_job_t *j, int imgfd, int devfd) {
     set_error(j, "source file changed while it was being written - "
                  "refusing to trust the result");
     goto out;
+  }
+
+  /* ---- erase leftover space ---- */
+  /* Done after the image write and only over the gaps outside it:
+   * the previous order filled the whole range first and then wrote
+   * the image over the prefix, double-writing every image byte.
+   * The fill stream (and therefore verify_fill's regeneration) is
+   * identical; seal patches below still overwrite their fill. */
+  if(ng > 0) {
+    set_state(j, FJ_FILLING, "Erasing leftover space",
+              "Overwriting space outside the image with random data");
+    int rc = random_fill_gaps(j, devfd, j->fill_start, j->fill_end,
+                              j->fill_seed, gaps, ng);
+
+    if(rc < 0) {
+      goto out;
+    }
+    if(rc == 1) {
+      set_state(j, FJ_CANCELLED, "Cancelled",
+                "Cancelled during erase - drive state is undefined");
+      goto out;
+    }
   }
 
   /* ---- out-of-image patches (relocated GPT backup, seal) ---- */
