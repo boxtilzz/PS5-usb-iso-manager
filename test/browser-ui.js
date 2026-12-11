@@ -193,8 +193,10 @@ async function main() {
     // Mutation guard: every id app.js dereferences must exist in the
     // real DOM (the VM fixtures synthesize missing elements).
     const missing = await ev(`[
-      'opt-sha','opt-dry','opt-sanitize','pc-recovery-preset','opt-uuid',
-      'opt-guid','btn-quickflash','btn-flash','btn-restore','btn-reset',
+      'opt-sha','opt-dry','opt-sanitize','pc-recovery-preset',
+      'opt-guid','opt-reserve-mb','opt-removefat','opt-grub',
+      'btn-grub-scan','grub-status','grub-entries','drive-diff-detail',
+      'btn-quickflash','btn-flash','btn-restore','btn-reset',
       'btn-inspect','btn-img-check','btn-compare',
       'img-check-status','drive-check-status',
       'm-expiry','m-cancel','m-go','m-input','modal'
