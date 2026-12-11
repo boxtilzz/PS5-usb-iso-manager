@@ -132,6 +132,24 @@ wait_idle(download_status_t *out) {
   fail("download worker never went idle");
 }
 
+/* Wait for THIS preset job to finish: mere idleness is not enough,
+ * because the previous job's terminal state is also idle and a
+ * fast worker can be missed between polls.  The preset+pin pair
+ * is unique per job, so require the snapshot to carry it. */
+static void
+wait_idle_preset(download_status_t *out, download_preset_t preset,
+                 const char *sha) {
+  for(int i = 0; i < 5000; i++) {
+    download_status(out);
+    if(!out->busy && out->preset == preset &&
+       !strcmp(out->expected_sha256, sha)) {
+      return;
+    }
+    usleep(2000);
+  }
+  fail("preset download worker never went idle");
+}
+
 static int
 wait_preset_check(download_preset_check_t *out) {
   for(int i = 0; i < 500; i++) {
@@ -247,7 +265,7 @@ main(void) {
   seen_url_set = 0;
   err[0] = '\0';
   expect(download_start_preset("bluefin-server", err, sizeof(err)) == 0, "server preset accepted");
-  wait_idle(&st);
+  wait_idle_preset(&st, DOWNLOAD_PRESET_BLUEFIN_SERVER, SERVER_SHA);
   expect(seen_url_set && !strcmp(seen_url, SERVER_URL), "worker fetched the immutable server URL");
   expect(!strcmp(st.state, "error") && !st.sha_checked &&
              st.preset == DOWNLOAD_PRESET_BLUEFIN_SERVER &&
@@ -264,7 +282,7 @@ main(void) {
   /* canned bytes vs the workstation pin: same fail-closed shape. */
   seen_url_set = 0;
   expect(download_start_preset("bluefin", err, sizeof(err)) == 0, "workstation preset accepted");
-  wait_idle(&st);
+  wait_idle_preset(&st, DOWNLOAD_PRESET_BLUEFIN, WORKSTATION_SHA);
   expect(seen_url_set && !strcmp(seen_url, WORKSTATION_URL) &&
              !strcmp(st.state, "error") && !st.sha_checked &&
              st.preset == DOWNLOAD_PRESET_BLUEFIN &&

@@ -980,6 +980,151 @@ print("sidecar auto-fill verified")
 EOF
 [ $? -eq 0 ] && ok "sidecar checksum auto-fill verified" || bad "sidecar checksum auto-fill"
 
+say "=== 6j. GRUB cmdline append on the FAT ESP (fits / refuses) ==="
+python3 - "$SB" <<'EOF'
+import os, struct, sys, zlib
+sb = sys.argv[1]
+# Minimal FAT32 volume (2048 sectors, spc=1) with /EFI/BOOT/GRUB.CFG.
+vol = bytearray(2048 * 512)
+spc, rsv, nfats = 1, 32, 2
+fat_secs = 1
+while True:
+    data_secs = 2048 - rsv - nfats * fat_secs
+    need = ((data_secs // spc + 2) * 4 + 511) // 512
+    if need <= fat_secs:
+        break
+    fat_secs = need
+bs = bytearray(512)
+bs[0:3] = b"\xeb\x58\x90"; bs[3:11] = b"MSWIN4.1"
+struct.pack_into("<H", bs, 11, 512); bs[13] = spc
+struct.pack_into("<H", bs, 14, rsv); bs[16] = nfats
+struct.pack_into("<H", bs, 24, 63); struct.pack_into("<H", bs, 26, 255)
+struct.pack_into("<I", bs, 32, 2048)
+struct.pack_into("<I", bs, 36, fat_secs)
+struct.pack_into("<I", bs, 44, 2)
+struct.pack_into("<H", bs, 48, 1); struct.pack_into("<H", bs, 50, 6)
+bs[66] = 0x80
+struct.pack_into("<I", bs, 67, 0x1234ABCD)
+bs[82:90] = b"FAT32   "
+bs[510] = 0x55; bs[511] = 0xAA
+vol[0:512] = bs; vol[6 * 512:7 * 512] = bs
+data_off = (rsv + nfats * fat_secs) * 512
+def coff(c):
+    return data_off + (c - 2) * spc * 512
+fat = bytearray(fat_secs * 512)
+def setfat(c, v):
+    struct.pack_into("<I", fat, c * 4, v)
+setfat(0, 0x0FFFFF8); setfat(1, 0x0FFFFFFF)
+for c in (2, 3, 4, 5):
+    setfat(c, 0x0FFFFFFF)
+vol[rsv * 512:rsv * 512 + fat_secs * 512] = fat
+vol[(rsv + fat_secs) * 512:(rsv + 2 * fat_secs) * 512] = fat
+def dirent(name11, attr, cluster, size):
+    e = bytearray(32); e[0:11] = name11; e[11] = attr
+    struct.pack_into("<H", e, 20, (cluster >> 16) & 0xFFFF)
+    struct.pack_into("<H", e, 26, cluster & 0xFFFF)
+    struct.pack_into("<I", e, 28, size)
+    return e
+vol[coff(2):coff(2) + 32] = dirent(b"EFI        ", 0x10, 3, 0)
+vol[coff(3):coff(3) + 32] = dirent(b"BOOT       ", 0x10, 4, 0)
+content = ("set timeout=5\n"
+           "menuentry 'Test' {\n"
+           "  linux /vmlinuz quiet splash\n"
+           "  initrd /initrd.img\n"
+           "}\n").encode()
+content += b"#" * max(0, 480 - len(content)) + b"\n"
+vol[coff(4):coff(4) + 32] = dirent(b"GRUB    CFG", 0x20, 5, len(content))
+vol[coff(5):coff(5) + len(content)] = content
+# GPT image: 8192 sectors, ESP partition at 2048..4095.
+img = bytearray(8192 * 512)
+img[2048 * 512:2048 * 512 + len(vol)] = vol
+img[446 + 4] = 0xEE
+struct.pack_into("<I", img, 446 + 8, 1)
+struct.pack_into("<I", img, 446 + 12, 8191)
+img[510] = 0x55; img[511] = 0xAA
+entries = bytearray(128 * 128)
+entries[0:16] = bytes([0x28,0x73,0x2A,0xC1,0x1F,0xF8,0xD2,0x11,
+                       0xBA,0x4B,0x00,0xA0,0xC9,0x3E,0xC9,0x3B])
+entries[16:32] = bytes(range(16))
+struct.pack_into("<Q", entries, 32, 2048)
+struct.pack_into("<Q", entries, 40, 4095)
+img[2 * 512:2 * 512 + len(entries)] = entries
+hdr = bytearray(512)
+hdr[0:8] = b"EFI PART"
+struct.pack_into("<I", hdr, 8, 0x00010000)
+struct.pack_into("<I", hdr, 12, 92)
+struct.pack_into("<Q", hdr, 24, 1)
+struct.pack_into("<Q", hdr, 32, 8191)
+struct.pack_into("<Q", hdr, 40, 34)
+struct.pack_into("<Q", hdr, 48, 8158)
+hdr[56:72] = bytes(range(16, 32))
+struct.pack_into("<Q", hdr, 72, 2)
+struct.pack_into("<I", hdr, 80, 128)
+struct.pack_into("<I", hdr, 84, 128)
+struct.pack_into("<I", hdr, 88, zlib.crc32(bytes(entries)) & 0xFFFFFFFF)
+struct.pack_into("<I", hdr, 16, zlib.crc32(bytes(hdr[:92])) & 0xFFFFFFFF)
+img[512:1024] = hdr
+b_entries_off = 8159 * 512
+img[b_entries_off:b_entries_off + len(entries)] = entries
+bhdr = bytearray(hdr)
+struct.pack_into("<Q", bhdr, 24, 8191)
+struct.pack_into("<Q", bhdr, 32, 1)
+struct.pack_into("<Q", bhdr, 72, 8159)
+struct.pack_into("<I", bhdr, 16, 0)
+struct.pack_into("<I", bhdr, 16, zlib.crc32(bytes(bhdr[:92])) & 0xFFFFFFFF)
+img[8191 * 512:8192 * 512] = bhdr
+with open(os.path.join(sb, "images/grub.iso"), "wb") as f:
+    f.write(img)
+with open(os.path.join(sb, "dev/da8"), "wb") as f:
+    f.write(b"\x42" * (16 * 1024 * 1024))
+print("grub fixture: grub.cfg %d bytes at FAT cluster 5" % len(content))
+EOF
+ok "grub fixture created"
+
+out=$(flash "$SB/dev/da8" "$SB/images/grub.iso" '{"dry":true,"grub_params":"nomodeset console=ttyS0"}')
+st=$(wait_job)
+notes=$(curl -sf -H "X-UsbIsoKey: $KEY" "http://127.0.0.1:$PORT/api/status" \
+  | python3 -c 'import json,sys; print("\n".join(json.load(sys.stdin)["job"].get("notes", [])))')
+echo "$notes" | grep -q "GRUB cmdline +=" \
+  && ok "dry run plans GRUB edit" || bad "dry run GRUB plan: $notes"
+
+out=$(flash "$SB/dev/da8" "$SB/images/grub.iso" '{"grub_params":"nomodeset console=ttyS0","uuid":"keep"}')
+st=$(wait_job)
+[ "$st" = done ] && ok "grub flash job done" || bad "grub flash state: $st ($out)"
+python3 - "$SB" <<'EOF'
+import struct, sys
+sb = sys.argv[1]
+data = open(sb + "/dev/da8", "rb").read()
+part = 2048 * 512
+# root cluster 2 -> EFI(3) -> BOOT(4) -> GRUB.CFG(cluster 5): locate by
+# scanning the single-cluster dirs at the fixture's fixed offsets.
+rsv, nfats = 32, 2
+fat_secs = struct.unpack_from("<I", data, part + 36)[0]
+data_off = part + (rsv + nfats * fat_secs) * 512
+def coff(c):
+    return data_off + (c - 2) * 512
+boot = data[coff(4):coff(4) + 32]
+assert boot[0:11] == b"GRUB    CFG", boot[:11]
+size = struct.unpack_from("<I", boot, 28)[0]
+body = data[coff(5):coff(5) + size].decode()
+assert "linux /vmlinuz quiet splash nomodeset console=ttyS0" in body, body
+assert size > 480, size
+print("grub.cfg edited on drive: size", size)
+EOF
+[ $? -eq 0 ] && ok "grub.cfg cmdline appended + dir size updated" || bad "grub.cfg edit on drive"
+
+# Oversize params cannot fit the allocated cluster: refused, no write.
+before=$(sha256sum "$SB/dev/da8" | cut -d' ' -f1)
+xs=$(printf 'x%.0s' $(seq 1 200))
+out=$(flash "$SB/dev/da8" "$SB/images/grub.iso" "{\"grub_params\":\"$xs\"}")
+st=$(wait_job)
+errtxt=$(curl -sf -H "X-UsbIsoKey: $KEY" "http://127.0.0.1:$PORT/api/status" \
+  | python3 -c 'import json,sys; j=json.load(sys.stdin)["job"]; print(j.get("error","")+" "+" ".join(j.get("notes", [])))')
+echo "$errtxt" | grep -q GRUB \
+  && ok "oversize GRUB edit refused" || bad "oversize GRUB refusal: $errtxt"
+after=$(sha256sum "$SB/dev/da8" | cut -d' ' -f1)
+[ "$before" = "$after" ] && ok "refused GRUB edit wrote nothing" || bad "refused GRUB edit modified device"
+
 say "=== 7. oversize image is rejected (preview or job) ==="
 # Bad size may reject at preview (no token/final) or, if preview lets
 # it through, as a job error -- either way nothing may be written.

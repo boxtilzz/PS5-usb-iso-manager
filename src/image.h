@@ -21,6 +21,10 @@ typedef struct {
   unsigned char guid[16]; /* custom base GUID (uuid_mode == CUSTOM) */
   int fill_random; /* overwrite space outside the written image */
   int reserve_hidden; /* mark leftover as hidden reserved partition */
+  uint64_t reserve_mb; /* cap reserved size in MiB; 0 = all leftover */
+  int remove_fat; /* drop FAT-volume GPT entries from the table */
+  char grub_params[256]; /* extra kernel cmdline params for ESP grub.cfg;
+                            "" = untouched */
   int overwrite_all; /* wipe entire drive before writing (paranoid) */
 } image_opts_t;
 
@@ -48,6 +52,8 @@ typedef struct {
   uint64_t reserve_bytes;
   int gpt_grown;
   uint64_t gpt_new_backup_lba;
+  int grub_edited;   /* grub.cfg cmdline params were applied */
+  int grub_failed;   /* grub params requested but could not be applied */
 } image_patchset_t;
 
 /* Bit flags for fs_kind */

@@ -4,6 +4,7 @@
  */
 #include "image.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -550,13 +551,478 @@ note_serial(image_patchset_t *ps, const char *what, const unsigned char *s,
   patch_note(ps, "%s -> %s", what, hex);
 }
 
+/* --- minimal FAT32 reader for in-place GRUB cmdline edits -----
+ * Finds grub.cfg on a FAT32 ESP volume inside the image and
+ * appends extra kernel parameters to its linux/linuxefi lines.
+ * Only ever rewrites within the file's already-allocated cluster
+ * chain (plus the directory-entry size); if the edited file does
+ * not fit, the flash is refused rather than half-edited.  BIOS /
+ * ISO9660 grub.cfg is deliberately not touched. */
+
+typedef struct {
+  uint32_t bps, spc, rsv, nfats, fat_secs, root_cluster;
+  uint64_t part_off;
+  uint64_t fat_off;
+  uint64_t data_off;
+} fat32_view_t;
+
+typedef struct {
+  uint32_t cluster;
+  uint32_t size;
+  uint32_t attr;
+  uint64_t entry_off; /* absolute image offset of the dir entry */
+} fat32_hit_t;
+
+static int
+fat32_chain(int fd, const fat32_view_t *v, uint32_t first, uint32_t **out,
+            uint32_t *out_n) {
+  uint32_t *chain = NULL;
+  uint32_t  cap = 0, n = 0, c = first;
+
+  *out     = NULL;
+  *out_n   = 0;
+  while(c >= 2 && c < 0x0FFFFFF8u) {
+    unsigned char b[4];
+    uint32_t      next;
+
+    if(n >= 65536) {
+      free(chain);
+      return -1;
+    }
+    if(n == cap) {
+      uint32_t *nc = realloc(chain, (cap ? cap * 2 : 16) * sizeof(uint32_t));
+
+      if(!nc) {
+        free(chain);
+        return -1;
+      }
+      chain = nc;
+      cap   = cap ? cap * 2 : 16;
+    }
+    chain[n++] = c;
+    if(read_at(fd, v->fat_off + (uint64_t)c * 4, b, 4) != 0) {
+      free(chain);
+      return -1;
+    }
+    next = rd32(b) & 0x0FFFFFFFu;
+    if(next == c) {
+      free(chain);
+      return -1;
+    }
+    c = next;
+  }
+  *out   = chain;
+  *out_n = n;
+  return 0;
+}
+
+static uint64_t
+fat32_cluster_off(const fat32_view_t *v, uint32_t c) {
+  return v->data_off + (uint64_t)(c - 2) * v->spc * v->bps;
+}
+
+/* Find one entry (8.3 padded name and/or lowercase LFN) in a
+ * directory cluster chain.  Returns 1 found, 0 not found, -1 error. */
+static int
+fat32_find(int fd, const fat32_view_t *v, uint32_t dir_cluster,
+           const char *want83, const char *want_lfn, fat32_hit_t *hit) {
+  uint32_t *chain = NULL;
+  uint32_t  nch = 0, ci;
+
+  if(fat32_chain(fd, v, dir_cluster, &chain, &nch) != 0) {
+    return -1;
+  }
+  for(ci = 0; ci < nch; ci++) {
+    uint64_t off = fat32_cluster_off(v, chain[ci]);
+    uint32_t coff = 0;
+    uint32_t clen = v->spc * v->bps;
+
+    while(coff < clen) {
+      unsigned char e[32];
+      char          lfn[256];
+      size_t        lfn_len = 0;
+
+      if(read_at(fd, off + coff, e, 32) != 0) {
+        free(chain);
+        return -1;
+      }
+      if(e[0] == 0x00) {
+        free(chain);
+        return 0;
+      }
+      if(e[0] == 0xE5) {
+        coff += 32;
+        continue;
+      }
+      if(e[11] == 0x0F) {
+        /* LFN fragment: seq in low 5 bits of byte 0 */
+        uint32_t seq = e[0] & 0x1F;
+        static const int pos[3][2] = {{1, 10}, {14, 25}, {28, 31}};
+        int          part, k;
+
+        if(seq == 0 || seq > 20) {
+          coff += 32;
+          continue;
+        }
+        if((size_t)((seq - 1) * 13) >= sizeof(lfn) - 1) {
+          coff += 32;
+          continue;
+        }
+        if(seq == 1 || lfn_len == 0) {
+          lfn_len = (seq - 1) * 13;
+        }
+        for(part = 0; part < 3; part++) {
+          for(k = pos[part][0]; k <= pos[part][1]; k += 2) {
+            uint16_t ch = rd16(e + k);
+            size_t   at = (size_t)((seq - 1) * 13);
+
+            /* position within this fragment */
+            {
+              size_t base = 0;
+              int    pp;
+
+              for(pp = 0; pp < part; pp++) {
+                base += (size_t)(pos[pp][1] - pos[pp][0]) / 2 + 1;
+              }
+              at += base + (size_t)(k - pos[part][0]) / 2;
+            }
+            if(at < sizeof(lfn) - 1) {
+              lfn[at] = (ch >= 0x20 && ch < 0x7F) ? (char)ch : '?';
+              if(at + 1 > lfn_len) {
+                lfn_len = at + 1;
+              }
+            }
+          }
+        }
+        coff += 32;
+        continue;
+      }
+      {
+        int match = 0;
+
+        if(want83 && memcmp(e, want83, 11) == 0) {
+          match = 1;
+        }
+        if(want_lfn && lfn_len > 0) {
+          char   got[256];
+          size_t gi;
+
+          lfn[lfn_len] = '\0';
+          for(gi = 0; gi < lfn_len; gi++) {
+            got[gi] = (char)tolower((unsigned char)lfn[gi]);
+          }
+          got[lfn_len] = '\0';
+          if(strcmp(got, want_lfn) == 0) {
+            match = 1;
+          }
+        }
+        if(match) {
+          hit->cluster   = ((uint32_t)rd16(e + 20) << 16) | rd16(e + 26);
+          hit->size      = rd32(e + 28);
+          hit->attr      = e[11];
+          hit->entry_off = off + coff;
+          free(chain);
+          return 1;
+        }
+      }
+      lfn_len = 0;
+      coff   += 32;
+    }
+  }
+  free(chain);
+  return 0;
+}
+
+static int
+fat32_resolve(int fd, const fat32_view_t *v, const char *const *parts83,
+              const char *const *parts_lfn, int nparts, fat32_hit_t *hit) {
+  uint32_t dir = v->root_cluster;
+  int      i, r;
+
+  for(i = 0; i < nparts; i++) {
+    fat32_hit_t h;
+
+    r = fat32_find(fd, v, dir, parts83[i], parts_lfn[i], &h);
+    if(r <= 0) {
+      return r;
+    }
+    if(i == nparts - 1) {
+      *hit = h;
+      return 1;
+    }
+    if(!(h.attr & 0x10)) {
+      return 0;
+    }
+    dir = h.cluster;
+  }
+  return 0;
+}
+
+/* Append params to linux/linuxefi lines of one grub.cfg.  Sets
+ * ps->grub_edited / ps->grub_failed and adds patches when the
+ * edited file fits the existing cluster chain. */
+static void
+grub_try_edit_fat32(image_patchset_t *ps, int fd, uint64_t part_off,
+                    const unsigned char *bs, const char *params) {
+  static const char *const cand83[3][3] = {
+      {"EFI        ", "BOOT       ", "GRUB    CFG"},
+      {"BOOT       ", "GRUB    CFG", NULL},
+      {"GRUB    CFG", NULL, NULL}};
+  static const char *const candlfn[3][3] = {
+      {"efi", "boot", "grub.cfg"},
+      {"boot", "grub.cfg", NULL},
+      {"grub.cfg", NULL, NULL}};
+  static const char *const candpath[3] = {"/EFI/BOOT/GRUB.CFG",
+                                          "/BOOT/GRUB.CFG", "/GRUB.CFG"};
+  fat32_view_t v;
+  fat32_hit_t  hit;
+  int          found = 0;
+  int          ci;
+
+  memset(&v, 0, sizeof(v));
+  v.bps          = rd16(bs + 11);
+  v.spc          = bs[13];
+  v.rsv          = rd16(bs + 14);
+  v.nfats        = bs[16];
+  v.fat_secs     = rd32(bs + 36);
+  v.root_cluster = rd32(bs + 44);
+  v.part_off     = part_off;
+  v.fat_off      = part_off + (uint64_t)v.rsv * v.bps;
+  v.data_off     = part_off +
+                   ((uint64_t)v.rsv + (uint64_t)v.nfats * v.fat_secs) * v.bps;
+  if(!v.bps || !v.spc || !v.root_cluster || v.root_cluster < 2) {
+    return;
+  }
+
+  for(ci = 0; ci < 3 && !found; ci++) {
+    int            nparts = cand83[ci][1] ? (cand83[ci][2] ? 3 : 2) : 1;
+    const char *const *p83 = cand83[ci];
+    const char *const *pl  = candlfn[ci];
+    int               r    = fat32_resolve(fd, &v, p83, pl, nparts, &hit);
+
+
+    if(r < 0) {
+      ps->grub_failed = 1;
+      patch_note(ps, "GRUB edit failed: cannot read FAT directory at +%llu",
+                 (unsigned long long)part_off);
+      return;
+    }
+    if(r > 0 && !(hit.attr & 0x10)) {
+      found = 1;
+    }
+  }
+  if(!found) {
+    return;
+  }
+
+  {
+    uint32_t *chain = NULL;
+    uint32_t  nch = 0, clen = v.spc * v.bps, i;
+    char     *content = NULL, *edited = NULL;
+    size_t    cap;
+    int       changed = 0;
+
+    if(hit.size == 0 || hit.size > 16u * 1024u * 1024u ||
+       fat32_chain(fd, &v, hit.cluster, &chain, &nch) != 0 || nch == 0) {
+      free(chain);
+      ps->grub_failed = 1;
+      patch_note(ps, "GRUB edit failed: cannot read %s chain at +%llu",
+                 candpath[ci], (unsigned long long)part_off);
+      return;
+    }
+    cap    = (size_t)nch * clen;
+    if(hit.size > cap) {
+      free(chain);
+      ps->grub_failed = 1;
+      patch_note(ps, "GRUB edit refused: %s size exceeds its chain",
+                 candpath[ci]);
+      return;
+    }
+    content = malloc((size_t)hit.size + 1);
+    if(!content) {
+      free(chain);
+      ps->grub_failed = 1;
+      return;
+    }
+    content[hit.size] = '\\0';
+    {
+      size_t done = 0;
+
+      for(i = 0; i < nch && done < hit.size; i++) {
+        size_t want = clen;
+
+        if(want > hit.size - done) {
+          want = hit.size - done;
+        }
+        if(read_at(fd, fat32_cluster_off(&v, chain[i]), content + done,
+                   want) != 0) {
+          free(content);
+          free(chain);
+          ps->grub_failed = 1;
+          patch_note(ps, "GRUB edit failed: cannot read %s data",
+                     candpath[ci]);
+          return;
+        }
+        done += want;
+      }
+    }
+    edited = malloc(cap);
+    if(!edited) {
+      free(content);
+      free(chain);
+      ps->grub_failed = 1;
+      return;
+    }
+    {
+      size_t src = 0, dst = 0;
+      size_t plen = strlen(params);
+      int    overflow = 0;
+
+      while(src < hit.size) {
+        size_t ls = src, le = src, line_end;
+        const char *p;
+        int         is_linux = 0;
+
+        while(le < hit.size && content[le] != '\n') {
+          le++;
+        }
+        line_end = le;
+        if(line_end > ls && content[line_end - 1] == '\r') {
+          line_end--;
+        }
+        p = content + ls;
+        while(p < content + line_end && (*p == ' ' || *p == '\t')) {
+          p++;
+        }
+        if(le - (size_t)(p - content) >= 8 &&
+           memcmp(p, "linuxefi", 8) == 0 &&
+           (p + 8 == content + line_end || p[8] == ' ' || p[8] == '\t')) {
+          is_linux = 1;
+        } else if(le - (size_t)(p - content) >= 5 &&
+                  memcmp(p, "linux", 5) == 0 &&
+                  (p + 5 == content + line_end || p[5] == ' ' ||
+                   p[5] == '\t')) {
+          is_linux = 1;
+        }
+        {
+          int already = 0;
+
+          if(is_linux) {
+            for(size_t k = ls; k + plen <= line_end; k++) {
+              if(!memcmp(content + k, params, plen)) {
+                already = 1;
+                break;
+              }
+            }
+          }
+          if(is_linux && !already &&
+             dst + (line_end - ls) + 1 + plen <= cap) {
+          memcpy(edited + dst, content + ls, line_end - ls);
+          dst += line_end - ls;
+          edited[dst++] = ' ';
+          memcpy(edited + dst, params, plen);
+          dst += plen;
+          changed++;
+        } else {
+          size_t chunk = le - ls;
+
+          if(dst + chunk > cap) {
+            overflow = 1;
+            break;
+          }
+          memcpy(edited + dst, content + ls, chunk);
+          dst += chunk;
+          }
+        }
+        if(le < hit.size) {
+          if(dst < cap) {
+            edited[dst++] = '\n';
+          } else {
+            overflow = 1;
+            break;
+          }
+          ls = le + 1;
+        }
+        src = le + 1;
+        if(le >= hit.size) {
+          break;
+        }
+        (void)ls;
+      }
+      if(overflow) {
+        ps->grub_failed = 1;
+        patch_note(ps,
+                   "GRUB edit refused: edited %s does not fit its "
+                   "allocated clusters; not edited",
+                   candpath[ci]);
+      } else if(changed == 0) {
+        patch_note(ps, "GRUB cmdline params already present in %s at +%llu",
+                   candpath[ci], (unsigned long long)part_off);
+        ps->grub_edited = 1;
+      } else if(dst > cap) {
+        ps->grub_failed = 1;
+        patch_note(ps,
+                   "GRUB edit refused: edited %s needs %llu bytes but "
+                   "only %llu are allocated; not edited",
+                   candpath[ci], (unsigned long long)dst,
+                   (unsigned long long)cap);
+      } else {
+        size_t done2 = 0;
+        int    failed = 0;
+
+        for(i = 0; i < nch && done2 < dst; i++) {
+          size_t want = clen;
+          image_patch_t *pp;
+
+          if(want > dst - done2) {
+            want = dst - done2;
+          }
+          pp = patch_add(ps, fat32_cluster_off(&v, chain[i]), (uint32_t)want,
+                         0);
+          if(!pp) {
+            failed = 1;
+            break;
+          }
+          memcpy(pp->data, edited + done2, want);
+          done2 += want;
+        }
+        if(!failed) {
+          unsigned char szb[4];
+          image_patch_t *pp;
+
+          wr32(szb, (uint32_t)dst);
+          pp = patch_add(ps, hit.entry_off + 28, 4, 0);
+          if(pp) {
+            memcpy(pp->data, szb, 4);
+          } else {
+            failed = 1;
+          }
+        }
+        if(failed) {
+          ps->grub_failed = 1;
+          patch_note(ps, "GRUB edit failed: patch table full at +%llu",
+                     (unsigned long long)part_off);
+        } else {
+          ps->grub_edited = 1;
+          patch_note(ps, "GRUB cmdline += '%s' in %s at +%llu (%d line(s))",
+                     params, candpath[ci],
+                     (unsigned long long)part_off, changed);
+        }
+      }
+    }
+    free(content);
+    free(edited);
+    free(chain);
+  }
+}
+
 /* Detect the filesystem that starts at part_off and, when patching is
  * enabled, rewrite its volume serial / UUID. Returns an IMAGE_FS_* bit. */
 static int
 detect_and_patch_fs(image_patchset_t *ps, int fd, uint64_t part_off,
                     uint64_t part_size, int uuid_mode,
                     const unsigned char *guid, uint32_t part_index,
-                    rng_t *rng) {
+                    rng_t *rng, const char *grub_params) {
   unsigned char bs[512];
   int           patch = (uuid_mode != IMAGE_UUID_KEEP);
 
@@ -690,6 +1156,7 @@ detect_and_patch_fs(image_patchset_t *ps, int fd, uint64_t part_off,
   /* --- FAT12/16/32 --- */
   {
     uint32_t bps = rd16(bs + 11);
+
     uint32_t spc = bs[13];
     uint32_t rsv = rd16(bs + 14);
     uint32_t nf  = bs[16];
@@ -737,6 +1204,9 @@ detect_and_patch_fs(image_patchset_t *ps, int fd, uint64_t part_off,
           }
         }
         ps->fs_patched = 1;
+      }
+      if(is32 && grub_params && grub_params[0]) {
+        grub_try_edit_fat32(ps, fd, part_off, bs, grub_params);
       }
       return IMAGE_FS_FAT;
     }
@@ -792,10 +1262,83 @@ align_up_1m(uint64_t v) {
 /* Grow the GPT so its backup lands at the real end of the drive, rewrite
  * IDs and optionally add a hidden "Microsoft Reserved" entry covering the
  * leftover space. */
+static const unsigned char GPT_ESP_TYPE[16] = {
+    0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11,
+    0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B};
+static const unsigned char GPT_MSBASIC_TYPE[16] = {
+    0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44,
+    0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7};
+
+/* Does this GPT entry look like a FAT volume (ESP/MS-basic type
+ * and a plausible FAT boot sector)?  Used only for the opt-in
+ * FAT-partition removal. */
+static int
+gpt_entry_is_fat(int fd, const unsigned char *e) {
+  uint64_t      first = rd64(e + 32);
+  uint64_t      last  = rd64(e + 40);
+  unsigned char bs[512];
+  uint32_t      bps, spc, rsv, nf, t16, t32, f16, f32;
+
+  if(!first || last < first) {
+    return 0;
+  }
+  if(memcmp(e, GPT_ESP_TYPE, 16) != 0 &&
+     memcmp(e, GPT_MSBASIC_TYPE, 16) != 0) {
+    return 0;
+  }
+  if(read_at(fd, first * 512, bs, 512) != 0) {
+    return 0;
+  }
+  bps = rd16(bs + 11);
+  spc = bs[13];
+  rsv = rd16(bs + 14);
+  nf  = bs[16];
+  t16 = rd16(bs + 19);
+  t32 = rd32(bs + 32);
+  f16 = rd16(bs + 22);
+  f32 = rd32(bs + 36);
+  return bs[510] == 0x55 && bs[511] == 0xAA &&
+         (bps == 512 || bps == 1024 || bps == 2048 || bps == 4096) &&
+         spc && !(spc & (spc - 1)) && spc <= 128 && rsv > 0 && nf >= 1 &&
+         nf <= 4 && ((t16 && f16) || (t32 && f32));
+}
+
+/* Zero FAT entries in a copied GPT entry array when removal was
+ * requested.  Volume bytes stay on disk; only the table entry
+ * goes away.  Returns the count removed. */
+static int
+gpt_remove_fat_entries(image_patchset_t *ps, int fd, unsigned char *entries,
+                       const gpt_t *g) {
+  int removed = 0;
+
+  for(uint32_t i = 0; i < g->num; i++) {
+    unsigned char *e    = entries + (size_t)i * g->esz;
+    int            used = 0;
+
+    for(int k = 0; k < 16; k++) {
+      if(e[k]) {
+        used = 1;
+        break;
+      }
+    }
+    if(used && gpt_entry_is_fat(fd, e)) {
+      patch_note(ps,
+                 "removing FAT partition at LBA %llu from GPT (data "
+                 "left in place; UEFI boot from this stick will "
+                 "likely fail)",
+                 (unsigned long long)rd64(e + 32));
+      memset(e, 0, g->esz);
+      removed++;
+    }
+  }
+  return removed;
+}
+
 static int
 gpt_grow_and_reserve(image_patchset_t *ps, int fd, const gpt_t *g,
                      uint64_t image_size, uint64_t device_size, int reserve,
-                     int uuid_mode, const unsigned char *guid, rng_t *rng) {
+                     uint64_t reserve_mb, int remove_fat, int uuid_mode,
+                     const unsigned char *guid, rng_t *rng) {
   (void)guid;
   if(!g->valid || !g->backup_valid) {
     patch_note(ps, "GPT backup invalid/corrupt: not relocated");
@@ -880,6 +1423,10 @@ gpt_grow_and_reserve(image_patchset_t *ps, int fd, const gpt_t *g,
   memcpy(entries, g->entries, g->entries_len);
   memcpy(hdr, g->hdr, 512);
 
+  if(remove_fat) {
+    (void)gpt_remove_fat_entries(ps, fd, entries, g);
+  }
+
   if(reserve && free_slot >= 0 && start <= last_usable) {
     unsigned char *e = entries + (size_t)free_slot * g->esz;
     memset(e, 0, g->esz);
@@ -892,11 +1439,25 @@ gpt_grow_and_reserve(image_patchset_t *ps, int fd, const gpt_t *g,
     }
     memcpy(e + 16, u, 16);
     wr64(e + 32, start);
-    wr64(e + 40, last_usable);
+    {
+      uint64_t r_end = last_usable;
 
-    ps->reserve_used  = 1;
-    ps->reserve_start = start * 512;
-    ps->reserve_bytes = (last_usable - start + 1) * 512;
+      if(reserve_mb > 0) {
+        uint64_t req   = reserve_mb * 2048ULL; /* 512B sectors/MiB */
+        uint64_t avail = last_usable - start + 1;
+
+        if(req < avail) {
+          r_end = start + req - 1;
+        } else if(req > avail) {
+          patch_note(ps, "reserve capped to available %llu MiB",
+                     (unsigned long long)(avail / 2048));
+        }
+      }
+      wr64(e + 40, r_end);
+      ps->reserve_used  = 1;
+      ps->reserve_start = start * 512;
+      ps->reserve_bytes = (r_end - start + 1) * 512;
+    }
 
     char txt[40];
     guid_to_text(u, txt, sizeof(txt));
@@ -1017,9 +1578,13 @@ gpt_grow_and_reserve(image_patchset_t *ps, int fd, const gpt_t *g,
  * header inherits the rewritten disk GUID and entries CRC from the
  * primary, then flips My/Alternate/entries to its own location. */
 static int
-gpt_rewrite_ids_in_place(image_patchset_t *ps, const gpt_t *g, int uuid_mode,
-                         const unsigned char *guid, rng_t *rng) {
-  if(!g->valid || !g->backup_valid || uuid_mode == IMAGE_UUID_KEEP) {
+gpt_rewrite_ids_in_place(image_patchset_t *ps, int fd, const gpt_t *g,
+                         int uuid_mode, const unsigned char *guid,
+                         rng_t *rng, int remove_fat) {
+  if(!g->valid || !g->backup_valid) {
+    return -1;
+  }
+  if(uuid_mode == IMAGE_UUID_KEEP && !remove_fat) {
     return -1;
   }
 
@@ -1039,17 +1604,27 @@ gpt_rewrite_ids_in_place(image_patchset_t *ps, const gpt_t *g, int uuid_mode,
   memcpy(ents, g->entries, g->entries_len);
   memcpy(h, g->hdr, 512);
 
-  unsigned char dg[16];
-  if(uuid_mode == IMAGE_UUID_CUSTOM) {
-    memcpy(dg, guid, 16);
-  } else {
-    rng_bytes(rng, dg, 16);
+  int fat_removed = 0;
+
+  if(remove_fat) {
+    fat_removed = gpt_remove_fat_entries(ps, fd, ents, g);
   }
-  memcpy(h + 56, dg, 16);
+
+  unsigned char dg[16];
+
+  memset(dg, 0, sizeof(dg));
+  if(uuid_mode != IMAGE_UUID_KEEP) {
+    if(uuid_mode == IMAGE_UUID_CUSTOM) {
+      memcpy(dg, guid, 16);
+    } else {
+      rng_bytes(rng, dg, 16);
+    }
+    memcpy(h + 56, dg, 16);
+  }
 
   uint32_t pidx = 0;
 
-  for(uint32_t i = 0; i < g->num; i++) {
+  for(uint32_t i = 0; i < g->num && uuid_mode != IMAGE_UUID_KEEP; i++) {
     const unsigned char *e = ents + (size_t)i * g->esz;
     int                  used = 0;
     for(int k = 0; k < 16; k++) {
@@ -1098,9 +1673,16 @@ gpt_rewrite_ids_in_place(image_patchset_t *ps, const gpt_t *g, int uuid_mode,
   if(p) memcpy(p->data, bh, 512);
 
   ps->fs_patched = 1;
-  char txt[40];
-  guid_to_text(dg, txt, sizeof(txt));
-  patch_note(ps, "GPT disk GUID -> %s (in place, drive not larger)", txt);
+  if(uuid_mode != IMAGE_UUID_KEEP) {
+    char txt[40];
+
+    guid_to_text(dg, txt, sizeof(txt));
+    patch_note(ps, "GPT disk GUID -> %s (in place, drive not larger)", txt);
+  } else if(fat_removed > 0) {
+    patch_note(ps, "GPT disk GUID kept; %d FAT partition(s) removed "
+                   "(in place)",
+               fat_removed);
+  }
 
   free(ents);
   free(h);
@@ -1114,10 +1696,6 @@ gpt_rewrite_ids_in_place(image_patchset_t *ps, const gpt_t *g, int uuid_mode,
 /* ------------------------------------------------------------------ */
 
 #define PROBE_HEAD 512
-
-static const unsigned char GPT_ESP_TYPE[16] = {
-    0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11,
-    0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B};
 
 static void
 probe_err(char *err, size_t errlen, const char *fmt, ...) {
@@ -1719,24 +2297,27 @@ image_build_patches(int fd, uint64_t image_size, uint64_t device_size,
 
     int want_uuid    = (opts->uuid_mode != IMAGE_UUID_KEEP);
     int want_changes = want_uuid || opts->fill_random ||
-                       opts->reserve_hidden;
+                       opts->reserve_hidden || opts->remove_fat;
 
     if(want_changes) {
       int handled = 0;
       if(device_size > image_size) {
         handled = gpt_grow_and_reserve(ps, fd, &g, image_size, device_size,
                                        opts->reserve_hidden,
+                                       opts->reserve_mb, opts->remove_fat,
                                        opts->uuid_mode, opts->guid,
                                        &r) >= 0;
       }
       /* Relocation needs a larger target; ID rewriting does not.  On an
        * exact fit (or when growing failed) rewrite the GUIDs in place
        * instead of skipping them altogether. */
-      if(!handled && want_uuid) {
+      if(!handled && (want_uuid || opts->remove_fat)) {
         if(g.backup_valid) {
-          gpt_rewrite_ids_in_place(ps, &g, opts->uuid_mode, opts->guid, &r);
+          gpt_rewrite_ids_in_place(ps, fd, &g, opts->uuid_mode, opts->guid,
+                                   &r, opts->remove_fat);
         } else {
-          patch_note(ps, "GPT backup invalid/corrupt: GUIDs left unchanged");
+          patch_note(ps, "GPT backup invalid/corrupt: GUIDs and FAT "
+                         "removal left unchanged");
         }
       }
       if(!handled && opts->reserve_hidden) {
@@ -1785,11 +2366,18 @@ image_build_patches(int fd, uint64_t image_size, uint64_t device_size,
         memset(e, 0, 16);
         e[4] = 0x27; /* hidden partition type, not mountable */
         wr32(e + 8, (uint32_t)start);
-        wr32(e + 12, (uint32_t)(dlast - start + 1));
+        {
+          uint64_t cnt = dlast - start + 1;
+
+          if(opts->reserve_mb > 0 && cnt > opts->reserve_mb * 2048ULL) {
+            cnt = opts->reserve_mb * 2048ULL;
+          }
+          wr32(e + 12, (uint32_t)cnt);
+        }
 
         ps->reserve_used  = 1;
         ps->reserve_start = start * 512;
-        ps->reserve_bytes = (dlast - start + 1) * 512;
+        ps->reserve_bytes = (uint64_t)rd32(e + 12) * 512;
         patch_note(ps, "hidden reserved partition at +%llu MiB (%llu bytes)",
                    (unsigned long long)(start * 512 / 1048576),
                    (unsigned long long)ps->reserve_bytes);
@@ -1801,6 +2389,11 @@ image_build_patches(int fd, uint64_t image_size, uint64_t device_size,
                      ? "hidden reserve skipped: drive is not larger "
                        "than the image"
                      : "hidden reserve skipped: no free MBR slot");
+    }
+
+    if(opts->remove_fat) {
+      patch_note(ps, "FAT partition removal applies to GPT images "
+                     "only (MBR layout left unchanged)");
     }
 
     if(opts->uuid_mode != IMAGE_UUID_KEEP) {
@@ -1833,8 +2426,10 @@ image_build_patches(int fd, uint64_t image_size, uint64_t device_size,
     patch_note(ps, "no partition table (superfloppy / pure ISO)");
   }
 
-  /* filesystem serial/UUID rewrites */
-  if(opts->uuid_mode != IMAGE_UUID_KEEP) {
+  /* filesystem serial/UUID rewrites (and GRUB cmdline edits,
+   * which are independent of UUID patching) */
+  if(opts->uuid_mode != IMAGE_UUID_KEEP ||
+     (opts->grub_params && opts->grub_params[0])) {
     if(is_gpt) {
       uint32_t fs_idx = 0;
 
@@ -1853,7 +2448,8 @@ image_build_patches(int fd, uint64_t image_size, uint64_t device_size,
         uint64_t s = rd64(e + 32), n = rd64(e + 40);
         if(n >= s) {
           detect_and_patch_fs(ps, fd, s * 512, (n - s + 1) * 512,
-                              opts->uuid_mode, opts->guid, fs_idx, &r);
+                              opts->uuid_mode, opts->guid, fs_idx, &r,
+                              opts->grub_params);
           fs_idx++;
         }
       }
@@ -1866,17 +2462,18 @@ image_build_patches(int fd, uint64_t image_size, uint64_t device_size,
           parts++;
           detect_and_patch_fs(ps, fd, (uint64_t)st * 512, (uint64_t)sz * 512,
                               opts->uuid_mode, opts->guid,
-                              (uint32_t)(parts - 1), &r);
+                              (uint32_t)(parts - 1), &r,
+                              opts->grub_params);
         }
       }
       if(!parts) {
         /* superfloppy with a 0x55AA signature but no entries */
-        detect_and_patch_fs(ps, fd, 0, image_size, opts->uuid_mode, opts->guid,
-                            0, &r);
+        detect_and_patch_fs(ps, fd, 0, image_size, opts->uuid_mode,
+                            opts->guid, 0, &r, opts->grub_params);
       }
     } else {
-      detect_and_patch_fs(ps, fd, 0, image_size, opts->uuid_mode, opts->guid,
-                          0, &r);
+      detect_and_patch_fs(ps, fd, 0, image_size, opts->uuid_mode,
+                          opts->guid, 0, &r, opts->grub_params);
     }
   }
 
@@ -1886,6 +2483,21 @@ image_build_patches(int fd, uint64_t image_size, uint64_t device_size,
     if(read_at(fd, 0x8001, pvd, 8) == 0 && !memcmp(pvd, "CD001", 5)) {
       ps->fs_kind |= IMAGE_FS_ISO;
     }
+  }
+
+  if(opts->grub_params[0] && !ps->grub_edited && !ps->grub_failed) {
+    ps->grub_failed = 1;
+    patch_note(ps,
+               "no grub.cfg found in any FAT32 volume (UEFI ESP "
+               "grub.cfg only; BIOS/ISO9660 grub.cfg is not edited)");
+  }
+  if(opts->grub_params[0] && ps->grub_failed) {
+    if(errlen) {
+      snprintf(err, errlen,
+               "GRUB cmdline edit refused (see preview notes)");
+    }
+    gpt_free(&g);
+    return -1;
   }
 
   gpt_free(&g);

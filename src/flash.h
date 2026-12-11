@@ -95,6 +95,9 @@ typedef struct {
    * the binding carries it so the job status/note can report it.
    * Capture sets 0; the API sets it after capture like pc_recovery. */
   int                     sanitize;
+  uint64_t                reserve_mb; /* 0 = all leftover */
+  int                     remove_fat;
+  char                    grub_params[256];
   unsigned char           custom_guid[16]; /* parsed; valid iff CUSTOM */
   char                    expected_sha[65]; /* lowercase hex64, or "" */
 } flash_binding_t;
@@ -119,8 +122,9 @@ int flash_preview_capture(int mode, const char *source, const char *device,
                           int verify, int dry_run, int fill_random,
                           int reserve_hidden, int overwrite_all,
                           int uuid_mode, const char *custom_hex,
-                          const char *expected_sha, flash_binding_t *out,
-                          char *err, size_t errlen);
+                          const char *expected_sha, uint64_t reserve_mb,
+                          int remove_fat, const char *grub_params,
+                          flash_binding_t *out, char *err, size_t errlen);
 
 /* Read-only single-target inspect: one O_RDONLY open, identity +
  * geometry from that descriptor (platform_open_media).  Convenience
@@ -161,6 +165,9 @@ struct flash_job_s {
   int   verify, dry_run;
   int   fill_random, reserve_hidden, overwrite_all;
   int   uuid_mode;
+  uint64_t reserve_mb;
+  int   remove_fat;
+  char  grub_params[256];
   unsigned char custom_guid[16];
   char  source[PATH_MAX];
   char  device[64];
