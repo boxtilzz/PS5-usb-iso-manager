@@ -689,6 +689,11 @@ main(int argc, char **argv) {
   signal(SIGTERM, on_signal);
   signal(SIGPIPE, SIG_IGN);
 
+  /* Name this process for the console process manager so an
+   * already-running copy is identifiable (and killable) by name
+   * instead of showing as a generic payload. */
+  platform_set_process_title("PS5 USB ISO Manager");
+
   /* Use a predictable fallback so a later tile launch can find the
    * same instance. An unresponsive listener might be an older manager
    * blocked in a USB syscall; never start another writer past it. */
@@ -857,6 +862,7 @@ main(int argc, char **argv) {
    * and the ready notification/browser launch above used the
    * effective ports, so nothing here may delay or undo them.
    * Duplicate launches returned earlier and never reach this. */
+  platform_ensure_app_dirs();
   if(!no_xmb_tile && platform_is_ps5()) {
     start_xmb_tile_thread();
   }

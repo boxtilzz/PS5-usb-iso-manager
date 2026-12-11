@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 #include "platform.h"
+#include "download.h"
 #include "log.h"
 #include "mount_snapshot.h"
 #include "tile_install.h"
@@ -46,6 +47,9 @@ extern int sceKernelSendNotificationRequest(int, notify_request_t *, size_t, int
 int sceUserServiceInitialize(void *);
 int sceUserServiceTerminate(void);
 int sceSystemServiceLaunchWebBrowser(const char *uri, void *);
+
+/* Process naming for the console process manager. */
+int sceKernelSetProcessName(const char *name);
 
 /* Socket kept by platform_prepare_update_restart() for the later
  * post-listener-close handoff in platform_submit_elfldr_restart(). */
@@ -431,6 +435,36 @@ platform_process_info(char *out, size_t outsz) {
   snprintf(out, outsz, "uid=%u gid=%u authid=0x%016llx caps=%s%s",
            (unsigned)getuid(), (unsigned)getgid(), (unsigned long long)authid,
            hex, known ? "" : " (unconfirmed)");
+}
+
+void
+platform_set_process_title(const char *title) {
+  if(!title || !*title) {
+    return;
+  }
+  /* Best effort: failure to name never blocks startup. */
+  (void)sceKernelSetProcessName(title);
+}
+
+void
+platform_ensure_app_dirs(void) {
+  static const struct {
+    const char *path;
+    const char *what;
+  } dirs[] = {
+    {DOWNLOAD_PS5_DIR, "download folder"},
+    {DOWNLOAD_PS5_DIR_ALT, "shared download folder"},
+    {UPDATE_INSTALL_DIR, "install folder"},
+    {XMB_TILE_APP_DIR, "tile folder"},
+    {XMB_TILE_APP_DIR "/sce_sys", "tile sce_sys folder"},
+  };
+
+  for(size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+    if(port_mkdir_p(dirs[i].path, 0777) != 0) {
+      log_msg("cannot create %s %s: %s (continuing; operations will retry)",
+              dirs[i].what, dirs[i].path, strerror(errno));
+    }
+  }
 }
 
 void

@@ -217,6 +217,17 @@ void platform_sync(void);
  * write-protected. */
 void platform_process_info(char *out, size_t outsz);
 
+/* Name this process for the console process manager (best effort;
+ * host build is a no-op). */
+void platform_set_process_title(const char *title);
+
+/* Idempotently create the manager's own folders (download root,
+ * canonical install dir, tile directory) on the PS5.  Existing
+ * directories are left in place (and chmod-migrated to shared
+ * access where owned by this process).  Failures are logged and
+ * never block startup: later operations re-ensure their own paths. */
+void platform_ensure_app_dirs(void);
+
 /* Report the FreeBSD CAM write-protect detection knob
  * (kern.cam.da.disable_wp_detection) read-only: present/enabled/
  * disabled/unavailable.  Diagnostics uses it to explain an EROFS

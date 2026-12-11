@@ -342,6 +342,17 @@ platform_process_info(char *out, size_t outsz) {
 }
 
 void
+platform_set_process_title(const char *title) {
+  (void)title; /* no process-manager naming on the host build */
+}
+
+void
+platform_ensure_app_dirs(void) {
+  /* Host runs point ETCHER_* dirs at per-test sandboxes created by
+   * the fixtures themselves; nothing to pre-create. */
+}
+
+void
 platform_wp_detection_state(char *out, size_t outsz) {
   snprintf(out, outsz, "host build: no CAM write-protect detection");
 }

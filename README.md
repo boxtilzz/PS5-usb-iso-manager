@@ -145,8 +145,10 @@ registration interface and requires websrv on port 8080 and the ELF
 loader when opened. If registration is unavailable or denied, the
 manager continues and shows the exact result in Diagnostics.
 
-The release also includes a standalone `install-xmb.elf` with an embedded
-fallback copy. `--no-xmb-tile` skips the automatic attempt. Tile
+Tile registration is built into `ps5_iso_manager.elf` itself: running
+the main ELF alone performs the whole setup and registers the tile in
+the background on first launch; no separate installer ELF is needed.
+`--no-xmb-tile` skips the automatic attempt. Tile
 registration has not been verified on a physical console.
 
 **Option C — another payload manager:** use `ps5_iso_manager.elf` as a raw ELF
