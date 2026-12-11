@@ -84,6 +84,23 @@ page.renderJob(jobFrame(7, "done", { message: "USB erased and FAT32 volume verif
 assert.equal(shown, 2);
 assert.equal(titleEl.textContent, "Done");
 
+// Download history: recent custom URLs are remembered in this
+// browser profile (controller typing is painful) and offered back.
+const dlStore = {};
+page.localStorage = {
+  getItem: (k) => dlStore[k] || null,
+  setItem: (k, v) => { dlStore[k] = v; },
+};
+page.rememberDownload("https://example.test/a.iso", "a.iso");
+page.rememberDownload("https://example.test/b.iso", "b.iso");
+assert.equal(JSON.parse(dlStore["usbiso-download-history"]).length, 2);
+element("download-url").value = "";
+element("download-name").value = "";
+page.restoreDownloads();
+assert.equal(element("download-url").value, "https://example.test/b.iso");
+assert.equal(element("download-name").value, "b.iso");
+assert.ok(element("download-history").children.length >= 2);
+
 async function checkDiag() {
   // Freshness: gen1 says mounts unknown (stale, busy); after rescan
   // the next generation says the drive is ready.  The summary must

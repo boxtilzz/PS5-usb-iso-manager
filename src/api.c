@@ -22,6 +22,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -70,6 +71,46 @@ static uint64_t      g_started;
 static int           g_restart;
 static unsigned      g_update_request;
 static char          g_rootmsg[256];
+
+/* Read-only image SHA-256 check (no drive involved): hashes one
+ * listed image and optionally compares it with an expected digest
+ * (user-supplied, or the compiled-in preset pin for preset
+ * artifacts).  Result is reported in /api/status as image_check. */
+typedef struct {
+  pthread_mutex_t lock;
+  int             busy;
+  int             state; /* 0 idle, 1 checking, 2 match/computed, 3 mismatch, 4 error */
+  char            path[PATH_MAX];
+  char            expected[65];
+  char            computed[65];
+  char            error[256];
+  uint64_t        done, total;
+} image_check_t;
+
+static image_check_t g_img_check = {
+  .lock = PTHREAD_MUTEX_INITIALIZER,
+};
+
+/* Read-only drive-vs-image comparison for a previously written
+ * stick: byte-compares the drive prefix with the image and reports
+ * differing sectors + first differing offset.  Raw comparison: a
+ * stick flashed with changed IDs legitimately differs in the ID
+ * sectors, which the diff report makes visible. */
+typedef struct {
+  pthread_mutex_t lock;
+  int             busy;
+  int             state; /* 0 idle, 1 comparing, 2 match, 3 differ, 4 error */
+  char            source[PATH_MAX];
+  char            device[64];
+  char            error[256];
+  uint64_t        compared, total, diff_sectors;
+  int64_t         first_diff; /* -1 until the first differing byte */
+} drive_check_t;
+
+static drive_check_t g_drv_check = {
+  .lock       = PTHREAD_MUTEX_INITIALIZER,
+  .first_diff = -1,
+};
 
 void
 api_init(int port) {
@@ -595,6 +636,293 @@ update_json(sbuf_t *b) {
   sbuf_putc(b, '}');
 }
 
+/* ------------------------------------------------------------------ */
+/* read-only image check + drive compare workers                       */
+/* ------------------------------------------------------------------ */
+
+static int
+read_full_at(int fd, void *buf, size_t len, uint64_t off) {
+  unsigned char *p    = buf;
+  size_t         done = 0;
+
+  while(done < len) {
+    ssize_t n = pread(fd, p + done, len - done, (off_t)(off + done));
+
+    if(n < 0 && errno == EINTR) {
+      continue;
+    }
+    if(n <= 0) {
+      if(!errno) {
+        errno = EIO;
+      }
+      return -1;
+    }
+    done += (size_t)n;
+  }
+  return 0;
+}
+
+static void
+img_check_fail(const char *fmt, ...) {
+  char    msg[256];
+  va_list ap;
+
+  va_start(ap, fmt);
+  vsnprintf(msg, sizeof(msg), fmt, ap);
+  va_end(ap);
+  pthread_mutex_lock(&g_img_check.lock);
+  g_img_check.state = 4;
+  g_img_check.busy  = 0;
+  snprintf(g_img_check.error, sizeof(g_img_check.error), "%s", msg);
+  pthread_mutex_unlock(&g_img_check.lock);
+}
+
+static void *
+image_check_task(void *unused) {
+  char            path[PATH_MAX];
+  char            expected[65];
+  unsigned char  *buf = malloc(1024 * 1024);
+  struct stat     st;
+  sha256_ctx_t    ctx;
+  unsigned char   digest[32];
+  uint64_t        done = 0;
+  int             fd   = -1;
+
+  (void)unused;
+  pthread_mutex_lock(&g_img_check.lock);
+  snprintf(path, sizeof(path), "%s", g_img_check.path);
+  snprintf(expected, sizeof(expected), "%s", g_img_check.expected);
+  pthread_mutex_unlock(&g_img_check.lock);
+
+  if(!buf) {
+    img_check_fail("out of memory while checking the image");
+    return NULL;
+  }
+  fd = open(path, O_RDONLY | O_CLOEXEC);
+  if(fd < 0) {
+    img_check_fail("cannot open image %s: %s", path, strerror(errno));
+    free(buf);
+    return NULL;
+  }
+  if(fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    img_check_fail("image %s is not a regular file", path);
+    close(fd);
+    free(buf);
+    return NULL;
+  }
+  pthread_mutex_lock(&g_img_check.lock);
+  g_img_check.total = (uint64_t)st.st_size;
+  pthread_mutex_unlock(&g_img_check.lock);
+
+  sha256_init(&ctx);
+  while(done < (uint64_t)st.st_size) {
+    size_t chunk = (uint64_t)st.st_size - done > (1024 * 1024)
+                       ? 1024 * 1024
+                       : (size_t)((uint64_t)st.st_size - done);
+
+    if(read_full_at(fd, buf, chunk, done) != 0) {
+      img_check_fail("read failed at +%llu: %s",
+                     (unsigned long long)done, strerror(errno));
+      close(fd);
+      free(buf);
+      return NULL;
+    }
+    sha256_update(&ctx, buf, chunk);
+    done += chunk;
+    pthread_mutex_lock(&g_img_check.lock);
+    g_img_check.done = done;
+    pthread_mutex_unlock(&g_img_check.lock);
+  }
+  sha256_final(&ctx, digest);
+  close(fd);
+  free(buf);
+
+  pthread_mutex_lock(&g_img_check.lock);
+  sha256_hex(digest, g_img_check.computed);
+  g_img_check.state = expected[0] &&
+                              strcasecmp(g_img_check.computed, expected) != 0
+                          ? 3
+                          : 2;
+  g_img_check.busy = 0;
+  pthread_mutex_unlock(&g_img_check.lock);
+  return NULL;
+}
+
+static void
+drv_check_fail(const char *fmt, ...) {
+  char    msg[256];
+  va_list ap;
+
+  va_start(ap, fmt);
+  vsnprintf(msg, sizeof(msg), fmt, ap);
+  va_end(ap);
+  pthread_mutex_lock(&g_drv_check.lock);
+  g_drv_check.state = 4;
+  g_drv_check.busy  = 0;
+  snprintf(g_drv_check.error, sizeof(g_drv_check.error), "%s", msg);
+  pthread_mutex_unlock(&g_drv_check.lock);
+}
+
+static void *
+drive_compare_task(void *unused) {
+  char           source[PATH_MAX];
+  char           device[64];
+  unsigned char *sbuf = malloc(1024 * 1024);
+  unsigned char *dbuf = malloc(1024 * 1024);
+  struct stat    st;
+  uint64_t       dev_size = 0, total = 0, compared = 0, diff_sectors = 0;
+  unsigned       sector   = 512;
+  int64_t        first_diff = -1;
+  int            sfd = -1, dfd = -1;
+
+  (void)unused;
+  pthread_mutex_lock(&g_drv_check.lock);
+  snprintf(source, sizeof(source), "%s", g_drv_check.source);
+  snprintf(device, sizeof(device), "%s", g_drv_check.device);
+  pthread_mutex_unlock(&g_drv_check.lock);
+
+  if(!sbuf || !dbuf) {
+    drv_check_fail("out of memory while comparing");
+    goto out;
+  }
+  sfd = open(source, O_RDONLY | O_CLOEXEC);
+  dfd = -1;
+  if(sfd < 0 || fstat(sfd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    drv_check_fail("cannot open source image %s: %s", source,
+                   sfd < 0 ? strerror(errno) : "not a regular file");
+    goto out;
+  }
+  total = (uint64_t)st.st_size;
+  if(platform_open_media(device, 0, &dfd, NULL) != 0 ||
+     platform_media_size(device, &dev_size, &sector) != 0) {
+    drv_check_fail("cannot open drive %s read-only", device);
+    goto out;
+  }
+  if(dev_size < total) {
+    drv_check_fail("drive %s (%llu bytes) is smaller than the image "
+                   "(%llu bytes)",
+                   device, (unsigned long long)dev_size,
+                   (unsigned long long)total);
+    goto out;
+  }
+  pthread_mutex_lock(&g_drv_check.lock);
+  g_drv_check.total = total;
+  pthread_mutex_unlock(&g_drv_check.lock);
+
+  while(compared < total) {
+    size_t chunk = total - compared > (1024 * 1024)
+                       ? 1024 * 1024
+                       : (size_t)(total - compared);
+
+    if(read_full_at(sfd, sbuf, chunk, compared) != 0 ||
+       read_full_at(dfd, dbuf, chunk, compared) != 0) {
+      drv_check_fail("compare read failed at +%llu: %s",
+                     (unsigned long long)compared, strerror(errno));
+      goto out;
+    }
+    for(size_t off = 0; off < chunk; off += 512) {
+      size_t n = chunk - off > 512 ? 512 : chunk - off;
+
+      if(memcmp(sbuf + off, dbuf + off, n) != 0) {
+        diff_sectors++;
+        if(first_diff < 0) {
+          size_t k = 0;
+
+          while(k < n && sbuf[off + k] == dbuf[off + k]) {
+            k++;
+          }
+          first_diff = (int64_t)(compared + off + k);
+        }
+      }
+    }
+    compared += chunk;
+    pthread_mutex_lock(&g_drv_check.lock);
+    g_drv_check.compared     = compared;
+    g_drv_check.diff_sectors = diff_sectors;
+    g_drv_check.first_diff   = first_diff;
+    pthread_mutex_unlock(&g_drv_check.lock);
+  }
+
+  pthread_mutex_lock(&g_drv_check.lock);
+  g_drv_check.state = diff_sectors ? 3 : 2;
+  g_drv_check.busy  = 0;
+  pthread_mutex_unlock(&g_drv_check.lock);
+
+out:
+  if(sfd >= 0) {
+    close(sfd);
+  }
+  if(dfd >= 0) {
+    close(dfd);
+  }
+  free(sbuf);
+  free(dbuf);
+  return NULL;
+}
+
+static void
+image_check_json(sbuf_t *b) {
+  char path[PATH_MAX], expected[65], computed[65], error[256];
+  int  busy, state;
+  uint64_t done, total;
+
+  pthread_mutex_lock(&g_img_check.lock);
+  busy = g_img_check.busy;
+  state = g_img_check.state;
+  done = g_img_check.done;
+  total = g_img_check.total;
+  snprintf(path, sizeof(path), "%s", g_img_check.path);
+  snprintf(expected, sizeof(expected), "%s", g_img_check.expected);
+  snprintf(computed, sizeof(computed), "%s", g_img_check.computed);
+  snprintf(error, sizeof(error), "%s", g_img_check.error);
+  pthread_mutex_unlock(&g_img_check.lock);
+
+  sbuf_printf(b, "{\"state\":%d,\"busy\":%s,\"done\":%llu,\"total\":%llu,"
+                 "\"path\":",
+              state, busy ? "true" : "false", (unsigned long long)done,
+              (unsigned long long)total);
+  sbuf_json_string(b, path);
+  sbuf_puts(b, ",\"expected\":");
+  sbuf_json_string(b, expected);
+  sbuf_puts(b, ",\"computed\":");
+  sbuf_json_string(b, computed);
+  sbuf_puts(b, ",\"error\":");
+  sbuf_json_string(b, error);
+  sbuf_putc(b, '}');
+}
+
+static void
+drive_check_json(sbuf_t *b) {
+  char source[PATH_MAX], device[64], error[256];
+  int  busy, state;
+  uint64_t compared, total, diff_sectors;
+  int64_t first_diff;
+
+  pthread_mutex_lock(&g_drv_check.lock);
+  busy = g_drv_check.busy;
+  state = g_drv_check.state;
+  compared = g_drv_check.compared;
+  total = g_drv_check.total;
+  diff_sectors = g_drv_check.diff_sectors;
+  first_diff = g_drv_check.first_diff;
+  snprintf(source, sizeof(source), "%s", g_drv_check.source);
+  snprintf(device, sizeof(device), "%s", g_drv_check.device);
+  snprintf(error, sizeof(error), "%s", g_drv_check.error);
+  pthread_mutex_unlock(&g_drv_check.lock);
+
+  sbuf_printf(b, "{\"state\":%d,\"busy\":%s,\"compared\":%llu,\"total\":%llu,"
+                 "\"diff_sectors\":%llu,\"first_diff\":%lld,\"source\":",
+              state, busy ? "true" : "false",
+              (unsigned long long)compared, (unsigned long long)total,
+              (unsigned long long)diff_sectors, (long long)first_diff);
+  sbuf_json_string(b, source);
+  sbuf_puts(b, ",\"device\":");
+  sbuf_json_string(b, device);
+  sbuf_puts(b, ",\"error\":");
+  sbuf_json_string(b, error);
+  sbuf_putc(b, '}');
+}
+
 static void
 status_json(sbuf_t *b, int view_only) {
   refresh_scans(0);
@@ -620,6 +948,10 @@ status_json(sbuf_t *b, int view_only) {
   presets_json(b);
   sbuf_puts(b, ",\"update\":");
   update_json(b);
+  sbuf_puts(b, ",\"image_check\":");
+  image_check_json(b);
+  sbuf_puts(b, ",\"drive_check\":");
+  drive_check_json(b);
   pthread_mutex_lock(&g_scan_lock);
   sbuf_putc(b, ',');
   scan_state_json(b);
@@ -1201,6 +1533,138 @@ h_drive_submit(http_req_t *req, int operation) {
 }
 
 static void
+h_image_check(http_req_t *req) {
+  char source[PATH_MAX] = "", sha[65] = "";
+  int  found = 0;
+
+  if(!req->body ||
+     json_get_str(req->body, "source", source, sizeof(source)) != 0 ||
+     !source[0]) {
+    flash_result(req, -1, "Expected a source image path");
+    return;
+  }
+  if(json_key_present(req->body, "sha256") &&
+     json_get_str(req->body, "sha256", sha, sizeof(sha)) != 0) {
+    flash_result(req, -1, "Expected a SHA-256 string");
+    return;
+  }
+  if(sha[0] && !sha256_is_hex64(sha)) {
+    flash_result(req, -1, "SHA-256 must be exactly 64 hex characters");
+    return;
+  }
+  pthread_mutex_lock(&g_scan_lock);
+  for(int i = 0; i < g_nimages; i++) {
+    if(!strcmp(g_images[i].path, source)) {
+      found = 1;
+      break;
+    }
+  }
+  pthread_mutex_unlock(&g_scan_lock);
+  if(!found) {
+    flash_result(req, -1,
+                 "Image is not in the current image list; rescan and "
+                 "try again");
+    return;
+  }
+  if(!sha[0]) {
+    download_preset_reference(source, sha);
+  }
+  pthread_mutex_lock(&g_img_check.lock);
+  if(g_img_check.busy) {
+    pthread_mutex_unlock(&g_img_check.lock);
+    flash_result(req, -2, "An image check is already running");
+    return;
+  }
+  memset(g_img_check.path, 0, sizeof(g_img_check.path));
+  memset(g_img_check.expected, 0, sizeof(g_img_check.expected));
+  memset(g_img_check.computed, 0, sizeof(g_img_check.computed));
+  memset(g_img_check.error, 0, sizeof(g_img_check.error));
+  snprintf(g_img_check.path, sizeof(g_img_check.path), "%s", source);
+  snprintf(g_img_check.expected, sizeof(g_img_check.expected), "%s", sha);
+  g_img_check.done  = 0;
+  g_img_check.total = 0;
+  g_img_check.state = 1;
+  g_img_check.busy  = 1;
+  pthread_mutex_unlock(&g_img_check.lock);
+
+  {
+    pthread_t thread;
+
+    if(pthread_create(&thread, NULL, image_check_task, NULL) != 0) {
+      img_check_fail("cannot start the image check thread");
+      flash_result(req, -1, "Cannot start the image check");
+      return;
+    }
+    pthread_detach(thread);
+  }
+  flash_result(req, 0, "");
+}
+
+static void
+h_drive_compare(http_req_t *req) {
+  char source[PATH_MAX] = "", device[64] = "";
+  int  found_src = 0, found_dev = 0;
+
+  if(!req->body ||
+     json_get_str(req->body, "source", source, sizeof(source)) != 0 ||
+     json_get_str(req->body, "device", device, sizeof(device)) != 0 ||
+     !source[0] || !device[0]) {
+    flash_result(req, -1, "Expected source and device strings");
+    return;
+  }
+  pthread_mutex_lock(&g_scan_lock);
+  for(int i = 0; i < g_nimages; i++) {
+    if(!strcmp(g_images[i].path, source)) {
+      found_src = 1;
+      break;
+    }
+  }
+  for(int i = 0; i < g_ndrives; i++) {
+    if(!strcmp(g_drives[i].path, device)) {
+      found_dev = 1;
+      break;
+    }
+  }
+  pthread_mutex_unlock(&g_scan_lock);
+  if(!found_src || !found_dev) {
+    flash_result(req, -1,
+                 "Source image or drive is not in the current list; "
+                 "rescan and try again");
+    return;
+  }
+  pthread_mutex_lock(&g_drv_check.lock);
+  if(g_drv_check.busy) {
+    pthread_mutex_unlock(&g_drv_check.lock);
+    flash_result(req, -2, "A drive comparison is already running");
+    return;
+  }
+  memset(g_drv_check.source, 0, sizeof(g_drv_check.source));
+  memset(g_drv_check.device, 0, sizeof(g_drv_check.device));
+  memset(g_drv_check.error, 0, sizeof(g_drv_check.error));
+  snprintf(g_drv_check.source, sizeof(g_drv_check.source), "%s", source);
+  snprintf(g_drv_check.device, sizeof(g_drv_check.device), "%s", device);
+  g_drv_check.compared     = 0;
+  g_drv_check.total        = 0;
+  g_drv_check.diff_sectors = 0;
+  g_drv_check.first_diff   = -1;
+  g_drv_check.state        = 1;
+  g_drv_check.busy         = 1;
+  pthread_mutex_unlock(&g_drv_check.lock);
+
+  {
+    pthread_t thread;
+
+    if(pthread_create(&thread, NULL, drive_compare_task, NULL) != 0) {
+      drv_check_fail("cannot start the comparison thread");
+      flash_result(req, -1, "Cannot start the comparison");
+      return;
+    }
+    pthread_detach(thread);
+  }
+  flash_result(req, 0, "");
+}
+
+static void
 h_status(http_req_t *req) {
   sbuf_t b;
 
@@ -1295,7 +1759,13 @@ operations_busy(void) {
   flash_snapshot(&g_job, &flash);
   download_status(&download);
   update_status(&update);
-  return flash.busy || download.busy || update.busy;
+  pthread_mutex_lock(&g_img_check.lock);
+  int img_busy = g_img_check.busy;
+  pthread_mutex_unlock(&g_img_check.lock);
+  pthread_mutex_lock(&g_drv_check.lock);
+  int drv_busy = g_drv_check.busy;
+  pthread_mutex_unlock(&g_drv_check.lock);
+  return flash.busy || download.busy || update.busy || img_busy || drv_busy;
 }
 
 static void
@@ -1464,6 +1934,14 @@ api_handle(http_req_t *req) {
   if(!strcmp(req->method, "POST") && !strcmp(p, "/api/rescan")) {
     refresh_scans(1);
     flash_result(req, 0, "");
+    return;
+  }
+  if(!strcmp(req->method, "POST") && !strcmp(p, "/api/image/check")) {
+    h_image_check(req);
+    return;
+  }
+  if(!strcmp(req->method, "POST") && !strcmp(p, "/api/drive/compare")) {
+    h_drive_compare(req);
     return;
   }
   if(!strcmp(req->method, "POST") && !strcmp(p, "/api/flash/preview")) {

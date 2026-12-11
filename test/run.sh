@@ -775,6 +775,96 @@ print("sanitize wiped and verified the whole drive; tail is fill stream")
 EOF
 [ $? -eq 0 ] && ok "sanitize verified whole-drive wipe" || bad "sanitize whole-drive wipe"
 
+say "=== 6g. SHA-only check + drive-vs-image compare (read-only) ==="
+python3 - "$SB" "$PORT" "$KEY" <<'EOF'
+import hashlib, json, os, sys, time, urllib.request
+sb, port, key = sys.argv[1], sys.argv[2], sys.argv[3]
+H = {"X-UsbIsoKey": key, "Content-Type": "application/json"}
+def api(method, path, body=None):
+    req = urllib.request.Request(
+        "http://127.0.0.1:%s%s" % (port, path),
+        data=json.dumps(body).encode() if body is not None else None,
+        headers=H, method=method)
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return r.status, json.loads(r.read().decode())
+def wait_check(field):
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        _, st = api("GET", "/api/status")
+        c = st[field]
+        if not c["busy"]:
+            return c
+        time.sleep(0.05)
+    raise AssertionError("timeout waiting for %s" % field)
+
+src_path = os.path.join(sb, "images/mbr.iso")
+want = hashlib.sha256(open(src_path, "rb").read()).hexdigest()
+dev_path = os.path.join(sb, "dev/da3")  # sanitized mbr.iso from 6f
+
+code, _ = api("POST", "/api/image/check", {"source": src_path, "sha256": want})
+assert code == 202, code
+c = wait_check("image_check")
+assert c["state"] == 2 and c["computed"] == want, c
+
+code, _ = api("POST", "/api/image/check",
+              {"source": src_path, "sha256": "0" * 64})
+assert code == 202, code
+c = wait_check("image_check")
+assert c["state"] == 3, c
+
+code, _ = api("POST", "/api/image/check", {"source": src_path, "sha256": ""})
+assert code == 202, code
+c = wait_check("image_check")
+assert c["state"] == 2 and c["computed"] == want and c["expected"] == "", c
+
+code, _ = api("POST", "/api/drive/compare",
+              {"source": src_path, "device": dev_path})
+assert code == 202, code
+c = wait_check("drive_check")
+assert c["state"] == 2 and c["diff_sectors"] == 0, c
+
+# Corrupt one byte inside the image region: compare must localize it.
+with open(dev_path, "r+b") as f:
+    f.seek(100000)
+    orig = f.read(1)
+    f.seek(100000)
+    f.write(bytes([orig[0] ^ 0xFF]))
+code, _ = api("POST", "/api/drive/compare",
+              {"source": src_path, "device": dev_path})
+assert code == 202, code
+c = wait_check("drive_check")
+assert c["state"] == 3 and c["first_diff"] == 100000 and c["diff_sectors"] >= 1, c
+print("image check + drive compare verified")
+EOF
+[ $? -eq 0 ] && ok "SHA-only check and drive compare verified" || bad "SHA check / drive compare"
+
+say "=== 6h. custom GUID in place on an exact-fit GPT ==="
+python3 - "$SB" <<'EOF'
+import os, sys
+with open(os.path.join(sys.argv[1], "dev/da1"), "r+b") as f:
+    f.truncate(4 * 1024 * 1024)
+EOF
+out=$(flash "$SB/dev/da1" "$SB/images/gpt.iso" \
+  '{"fill":false,"uuid":"custom","guid":"123e4567-e89b-42d3-a456-426614174000"}')
+echo "$out" | grep -q 202 && ok "exact-fit custom flash accepted" || bad "exact-fit custom: $out"
+st=$(wait_job)
+[ "$st" = done ] && ok "exact-fit custom job: $st" || bad "exact-fit custom job: $st"
+python3 - "$SB" <<'EOF'
+import struct, sys, os, uuid
+sb = sys.argv[1]
+src = open(os.path.join(sb, "images/gpt.iso"), "rb").read()
+disk = open(os.path.join(sb, "dev/da1"), "rb").read()
+want = uuid.UUID("123e4567-e89b-42d3-a456-426614174000").bytes_le
+assert disk[512+56:512+72] == want, "disk GUID is not the custom GUID"
+src_alt = struct.unpack_from("<Q", src, 512+32)[0]
+dev_alt = struct.unpack_from("<Q", disk, 512+32)[0]
+assert dev_alt == src_alt, "backup GPT moved on an exact-fit drive"
+bhdr = disk[dev_alt*512:dev_alt*512+512]
+assert bhdr[56:72] == want, "backup header GUID is not the custom GUID"
+print("exact-fit GPT rewritten in place with custom GUID")
+EOF
+[ $? -eq 0 ] && ok "exact-fit custom GUID verified" || bad "exact-fit custom GUID"
+
 say "=== 7. oversize image is rejected (preview or job) ==="
 # Bad size may reject at preview (no token/final) or, if preview lets
 # it through, as a job error -- either way nothing may be written.

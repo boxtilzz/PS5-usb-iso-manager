@@ -256,9 +256,11 @@ function updateActions() {
   if (preset.disabled) preset.checked = false;
   $("opt-sanitize").disabled = readOnly || preset.checked;
   $("custom-flash-options").disabled = preset.checked || !img || readOnly;
+  $("btn-img-check").disabled = !img || readOnly || S.busy || S.previewPending;
 
   if (!img || !drv) {
     btn.disabled = true;
+    $("btn-compare").disabled = true;
     sum.textContent = drv && !unavailable && drv.recoverable !== false &&
       drv.mounts_known === true && !(drv.mounts || []).length
       ? "USB detected but not mounted. For PS5 storage, Restore FAT32 erases this drive. If you need its files, stop and back them up on another computer."
@@ -273,6 +275,7 @@ function updateActions() {
     esc(drv.path) + "</b> · " + mode;
 
   btn.disabled = S.busy || S.previewPending || unavailable;
+  $("btn-compare").disabled = btn.disabled;
 }
 
 /* ---------------------------------------------------------------- */
@@ -627,6 +630,60 @@ function downloadChecksum(input, name) {
   return hash;
 }
 
+var DL_HISTORY_KEY = "usbiso-download-history";
+
+function downloadHistory() {
+  try {
+    var v = JSON.parse(localStorage.getItem(DL_HISTORY_KEY) || "[]");
+    return Array.isArray(v) ? v : [];
+  } catch (e) {
+    return [];
+  }
+}
+
+function renderDownloadHistory() {
+  var list = $("download-history");
+
+  if (!list) return;
+  list.innerHTML = "";
+  downloadHistory().forEach(function (e) {
+    var o;
+
+    if (!e || !e.url) return;
+    o = document.createElement("option");
+    o.value = e.url;
+    o.label = e.name || "";
+    list.appendChild(o);
+  });
+}
+
+/* Controller browsers make retyping long URLs painful: remember
+ * recent custom downloads in this browser profile and offer them
+ * in the URL field's dropdown; prefill the most recent one. */
+function rememberDownload(url, name) {
+  var h;
+
+  if (!url) return;
+  h = downloadHistory().filter(function (e) { return e && e.url !== url; });
+  h.unshift({ url: url, name: name || "" });
+  try {
+    localStorage.setItem(DL_HISTORY_KEY, JSON.stringify(h.slice(0, 5)));
+  } catch (e) {}
+  renderDownloadHistory();
+}
+
+function restoreDownloads() {
+  var h, urlEl, nameEl;
+
+  renderDownloadHistory();
+  h = downloadHistory();
+  if (!h.length || !h[0].url) return;
+  urlEl = $("download-url");
+  if (urlEl && !urlEl.value) urlEl.value = h[0].url;
+  nameEl = $("download-name");
+  if (nameEl && !nameEl.value) nameEl.value = h[0].name || "";
+}
+
 function startDownload(e) {
   e.preventDefault();
   var button = $("download-start");
@@ -652,6 +709,7 @@ function startDownload(e) {
   button.disabled = true;
   return api(route, body).then(function (r) {
     if (r.status === 202) {
+      rememberDownload(body.url, body.name);
       poll();
     } else {
       button.disabled = false;
@@ -742,6 +800,53 @@ function stopForUpdate(restart) {
   });
 }
 
+function renderImageCheck(st) {
+  var c = st.image_check;
+  var el;
+  if (!c) return;
+  el = $("img-check-status");
+  if (c.busy) {
+    el.className = "hint";
+    el.textContent = "Checking SHA-256… " + fmtBytes(c.done) +
+      (c.total ? " / " + fmtBytes(c.total) : "");
+  } else if (c.state === 2) {
+    el.className = "hint";
+    el.textContent = (c.expected ? "SHA-256 matches: " : "Computed SHA-256: ") +
+      c.computed;
+  } else if (c.state === 3) {
+    el.className = "hint error";
+    el.textContent = "SHA-256 mismatch. Computed: " + c.computed +
+      " Expected: " + c.expected;
+  } else if (c.state === 4) {
+    el.className = "hint error";
+    el.textContent = c.error || "Image check failed.";
+  }
+}
+
+function renderDriveCheck(st) {
+  var c = st.drive_check;
+  var el;
+  if (!c) return;
+  el = $("drive-check-status");
+  if (c.busy) {
+    el.className = "hint";
+    el.textContent = "Comparing drive with image… " + fmtBytes(c.compared) +
+      (c.total ? " / " + fmtBytes(c.total) : "");
+  } else if (c.state === 2) {
+    el.className = "hint";
+    el.textContent = "Drive matches the image exactly (" +
+      fmtBytes(c.compared) + " compared).";
+  } else if (c.state === 3) {
+    el.className = "hint error";
+    el.textContent = "Drive differs from image: " + c.diff_sectors +
+      " sector(s) differ, first at byte " + c.first_diff +
+      ". If IDs were changed when flashing, those sectors differ legitimately.";
+  } else if (c.state === 4) {
+    el.className = "hint error";
+    el.textContent = c.error || "Comparison failed.";
+  }
+}
+
 function poll() {
   if (S.stopped) return;
   api("/api/status").then(function (r) {
@@ -759,6 +864,8 @@ function poll() {
     renderDownload(r.json.download);
     renderPresetInfo();
     renderUpdate(r.json);
+    renderImageCheck(r.json);
+    renderDriveCheck(r.json);
     $("btn-quit").hidden = !!r.json.view_only;
     $("btn-quit").disabled = S.busy ||
       !!(r.json.download && r.json.download.busy) ||
@@ -915,6 +1022,35 @@ window.addEventListener("DOMContentLoaded", function () {
   $("btn-reset").addEventListener("click", openResetModal);
   $("btn-restore").addEventListener("click", function () { openEraseModal(true); });
   $("btn-inspect").addEventListener("click", inspectReset);
+  $("btn-img-check").addEventListener("click", function () {
+    var img = selectedImage();
+    var sha;
+
+    if (!img) return;
+    sha = ($("opt-sha").value || "").trim().toLowerCase().replace(/[\s-]/g, "");
+    api("/api/image/check", { source: img.path, sha256: sha })
+      .then(function (r) {
+        if (r.status !== 202) {
+          showAlert(r.json.error || "Could not start the image check.");
+        }
+        poll();
+      })
+      .catch(function () { showAlert("Could not start the image check."); });
+  });
+  $("btn-compare").addEventListener("click", function () {
+    var img = selectedImage();
+    var drv = selectedDrive();
+
+    if (!img || !drv) return;
+    api("/api/drive/compare", { source: img.path, device: drv.path })
+      .then(function (r) {
+        if (r.status !== 202) {
+          showAlert(r.json.error || "Could not start the comparison.");
+        }
+        poll();
+      })
+      .catch(function () { showAlert("Could not start the comparison."); });
+  });
   $("m-cancel").addEventListener("click", closeModal);
   $("modal").addEventListener("click", function (e) {
     if (e.target === this) closeModal();
@@ -944,5 +1080,6 @@ window.addEventListener("DOMContentLoaded", function () {
   });
 
   applyDownloadSource();
+  restoreDownloads();
   poll();
 });

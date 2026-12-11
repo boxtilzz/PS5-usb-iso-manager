@@ -38,6 +38,10 @@
         No images found. Put an <b>.iso</b>, <b>.img</b> or <b>.pup</b> on a USB
         stick or in <span class="mono">/data/PS5ISOManagerDownloads</span>, or download one below.
       </div>
+      <div class="diag-actions">
+        <button id="btn-img-check" type="button" class="btn small" disabled>Check SHA-256 of selected image</button>
+      </div>
+      <p id="img-check-status" class="hint" role="status"></p>
       <details class="download" open>
         <summary>Download an image</summary>
         <form id="download-form">
@@ -59,8 +63,9 @@
           </div>
           <fieldset id="download-custom" hidden disabled>
           <label>Download link
-            <input id="download-url" type="text" maxlength="4095" required
+            <input id="download-url" type="text" maxlength="4095" required list="download-history"
                    placeholder="https://mirror.example/linux.iso" autocomplete="off" spellcheck="false">
+            <datalist id="download-history"></datalist>
           </label>
           <label>Save as
             <input id="download-name" type="text" maxlength="127" required
@@ -97,7 +102,9 @@
     <div id="flash-summary" class="summary">Select a drive</div>
     <button id="btn-restore" class="btn danger" type="button" disabled>Restore FAT32 (erases USB)</button>
     <button id="btn-flash" class="btn primary" disabled>Flash image</button>
+    <button id="btn-compare" class="btn small" type="button" disabled>Compare drive with image</button>
   </div>
+  <p id="drive-check-status" class="hint" role="status"></p>
 
   <details class="card options">
     <summary>Advanced options</summary>
