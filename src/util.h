@@ -54,6 +54,7 @@ void fmt_duration(uint64_t seconds, char *out, size_t outsz);
 /* Minimal JSON field readers for flat request objects. Return 0 on success. */
 int json_get_str(const char *json, const char *key, char *out, size_t outsz);
 int json_get_bool(const char *json, const char *key, int *out);
+int json_get_i64(const char *json, const char *key, int64_t *out);
 
 const char *path_basename(const char *path);
 int path_is_within(const char *path, const char *root);

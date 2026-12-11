@@ -104,13 +104,30 @@ var imgListSig = null;
 /* Two-press delete for app-folder images: the first press arms the
  * button ("Press Delete again to erase file") for 5 seconds; the
  * second press erases the file.  USB-mount images show no button. */
+function imgIdentity(img) {
+  return (img.ino || 0) + ":" + (img.size || 0) + ":" + (img.mtime_sec || 0);
+}
+
 function deleteImage(img, button) {
   var now = Date.now();
 
   if (S.delArm && S.delArm.path === img.path && now < S.delArm.until) {
+    if (S.delArm.ident !== imgIdentity(img)) {
+      /* The file at this path changed since the operator armed
+       * the delete: never confirm against a file they did not
+       * see. Disarm and make them review the refreshed list. */
+      S.delArm = null;
+      showAlert("This image changed since you armed Delete, so " +
+                "nothing was deleted. Review the list and try again.");
+      renderImages();
+      return;
+    }
     S.delArm = null;
     if (button) button.disabled = true;
-    api("/api/image/delete", { path: img.path }).then(function (r) {
+    api("/api/image/delete", {
+      path: img.path, ino: img.ino || 0, size: img.size || 0,
+      mtime_sec: img.mtime_sec || 0
+    }).then(function (r) {
       if (r.json && r.json.error) {
         showAlert(r.json.error);
         poll();
@@ -124,7 +141,8 @@ function deleteImage(img, button) {
     });
     return;
   }
-  S.delArm = { path: img.path, until: now + 5000 };
+  S.delArm = { path: img.path, ident: imgIdentity(img),
+               until: now + 5000 };
   if (button) {
     button.textContent = "Press Delete again to erase file";
     button.classList.add("armed");
@@ -186,7 +204,8 @@ function renderImages() {
       var delBtn = document.createElement("button");
 
       delBtn.className = "btn danger small img-delete";
-      if (S.delArm && S.delArm.path === img.path) {
+      if (S.delArm && S.delArm.path === img.path &&
+          S.delArm.ident === imgIdentity(img)) {
         delBtn.textContent = "Press Delete again to erase file";
         delBtn.classList.add("armed");
       } else {

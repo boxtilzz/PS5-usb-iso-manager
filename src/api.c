@@ -2245,9 +2245,10 @@ image_stat_matches(const image_info_t *img, const struct stat *st) {
 }
 
 /* Delete one image file from an app download folder (never a USB
- * mount).  The file must be in the current scan snapshot and still
- * match its scanned identity (dev/ino/size/mtime) when re-stat'ed
- * through its parent dirfd with AT_SYMLINK_NOFOLLOW. */
+ * mount).  The request must carry the identity (ino/size/mtime)
+ * from the listing the operator confirmed; it must match the
+ * current scan snapshot, and the file is re-stat'ed through its
+ * parent dirfd with AT_SYMLINK_NOFOLLOW before unlinkat. */
 static void
 h_image_delete(http_req_t *req) {
   char         path[512];
@@ -2256,6 +2257,7 @@ h_image_delete(http_req_t *req) {
   image_info_t img;
   int          found = 0;
   int          pfd;
+  int64_t      req_ino = -1, req_size = -1, req_mtime = -1;
 
   if(operations_busy()) {
     flash_result(req, -2, "Wait for the current operation to finish");
@@ -2281,6 +2283,23 @@ h_image_delete(http_req_t *req) {
     flash_result(req, -1,
                  "Image is not in the current image list; rescan and "
                  "try again");
+    return;
+  }
+  /* The confirm must name the exact file the operator saw when
+   * they armed it (ino/size/mtime from that listing). A path-only
+   * confirm could delete a replacement file that landed during
+   * the arm window after a rescan. */
+  if(json_get_i64(req->body, "ino", &req_ino) != 0 ||
+     json_get_i64(req->body, "size", &req_size) != 0 ||
+     json_get_i64(req->body, "mtime_sec", &req_mtime) != 0) {
+    flash_result(req, -1, "Image identity required; rescan and try again");
+    return;
+  }
+  if((uint64_t)req_ino != img.ino || (uint64_t)req_size != img.size ||
+     req_mtime != img.mtime_sec) {
+    flash_result(req, -1,
+                 "Image changed since you confirmed it; review the "
+                 "refreshed list and try again");
     return;
   }
   if(!scan_image_in_app_roots(img.path)) {

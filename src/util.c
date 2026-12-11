@@ -326,6 +326,29 @@ json_get_bool(const char *json, const char *key, int *out) {
   return -1;
 }
 
+int
+json_get_i64(const char *json, const char *key, int64_t *out) {
+  const char *p = json_find(json, key);
+  char       *end = NULL;
+  long long   v;
+
+  if(!p) {
+    return -1;
+  }
+  while(*p == ' ' || *p == '\t') {
+    p++;
+  }
+  if(!(*p == '-' || (*p >= '0' && *p <= '9'))) {
+    return -1;
+  }
+  v = strtoll(p, &end, 10);
+  if(end == p) {
+    return -1;
+  }
+  *out = (int64_t)v;
+  return 0;
+}
+
 const char *
 path_basename(const char *path) {
   const char *p;

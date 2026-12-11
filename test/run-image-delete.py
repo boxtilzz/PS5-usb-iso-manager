@@ -110,11 +110,32 @@ def main():
                 assert code == 400, (code, err)
                 print("ok: unlisted/symlink paths refused")
 
+                # Identity-bound confirm: the request must name the
+                # exact file (ino/size/mtime) from the listing.
+                def ident(p):
+                    _, st = api("/api/status")
+                    for i in st.get("images", []):
+                        if i["path"] == str(p):
+                            return {"path": i["path"], "ino": i["ino"],
+                                    "size": i["size"],
+                                    "mtime_sec": i["mtime_sec"]}
+                    raise AssertionError(f"{p} not listed")
+
+                aside = ident(root / "a.iso")
+                code, err = api("/api/image/delete", {"path": str(root / "a.iso")})
+                assert code == 400 and "identity required" in err["error"], (code, err)
+                assert (root / "a.iso").exists()
+                wrong = dict(aside, ino=aside["ino"] + 1)
+                code, err = api("/api/image/delete", wrong)
+                assert code == 400 and "changed since" in err["error"], (code, err)
+                assert (root / "a.iso").exists()
+                print("ok: delete confirm bound to file identity")
+
                 # Real deletes, including nested path.
-                code, r = api("/api/image/delete", {"path": str(root / "a.iso")})
+                code, r = api("/api/image/delete", aside)
                 assert code == 200 and r.get("ok") and r.get("bytes") == 4096, (code, r)
                 assert not (root / "a.iso").exists()
-                code, r = api("/api/image/delete", {"path": str(root / "sub" / "b.img")})
+                code, r = api("/api/image/delete", ident(root / "sub" / "b.img"))
                 assert code == 200 and r.get("ok"), (code, r)
                 assert not (root / "sub" / "b.img").exists()
                 print("ok: deletes removed files (root + nested)")
