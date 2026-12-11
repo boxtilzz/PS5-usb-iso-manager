@@ -105,6 +105,7 @@
       <button id="btn-inspect" class="btn small" type="button" disabled>Inspect only</button>
       <button id="btn-reset" class="btn danger" type="button" disabled>Erase to empty GPT</button>
     </div>
+    <p class="hint">Erase and Restore always verify, and ignore the flash options below.</p>
     <label class="opt">
       <input id="pc-recovery-preset" type="checkbox" disabled>
       <span>Clean Linux recovery USB</span>
@@ -124,11 +125,11 @@
       <span>Wipe entire drive first</span>
       <em class="hint">slow, most thorough</em></label>
     <label class="opt"><input type="checkbox" id="opt-uuid">
-      <span>Randomize drive IDs</span>
-      <em class="hint">GPT/MBR ids + FAT/NTFS volume serials</em></label>
+      <span>Change drive IDs</span>
+      <em class="hint">random — or derived from the exact custom GUID below (disk GUID, partition GUIDs, MBR signature, filesystem serials)</em></label>
     <div id="uuid-custom" class="uuid-custom hidden">
       <input type="text" id="opt-guid" placeholder="Custom GUID, e.g. 123e4567-e89b-42d3-a456-426614174000" spellcheck="false">
-      <div class="hint">Used for the GPT disk GUID / MBR disk signature.</div>
+      <div class="hint">Used exactly for the GPT disk GUID / MBR disk signature; partition GUIDs and filesystem serials are derived from it.</div>
     </div>
     <label class="opt"><input type="checkbox" id="opt-dry">
       <span>Dry run (no writes)</span>

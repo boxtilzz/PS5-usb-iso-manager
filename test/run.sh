@@ -696,7 +696,7 @@ echo "$out" | grep -q 202 && ok "custom-GUID flash accepted" || bad "custom GUID
 st=$(wait_job)
 [ "$st" = done ] && ok "custom GUID job: $st" || bad "custom GUID job: $st"
 python3 - "$SB" <<'EOF'
-import sys, os
+import sys, os, struct
 sb = sys.argv[1]
 src  = open(os.path.join(sb, "images/mbr.iso"), "rb").read()
 disk = open(os.path.join(sb, "dev/da3"), "rb").read()
@@ -706,6 +706,46 @@ assert disk[440:444] == bytes([0x67, 0x45, 0x3e, 0x12]), \
 print("custom GUID applied to MBR disk signature")
 EOF
 [ $? -eq 0 ] && ok "custom GUID verified" || bad "custom GUID"
+
+say "=== 6d. custom GUID derives partition + filesystem IDs (GPT) ==="
+out=$(flash "$SB/dev/da0" "$SB/images/gpt.iso" \
+  '{"fill":false,"uuid":"custom","guid":"123e4567-e89b-42d3-a456-426614174000"}')
+echo "$out" | grep -q 202 && ok "custom-GUID GPT flash accepted" || bad "custom GPT: $out"
+st=$(wait_job)
+[ "$st" = done ] && ok "custom GUID GPT job: $st" || bad "custom GUID GPT job: $st"
+python3 - "$SB" <<'EOF'
+import struct, sys, os, uuid
+sb = sys.argv[1]
+disk = open(os.path.join(sb, "dev/da0"), "rb").read()
+want = uuid.UUID("123e4567-e89b-42d3-a456-426614174000").bytes_le
+assert disk[512+56:512+72] == want, "GPT disk GUID is not the custom GUID"
+ents_lba = struct.unpack_from("<Q", disk, 512+72)[0]
+esz = struct.unpack_from("<I", disk, 512+84)[0]
+first = disk[ents_lba*512:ents_lba*512+esz]
+assert any(first[:16]), "first GPT entry is not a used partition"
+want_part = bytearray(want); want_part[15] += 1
+assert first[16:32] == bytes(want_part), \
+    "partition GUID is not derived from the custom GUID"
+print("custom GPT disk GUID and derived partition GUID verified")
+EOF
+[ $? -eq 0 ] && ok "custom GUID derived IDs verified" || bad "custom GUID derived IDs"
+
+say "=== 6e. custom GUID derives exFAT volume serial ==="
+out=$(flash "$SB/dev/da3" "$SB/images/exfat.iso" \
+  '{"fill":false,"uuid":"custom","guid":"123e4567-e89b-42d3-a456-426614174000"}')
+echo "$out" | grep -q 202 && ok "custom-GUID exFAT flash accepted" || bad "custom exFAT: $out"
+st=$(wait_job)
+[ "$st" = done ] && ok "custom GUID exFAT job: $st" || bad "custom GUID exFAT job: $st"
+python3 - "$SB" <<'EOF'
+import sys, os, uuid
+sb = sys.argv[1]
+disk = open(os.path.join(sb, "dev/da3"), "rb").read()
+want = uuid.UUID("123e4567-e89b-42d3-a456-426614174000").bytes_le
+assert disk[3:11] == b"EXFAT   ", "no exFAT boot sector on device"
+assert disk[100:104] == want[:4], "exFAT serial is not derived from the custom GUID"
+print("custom GUID derived exFAT serial verified")
+EOF
+[ $? -eq 0 ] && ok "custom GUID exFAT serial verified" || bad "custom GUID exFAT serial"
 
 say "=== 7. oversize image is rejected (preview or job) ==="
 # Bad size may reject at preview (no token/final) or, if preview lets

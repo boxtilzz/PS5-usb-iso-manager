@@ -202,6 +202,25 @@ guid_from_hex(const char *hex, unsigned char out[16]) {
   return 0;
 }
 
+/* Deterministic per-partition GUID derived from a custom disk GUID:
+ * a copy with (index + 1) added to the trailing four bytes
+ * (big-endian carry).  Used only in CUSTOM mode so partition IDs
+ * are specific-but-distinct instead of silently random when the
+ * user asked for a specific GUID. */
+static void
+guid_derive(const unsigned char base[16], uint32_t index,
+            unsigned char out[16]) {
+  uint32_t add = index + 1;
+
+  memcpy(out, base, 16);
+  for(int i = 15; i >= 12 && add; i--) {
+    uint32_t v = (uint32_t)out[i] + add;
+
+    out[i] = (unsigned char)(v & 0xffu);
+    add    = v >> 8;
+  }
+}
+
 /* ------------------------------------------------------------------ */
 /* patch management                                                    */
 /* ------------------------------------------------------------------ */
@@ -519,7 +538,6 @@ static int
 detect_and_patch_fs(image_patchset_t *ps, int fd, uint64_t part_off,
                     uint64_t part_size, int uuid_mode,
                     const unsigned char *guid, rng_t *rng) {
-  (void)guid;
   unsigned char bs[512];
   int           patch = (uuid_mode != IMAGE_UUID_KEEP);
 
@@ -555,7 +573,7 @@ detect_and_patch_fs(image_patchset_t *ps, int fd, uint64_t part_off,
     }
 
     unsigned char serial[4];
-    rng_bytes(rng, serial, 4);
+    if(uuid_mode == IMAGE_UUID_CUSTOM) memcpy(serial, guid, 4); else rng_bytes(rng, serial, 4);
     memcpy(boot + 100, serial, 4);
     note_serial(ps, "exFAT volume serial", serial, 4);
 
@@ -618,7 +636,11 @@ detect_and_patch_fs(image_patchset_t *ps, int fd, uint64_t part_off,
     }
 
     unsigned char serial[8];
-    rng_bytes(rng, serial, 8);
+    if(uuid_mode == IMAGE_UUID_CUSTOM) {
+      memcpy(serial, guid, 8);
+    } else {
+      rng_bytes(rng, serial, 8);
+    }
     memcpy(bs + 0x48, serial, 8);
     note_serial(ps, "NTFS volume serial", serial, 8);
 
@@ -668,7 +690,7 @@ detect_and_patch_fs(image_patchset_t *ps, int fd, uint64_t part_off,
 
       if(patch) {
         unsigned char serial[4];
-        rng_bytes(rng, serial, 4);
+        if(uuid_mode == IMAGE_UUID_CUSTOM) memcpy(serial, guid, 4); else rng_bytes(rng, serial, 4);
         memcpy(bs + (is32 ? 67 : 39), serial, 4);
         note_serial(ps, is32 ? "FAT32 volume serial" : "FAT volume serial",
                     serial, 4);
@@ -714,7 +736,11 @@ detect_and_patch_fs(image_patchset_t *ps, int fd, uint64_t part_off,
           patch_note(ps, "ext4 metadata_csum: UUID left unchanged");
         } else {
           unsigned char  u[16];
-          rng_bytes(rng, u, 16);
+          if(uuid_mode == IMAGE_UUID_CUSTOM) {
+            memcpy(u, guid, 16);
+          } else {
+            rng_bytes(rng, u, 16);
+          }
           image_patch_t *p = patch_add(ps, part_off + 1024 + 0x68, 16, 0);
           if(p) {
             memcpy(p->data, u, 16);
@@ -837,7 +863,11 @@ gpt_grow_and_reserve(image_patchset_t *ps, int fd, const gpt_t *g,
     memset(e, 0, g->esz);
     memcpy(e, GPT_MSR_TYPE, 16);
     unsigned char u[16];
-    rng_bytes(rng, u, 16);
+    if(uuid_mode == IMAGE_UUID_CUSTOM) {
+      guid_derive(guid, 1000, u);
+    } else {
+      rng_bytes(rng, u, 16);
+    }
     memcpy(e + 16, u, 16);
     wr64(e + 32, start);
     wr64(e + 40, last_usable);
@@ -865,6 +895,8 @@ gpt_grow_and_reserve(image_patchset_t *ps, int fd, const gpt_t *g,
     }
     memcpy(hdr + 56, dg, 16);
 
+    uint32_t pidx = 0;
+
     for(uint32_t i = 0; i < g->num; i++) {
       const unsigned char *e = entries + (size_t)i * g->esz;
       int used = 0;
@@ -876,7 +908,12 @@ gpt_grow_and_reserve(image_patchset_t *ps, int fd, const gpt_t *g,
       }
       if(used) {
         unsigned char u[16];
-        rng_bytes(rng, u, 16);
+        if(uuid_mode == IMAGE_UUID_CUSTOM) {
+          guid_derive(guid, pidx, u);
+        } else {
+          rng_bytes(rng, u, 16);
+        }
+        pidx++;
         memcpy(entries + (size_t)i * g->esz + 16, u, 16);
       }
     }
@@ -988,6 +1025,8 @@ gpt_rewrite_ids_in_place(image_patchset_t *ps, const gpt_t *g, int uuid_mode,
   }
   memcpy(h + 56, dg, 16);
 
+  uint32_t pidx = 0;
+
   for(uint32_t i = 0; i < g->num; i++) {
     const unsigned char *e = ents + (size_t)i * g->esz;
     int                  used = 0;
@@ -999,7 +1038,12 @@ gpt_rewrite_ids_in_place(image_patchset_t *ps, const gpt_t *g, int uuid_mode,
     }
     if(used) {
       unsigned char u[16];
-      rng_bytes(rng, u, 16);
+      if(uuid_mode == IMAGE_UUID_CUSTOM) {
+        guid_derive(guid, pidx, u);
+      } else {
+        rng_bytes(rng, u, 16);
+      }
+      pidx++;
       memcpy(ents + (size_t)i * g->esz + 16, u, 16);
     }
   }
@@ -1673,6 +1717,14 @@ image_build_patches(int fd, uint64_t image_size, uint64_t device_size,
           patch_note(ps, "GPT backup invalid/corrupt: GUIDs left unchanged");
         }
       }
+      if(!handled && opts->reserve_hidden) {
+        patch_note(ps,
+                   device_size <= image_size
+                       ? "hidden reserve skipped: drive is not larger "
+                         "than the image"
+                       : "hidden reserve skipped: GPT could not be "
+                         "relocated");
+      }
     }
   } else if(have_mbr) {
     ps->table_type = 1;
@@ -1721,6 +1773,12 @@ image_build_patches(int fd, uint64_t image_size, uint64_t device_size,
                    (unsigned long long)ps->reserve_bytes);
         mbr_changed = 1;
       }
+    } else if(opts->reserve_hidden) {
+      patch_note(ps,
+                 device_size <= image_size
+                     ? "hidden reserve skipped: drive is not larger "
+                       "than the image"
+                     : "hidden reserve skipped: no free MBR slot");
     }
 
     if(opts->uuid_mode != IMAGE_UUID_KEEP) {

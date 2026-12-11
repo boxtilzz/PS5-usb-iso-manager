@@ -1332,7 +1332,8 @@ image_worker(flash_job_t *j, int imgfd, int devfd) {
     j->hash_src = hash_src;
     j->hash_out = hash_src;
     snprintf(j->message, sizeof(j->message),
-             "Dry run OK: image readable, %d change(s) planned", j->nnotes);
+             "Dry run OK: image readable, %d patch(es) planned",
+             j->patches.count);
     j->state = FJ_DONE;
     pthread_mutex_unlock(&j->lock);
     goto out;

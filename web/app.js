@@ -428,9 +428,17 @@ function openModal() {
     guid: uuid === "custom" ? guid : "",
     sha256: ($("opt-sha").value || "").trim().toLowerCase().replace(/[\s-]/g, "")
   };
-  var details = preset
+  var optText = preset
+    ? "Clean Linux recovery preset: the flash options below are ignored; the server enforces verify, full wipe and unchanged IDs. "
+    : "Options: verify " + (body.verify ? "on" : "off") +
+      ", leftover space " + (body.overwrite ? "random wipe" :
+        (body.fill ? "random fill" : "untouched")) +
+      ", hidden reserve " + (body.reserve ? "on" : "off") +
+      ", IDs " + (body.uuid === "keep" ? "unchanged" :
+        (body.uuid === "custom" ? "custom " + body.guid : "random")) + ". ";
+  var details = (preset
     ? "The whole USB will be wiped. The image layout and IDs will be preserved and the result read back. "
-    : (body.overwrite ? "The whole USB will be overwritten before flashing. " : "");
+    : (body.overwrite ? "The whole USB will be overwritten before flashing. " : "")) + optText;
   previewDriveJob("/api/flash", body, function (preview) {
     $("m-title").textContent = body.dry ? "Inspect an image and USB" : "Confirm USB flash";
     $("m-text").textContent = img.name + " (" + fmtBytes(preview.source_size) + ") → " + preview.device + " (" +
