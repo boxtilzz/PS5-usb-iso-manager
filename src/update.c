@@ -1497,7 +1497,11 @@ copy_preserve(int srcfd, const char *backup, char *err, size_t errlen) {
 
 static int
 link_unsupported(int e) {
-  if(e == EPERM || e == EXDEV || e == ENOSYS) {
+  /* EIO included: some console filesystems report hardlink
+   * operations they cannot serve as EIO rather than EOPNOTSUPP;
+   * the copy fallback then decides with a clearer error if the
+   * underlying problem is real I/O failure instead. */
+  if(e == EPERM || e == EXDEV || e == ENOSYS || e == EIO) {
     return 1;
   }
 #ifdef EOPNOTSUPP

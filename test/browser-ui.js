@@ -195,13 +195,17 @@ async function main() {
     const missing = await ev(`[
       'opt-sha','opt-dry','opt-sanitize','pc-recovery-preset','opt-uuid',
       'opt-guid','btn-quickflash','btn-flash','btn-restore','btn-reset',
-      'btn-inspect','btn-img-check','btn-compare','btn-preset-check',
-      'btn-preset-use','btn-clear-recent','download-recent-list',
-      'img-check-status','drive-check-status','preset-check-status',
+      'btn-inspect','btn-img-check','btn-compare',
+      'img-check-status','drive-check-status',
       'm-expiry','m-cancel','m-go','m-input','modal'
     ].filter((id) => !document.getElementById(id))`);
 
     assert.deepEqual(missing, [], `missing DOM ids: ${missing.join(", ")}`);
+
+    // Download UI was removed by design: images come from the app folder.
+    const downloadFormGone = await ev("document.getElementById('download-form') === null");
+
+    assert.ok(downloadFormGone, "download form should be absent (folder-based images)");
 
     // Capture outgoing POST bodies to prove what the UI sent.
     await ev(`window.__posts = [];

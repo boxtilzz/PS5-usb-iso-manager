@@ -24,7 +24,7 @@
 <main>
   <section class="hero">
     <h1>Flash or recover a USB drive</h1>
-    <p>Choose a drive to recover it. To make an installer, download or choose an image, then select <strong>Flash image</strong>.</p>
+    <p>Choose a drive to recover it. To make an installer, put an image in the app folder below, select it, then <strong>Quick flash</strong>.</p>
   </section>
 
   <div id="alert" class="alert hidden"></div>
@@ -35,61 +35,10 @@
       <div class="search"><input id="img-search" type="search" placeholder="Filter images…" autocomplete="off"></div>
       <div id="images" class="list" role="radiogroup" aria-label="Images" tabindex="-1"></div>
       <div id="images-empty" class="empty">
-        No images found. Put an <b>.iso</b>, <b>.img</b> or <b>.pup</b> on a USB
-        stick or in <span class="mono">/data/PS5ISOManagerDownloads</span>, or download one below.
+        No images found. Put an <b>.iso</b>, <b>.img</b> or <b>.pup</b> in the
+        app folder <span class="mono">/data/PS5ISOManagerDownloads</span> or on a USB stick.
       </div>
-      <details class="download" open>
-        <summary>Download an image</summary>
-        <form id="download-form">
-          <label>Image source
-            <select id="download-source">
-              <option value="bluefin">Bluefin Workstation</option>
-              <option value="bluefin-server">Bluefin Server USB installer</option>
-              <option value="custom">Custom image link</option>
-            </select>
-          </label>
-          <div id="download-publisher">
-            <p class="hint">SHA-256 checked automatically. No typing needed.</p>
-            <details class="hint">
-              <summary>Show checksum and file details</summary>
-              <p id="download-pin"></p>
-              <a id="download-checksums" target="_blank" rel="noopener noreferrer">Publisher checksums</a> ·
-              <a id="download-signature" target="_blank" rel="noopener noreferrer">Publisher signature</a>
-            </details>
-            <div class="diag-actions">
-              <button id="btn-preset-check" type="button" class="btn small">Recheck publisher checksum</button>
-              <button id="btn-preset-use" type="button" class="btn small" hidden>Use upstream checksum…</button>
-            </div>
-            <p id="preset-check-status" class="hint" role="status"></p>
-          </div>
-          <fieldset id="download-custom" hidden disabled>
-          <label>Download link
-            <input id="download-url" type="text" maxlength="4095" required list="download-history"
-                   placeholder="https://mirror.example/linux.iso" autocomplete="off" spellcheck="false">
-            <datalist id="download-history"></datalist>
-          </label>
-          <label>Save as
-            <input id="download-name" type="text" maxlength="127" required
-                   placeholder="linux.iso" autocomplete="off" spellcheck="false">
-          </label>
-          <label>Expected SHA-256 (optional)
-            <textarea id="download-sha" rows="2" maxlength="16384" spellcheck="false"
-                      placeholder="Paste the SHA-256 or the publisher’s checksum file"></textarea>
-          </label>
-          <label id="download-torrent-option" class="opt" hidden>
-            <input id="download-torrent" type="checkbox"> Link points to a .torrent file
-          </label>
-          </fieldset>
-            <div class="diag-actions">
-            <button id="download-start" type="submit" class="btn" disabled>Download</button>
-            <button id="download-cancel" type="button" class="btn" hidden>Cancel</button>
-            <button id="btn-clear-recent" type="button" class="btn small">Clear recent links</button>
-          </div>
-        </form>
-        <p id="download-error" class="hint error" role="alert"></p>
-        <p id="download-status" class="hint" role="status"></p>
-        <div id="download-recent-list" class="recent-list"></div>
-      </details>
+
     </section>
 
     <section class="card step">
@@ -124,8 +73,8 @@
     </section>
   </div>
 
-  <details class="card options">
-    <summary>Advanced options</summary>
+  <section class="card options">
+    <h2>Advanced options</h2>
     <label class="opt">
       <input id="pc-recovery-preset" type="checkbox" disabled>
       <span>Clean Linux recovery USB</span>
@@ -164,7 +113,7 @@
       <input type="text" id="opt-sha" placeholder="Expected SHA-256 (optional) — refuses to write on mismatch" spellcheck="false">
       <div class="hint">Paste the checksum from the image's download page. If supplied it must be exactly 64 hex characters and must match the source before anything is written, otherwise the flash is refused. Without it the image is written as-is: its computed hash is still shown in the result, but that alone does not prove authenticity.</div>
     </div>
-</details>
+</section>
 
   <section id="progress" class="card progress hidden">
     <div class="p-head"><h2 id="p-phase">Working</h2><span id="p-pct">0%</span></div>

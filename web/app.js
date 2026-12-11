@@ -751,7 +751,10 @@ function submitDriveJob(route, body) {
 /* ---------------------------------------------------------------- */
 
 function renderDownload(job) {
-  if (!job) return;
+  /* The download-manager UI was removed (app reads images from its
+   * folder); the backend endpoints remain for the future manager.
+   * Guard every reference so a missing form can never break poll. */
+  if (!job || !$("download-start")) return;
   $("download-start").disabled = job.busy;
   $("download-cancel").hidden = !job.busy;
   $("download-torrent-option").hidden = !job.torrents;
@@ -792,6 +795,7 @@ function renderDownload(job) {
 }
 
 function applyDownloadSource() {
+  if (!$("download-source")) return;
   var custom = $("download-source").value === "custom";
   $("download-custom").hidden = !custom;
   $("download-custom").disabled = !custom;
@@ -801,6 +805,7 @@ function applyDownloadSource() {
 }
 
 function renderPresetInfo() {
+  if (!$("download-source") || !$("download-pin")) return;
   var presets = S.status && S.status.presets || [];
   var id = $("download-source").value;
   var found = presets.filter(function (p) { return p.id === id; })[0];
@@ -1053,7 +1058,7 @@ function renderPresetCheck(st) {
   var c = st.preset_check;
   var el, use, selected;
 
-  if (!c) return;
+  if (!c || !$("preset-check-status")) return;
   el = $("preset-check-status");
   use = $("btn-preset-use");
   selected = $("download-source").value;
@@ -1197,7 +1202,9 @@ function poll() {
     $("btn-rescan").disabled = !!r.json.view_only;
     if (r.json.view_only) {
       $("conn-text").textContent = "Connected · view only";
-      $("download-form").hidden = true;
+      var downloadForm = $("download-form");
+
+      if (downloadForm) downloadForm.hidden = true;
       $("update-form").hidden = true;
       $("btn-cancel").hidden = true;
     }
@@ -1319,8 +1326,8 @@ window.addEventListener("DOMContentLoaded", function () {
   $("update-form").addEventListener("submit", installUpdate);
   $("update-restart").addEventListener("click", function () { stopForUpdate(true); });
   $("update-stop").addEventListener("click", function () { stopForUpdate(false); });
-  $("download-source").addEventListener("change", applyDownloadSource);
-  $("download-url").addEventListener("change", function () {
+  if ($("download-source")) $("download-source").addEventListener("change", applyDownloadSource);
+  if ($("download-url")) $("download-url").addEventListener("change", function () {
     var rec = null;
 
     for (var i = 0; i < mergedRecent.length; i++) {
@@ -1339,8 +1346,8 @@ window.addEventListener("DOMContentLoaded", function () {
     }
   });
   $("pc-recovery-preset").addEventListener("change", updateActions);
-  $("download-form").addEventListener("submit", startDownload);
-  $("download-cancel").addEventListener("click", function () {
+  if ($("download-form")) $("download-form").addEventListener("submit", startDownload);
+  if ($("download-cancel")) $("download-cancel").addEventListener("click", function () {
     api("/api/download/cancel", {}).then(poll).catch(function () {
       $("download-error").textContent = "Could not cancel download";
     });
@@ -1362,7 +1369,7 @@ window.addEventListener("DOMContentLoaded", function () {
 
   $("btn-flash").addEventListener("click", openModal);
   $("btn-quickflash").addEventListener("click", openQuickFlash);
-  $("btn-clear-recent").addEventListener("click", function () {
+  if ($("btn-clear-recent")) $("btn-clear-recent").addEventListener("click", function () {
     api("/api/download/recent/clear", {}).then(function (r) {
       if (r.status !== 202 && r.status !== 200) {
         showAlert(r.json.error || "Could not clear recent links.");
@@ -1386,7 +1393,7 @@ window.addEventListener("DOMContentLoaded", function () {
     e.preventDefault();
     f[(idx + (e.shiftKey ? -1 : 1) + f.length) % f.length].focus();
   });
-  $("btn-preset-check").addEventListener("click", function () {
+  if ($("btn-preset-check")) $("btn-preset-check").addEventListener("click", function () {
     api("/api/preset/check", { preset: $("download-source").value })
       .then(function (r) {
         if (r.status !== 202) {
@@ -1396,7 +1403,7 @@ window.addEventListener("DOMContentLoaded", function () {
       })
       .catch(function () { showAlert("Could not start the checksum recheck."); });
   });
-  $("btn-preset-use").addEventListener("click", function () {
+  if ($("btn-preset-use")) $("btn-preset-use").addEventListener("click", function () {
     var c = S.status && S.status.preset_check;
     var presets = (S.status && S.status.presets) || [];
     var p = presets.filter(function (x) { return c && x.id === c.preset; })[0];
