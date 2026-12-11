@@ -18,6 +18,10 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
+# Stale core sandboxes from previous/aborted gate runs each hold
+# ~1.2GB of fake devices; the preset suite needs ~6GB free for
+# its size-gate fixture. They are disposable test fixtures.
+rm -rf /tmp/opencode/etcher-test-* 2>/dev/null || true
 MODE="${1:-all}"
 case "$MODE" in
   normal|asan|all) ;;
