@@ -90,6 +90,11 @@ typedef struct {
    * it.  When 1 the worker gates on image_require_recovery_fd()
    * (image.h) before writable open/unmount.  Ignored for reset. */
   int                     pc_recovery;
+  /* Sanitize opt-in: the API forces verify + whole-drive overwrite
+   * when set (for media that may carry malware in unallocated space);
+   * the binding carries it so the job status/note can report it.
+   * Capture sets 0; the API sets it after capture like pc_recovery. */
+  int                     sanitize;
   unsigned char           custom_guid[16]; /* parsed; valid iff CUSTOM */
   char                    expected_sha[65]; /* lowercase hex64, or "" */
 } flash_binding_t;
@@ -202,6 +207,7 @@ struct flash_job_s {
    * says nothing about publisher authenticity: that stays sha_checked
    * (1 only when a supplied expected digest matched the staged bytes). */
   int                   source_staged;
+  int                   sanitize; /* binding.sanitize of running/last job */
   /* 1 from the first attempted write to the target onward.  With
    * state==FJ_ERROR it distinguishes a partial/failed write (1) from
    * a preflight failure that left the target untouched (0). */
@@ -255,6 +261,7 @@ typedef struct {
    * Distinct from sha_checked: staged without a supplied expected
    * digest is byte-stable but NOT publisher-verified. */
   int   source_staged;
+  int   sanitize;    /* binding.sanitize of the running/last job */
   uint64_t id;     /* running/last job identity (see flash_job_s) */
   int   pc_recovery; /* binding.pc_recovery of the running/last job */
   int   target_may_be_modified; /* see flash_job_t */

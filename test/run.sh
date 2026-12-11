@@ -747,6 +747,34 @@ print("custom GUID derived exFAT serial verified")
 EOF
 [ $? -eq 0 ] && ok "custom GUID exFAT serial verified" || bad "custom GUID exFAT serial"
 
+say "=== 6f. sanitize forces whole-drive wipe + verify ==="
+out=$(flash "$SB/dev/da3" "$SB/images/mbr.iso" \
+  '{"sanitize":true,"verify":false,"fill":false}')
+echo "$out" | grep -q 202 && ok "sanitize flash accepted" || bad "sanitize: $out"
+st=$(wait_job)
+[ "$st" = done ] && ok "sanitize job: $st" || bad "sanitize job: $st"
+python3 - "$SB" "$PORT" "$KEY" <<'EOF'
+import json, os, sys, urllib.request
+sb, port, key = sys.argv[1], sys.argv[2], sys.argv[3]
+st = json.load(urllib.request.urlopen(urllib.request.Request(
+    "http://127.0.0.1:%s/api/status" % port,
+    headers={"X-UsbIsoKey": key})))["job"]
+assert st.get("sanitize") is True, "job does not report sanitize: %s" % st
+assert st.get("verify") is True, "sanitize did not force verify on: %s" % st
+assert st.get("overwrite_all") is True, "sanitize did not force overwrite: %s" % st
+src = open(os.path.join(sb, "images/mbr.iso"), "rb").read()
+disk = open(os.path.join(sb, "dev/da3"), "rb").read()
+assert disk[:len(src)] == src, "image region differs from source"
+tail = disk[len(src):]
+assert tail, "no tail to sanitize"
+for off in range(0, len(tail), 512):
+    chunk = tail[off:off+512]
+    assert any(chunk), "zero sector survived sanitize at +%d" % (len(src)+off)
+    assert chunk != b"\x41" * 512, "pre-fill survived sanitize at +%d" % (len(src)+off)
+print("sanitize wiped and verified the whole drive; tail is fill stream")
+EOF
+[ $? -eq 0 ] && ok "sanitize verified whole-drive wipe" || bad "sanitize whole-drive wipe"
+
 say "=== 7. oversize image is rejected (preview or job) ==="
 # Bad size may reject at preview (no token/final) or, if preview lets
 # it through, as a job error -- either way nothing may be written.

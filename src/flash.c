@@ -640,6 +640,7 @@ flash_binding_equal(const flash_binding_t *a, const flash_binding_t *b) {
          a->overwrite_all == b->overwrite_all &&
          a->uuid_mode == b->uuid_mode &&
          (!!a->pc_recovery) == (!!b->pc_recovery) &&
+         (!!a->sanitize) == (!!b->sanitize) &&
          !memcmp(a->custom_guid, b->custom_guid, 16) &&
          !strcmp(a->expected_sha, b->expected_sha);
 }
@@ -3271,6 +3272,11 @@ worker(void *arg) {
   if(!j->fill_seed) {
     j->fill_seed = 0x2545F4914F6CDD1Dull;
   }
+  if(j->sanitize && !j->dry_run) {
+    note_add(j,
+             "sanitize mode: whole drive random-overwritten before "
+             "writing; leftover space verified byte-for-byte");
+  }
 
   /* ---- decide what gets erased ---- */
   if(j->mode == FJ_MODE_RESTORE) {
@@ -3706,6 +3712,7 @@ flash_start_bound(flash_job_t *j, const flash_binding_t *binding,
   j->device_fd = target_fd;
   j->binding = b;
   j->binding_valid = 1;
+  j->sanitize      = b.sanitize ? 1 : 0;
   j->source_staged = 0;
   j->target_may_be_modified = 0;
   j->fill_seed = 0;
@@ -3841,6 +3848,7 @@ flash_snapshot(flash_job_t *j, flash_snapshot_t *s) {
   snprintf(s->sha_expected, sizeof(s->sha_expected), "%s", j->sha_expected);
   s->sha_checked = j->sha_checked;
   s->source_staged = j->source_staged;
+  s->sanitize      = j->sanitize;
   s->id            = j->id;
   s->pc_recovery   = j->binding_valid ? (j->binding.pc_recovery ? 1 : 0) : 0;
   s->target_may_be_modified = j->target_may_be_modified;

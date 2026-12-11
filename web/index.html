@@ -111,6 +111,11 @@
       <span>Clean Linux recovery USB</span>
       <em class="hint">Wipes the entire USB and verifies the installer without changing its layout or IDs. Listed Bluefin images use their built-in checksum.</em>
     </label>
+    <label class="opt">
+      <input type="checkbox" id="opt-sanitize">
+      <span>Sanitize entire drive before flashing</span>
+      <em class="hint">random-overwrites every sector outside the image and verifies it; use for sticks that carried malware or unknown data (verify + wipe are forced on)</em>
+    </label>
     <fieldset id="custom-flash-options" class="custom-flash-options" aria-label="Custom flash options">
     <label class="opt"><input type="checkbox" id="opt-verify" checked>
       <span>Verify after write</span>

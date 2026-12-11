@@ -254,6 +254,7 @@ function updateActions() {
   var preset = $("pc-recovery-preset");
   preset.disabled = readOnly || !img || img.kind === "pup";
   if (preset.disabled) preset.checked = false;
+  $("opt-sanitize").disabled = readOnly || preset.checked;
   $("custom-flash-options").disabled = preset.checked || !img || readOnly;
 
   if (!img || !drv) {
@@ -417,6 +418,7 @@ function openModal() {
   var body = {
     mode: img.kind === "pup" ? "pup" : "image",
     pc_recovery: preset,
+    sanitize: $("opt-sanitize").checked,
     source: img.path,
     device: drv.path,
     verify: $("opt-verify").checked,
@@ -430,7 +432,10 @@ function openModal() {
   };
   var optText = preset
     ? "Clean Linux recovery preset: the flash options below are ignored; the server enforces verify, full wipe and unchanged IDs. "
-    : "Options: verify " + (body.verify ? "on" : "off") +
+    : (body.sanitize
+        ? "Sanitize: whole drive wiped and verified (forced). "
+        : "") +
+      "Options: verify " + (body.verify ? "on" : "off") +
       ", leftover space " + (body.overwrite ? "random wipe" :
         (body.fill ? "random fill" : "untouched")) +
       ", hidden reserve " + (body.reserve ? "on" : "off") +

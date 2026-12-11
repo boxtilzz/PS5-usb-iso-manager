@@ -420,12 +420,14 @@ job_json(sbuf_t *b) {
   sbuf_json_string(b, s.disk);
   sbuf_printf(b,
               ",\"verify\":%s,\"dry_run\":%s,\"fill\":%s,\"reserve\":%s,"
-                  "\"overwrite_all\":%s,\"target_may_be_modified\":%s,"
+                  "\"overwrite_all\":%s,\"sanitize\":%s,"
+                  "\"target_may_be_modified\":%s,"
                   "\"uuid_mode\":\"%s\",",
               s.verify ? "true" : "false", s.dry_run ? "true" : "false",
               s.fill_random ? "true" : "false",
                s.reserve_hidden ? "true" : "false",
                s.overwrite_all ? "true" : "false",
+               s.sanitize ? "true" : "false",
                s.target_may_be_modified ? "true" : "false",
               s.uuid_mode == IMAGE_UUID_CUSTOM
                   ? "custom"
@@ -860,7 +862,8 @@ drive_object(const http_req_t *req, drive_field_t *fields, size_t count) {
 
 typedef struct {
   char source[PATH_MAX], device[64], guid[64], sha[65];
-  int  mode, verify, dry, fill, reserve, overwrite, uuid_mode, pc_recovery;
+  int  mode, verify, dry, fill, reserve, overwrite, uuid_mode, pc_recovery,
+    sanitize;
 } drive_options_t;
 
 static const char *
@@ -872,7 +875,8 @@ parse_flash(const http_req_t *req, drive_options_t *o) {
     DRIVE_TEXT("mode", mode), DRIVE_TEXT("uuid", uuid),
     DRIVE_BOOL("verify", o->verify), DRIVE_BOOL("dry", o->dry),
     DRIVE_BOOL("fill", o->fill), DRIVE_BOOL("reserve", o->reserve),
-    DRIVE_BOOL("overwrite", o->overwrite), DRIVE_BOOL("pc_recovery", o->pc_recovery)
+    DRIVE_BOOL("overwrite", o->overwrite), DRIVE_BOOL("pc_recovery", o->pc_recovery),
+    DRIVE_BOOL("sanitize", o->sanitize)
   };
   o->verify = 1;
   if(drive_object(req, fields, sizeof(fields) / sizeof(fields[0])) != 0 ||
@@ -924,6 +928,14 @@ parse_flash(const http_req_t *req, drive_options_t *o) {
     o->reserve = 0;
     o->overwrite = 1;
     o->uuid_mode = IMAGE_UUID_KEEP;
+  }
+  if(o->sanitize) {
+    /* Whole-drive random overwrite + mandatory read-back, forced
+     * server-side even if the request asked for verify off: the
+     * point of sanitize mode is that no pre-existing bytes survive
+     * anywhere on the stick, verified sector-for-sector. */
+    o->verify    = 1;
+    o->overwrite = 1;
   }
   return NULL;
 }
@@ -1026,6 +1038,7 @@ capture_drive(const drive_options_t *o, flash_binding_t *binding,
                                  binding, err, errlen);
   if(rc == 0) {
     binding->pc_recovery = o->pc_recovery;
+    binding->sanitize    = o->sanitize;
   }
   return rc;
 }
