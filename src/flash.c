@@ -2945,7 +2945,15 @@ worker(void *arg) {
        * old inspect fd closed - no close/open reuse window.  (The API
        * likewise holds its own preview O_RDONLY fd through approval.) */
       rc = platform_open_media(j->device, 1, &devfd, &winfo);
-      if(rc == -EBUSY && still_mounted(j->disk) > 0) {
+      if(rc == -EBUSY && still_mounted(j->disk) == 0) {
+        /* Not mounted, yet the device reports busy: some bridges
+         * need a moment after (auto-)unmount before they grant a
+         * writable handle.  One delayed retry; identity and
+         * geometry are re-validated identically below. */
+        sleep_ms(250);
+        rc = platform_open_media(j->device, 1, &devfd, &winfo);
+      }
+      if(rc == -EBUSY && still_mounted(j->disk) != 0) {
         /* Some USB drivers refuse a writable raw handle while the
          * normal data volume is mounted. The confirmed job may unmount
          * it using the same protected-mount checks, then retry once. */

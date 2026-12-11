@@ -749,6 +749,14 @@ scan_drives_snapshot(drive_info_t *out, int max, const mount_info_t *mounts,
      * tested here; Inspect must never request write access. */
     platform_media_probe_t probe;
     int                    rc = platform_probe_media(d->path, &probe);
+
+    if(rc != 0 && (-rc == EIO || -rc == EBUSY || -rc == EAGAIN)) {
+      /* One immediate re-probe: a stick still settling after being
+       * plugged in can fail its first geometry read.  Still strictly
+       * read-only; a second failure below is reported as-is. */
+      usleep(100 * 1000);
+      rc = platform_probe_media(d->path, &probe);
+    }
     int                    media_diag = DRIVE_DIAG_OK;
 
     if(rc != 0) {

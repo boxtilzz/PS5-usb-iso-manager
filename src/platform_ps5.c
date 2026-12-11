@@ -213,6 +213,14 @@ platform_list_disks(char names[][16], int max) {
 
   dir = opendir("/dev");
   if(!dir) {
+    static int last_err;
+
+    if(errno != last_err) {
+      last_err = errno;
+      log_msg("cannot list /dev for USB disks (errno %d); no drives "
+              "will be shown until this clears",
+              errno);
+    }
     return 0;
   }
 
