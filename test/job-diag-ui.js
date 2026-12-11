@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Run with: node test/job-diag-ui.js
+//
+// Regressions fixed alongside the 0.2.3 follow-up audit:
+//  - a drive job that fails before the first busy poll must still
+//    show its terminal error exactly once (server job ids), while a
+//    result that predates the page load must not be replayed;
+//  - Diagnostics Refresh must force a fresh scan and wait for the
+//    new scan generation instead of presenting the previous scan's
+//    cached mount failure as current; the read-only view listener
+//    must never trigger a rescan and must label stale output.
+"use strict";
+
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+const elements = new Map();
+function makeElement() {
+  const classes = new Set(["hidden"]);
+  return {
+    value: "", textContent: "", innerHTML: "", className: "",
+    checked: false, disabled: false, style: {}, children: [],
+    classList: {
+      add: (c) => classes.add(c),
+      remove: (c) => classes.delete(c),
+      contains: (c) => classes.has(c),
+    },
+    appendChild(child) { this.children.push(child); },
+    focus() {},
+  };
+}
+function element(id) {
+  if (!elements.has(id)) elements.set(id, makeElement());
+  return elements.get(id);
+}
+// Count showResult renders via the result title text.
+let shown = 0;
+const titleEl = element("r-title");
+let titleText = "";
+Object.defineProperty(titleEl, "textContent", {
+  get() { return titleText; },
+  set(v) { titleText = v; if (v) shown++; },
+});
+
+const page = {
+  localStorage: { getItem: () => null },
+  window: { addEventListener: () => {} },
+  document: { getElementById: element, createElement: () => makeElement() },
+  setTimeout, clearTimeout,
+};
+vm.runInNewContext(fs.readFileSync(path.join(__dirname, "../web/app.js"), "utf8"), page);
+page.S.status = { view_only: false };
+
+function jobFrame(id, state, extra) {
+  return { job: Object.assign({
+    id, state, busy: state !== "done" && state !== "error" && state !== "cancelled",
+    mode: "restore", percent: 0, message: "", error: "",
+  }, extra || {}) };
+}
+
+// 1. A result from before this page loaded is not replayed.
+page.renderJob(jobFrame(5, "error", { error: "old failure" }));
+assert.equal(shown, 0);
+assert.equal(page.S.renderedJobId, 5);
+
+// 2. Our job fails before any busy frame: terminal error shows once.
+page.S.pendingJobId = 6; // as set from the 202 {"job_id":6} response
+const fastFail = jobFrame(6, "error", {
+  error: "cannot open target /dev/da1 for writing (Write-protected media, errno 30) - target untouched",
+  target_may_be_modified: false,
+});
+page.renderJob(fastFail);
+assert.equal(shown, 1);
+assert.equal(titleEl.textContent, "Failed");
+assert.match(element("r-msg").textContent, /errno 30.*target untouched/);
+page.renderJob(fastFail);
+assert.equal(shown, 1, "same terminal result must not render twice");
+
+// 3. Busy frame then success renders Done.
+page.renderJob(jobFrame(7, "writing", { percent: 42 }));
+page.renderJob(jobFrame(7, "done", { message: "USB erased and FAT32 volume verified." }));
+assert.equal(shown, 2);
+assert.equal(titleEl.textContent, "Done");
+
+async function checkDiag() {
+  // Freshness: gen1 says mounts unknown (stale, busy); after rescan
+  // the next generation says the drive is ready.  The summary must
+  // show the NEW result, never the old failure as current.
+  let diagCalls = 0;
+  let rescans = 0;
+  page.S.status = { view_only: false };
+  page.api = async (route) => {
+    if (route === "/api/rescan") { rescans++; return { status: 202, json: { ok: true } }; }
+    assert.equal(route, "/api/diag");
+    diagCalls++;
+    if (diagCalls === 1) {
+      return { status: 200, json: {
+        build_id: "test1234", mounts_known: false, mount_count: 1105,
+        scan: { gen: 1, busy: true, stale: true, ready: true, stalled: false,
+                mount_reason: "mount inventory could not be read completely" },
+        disks: [], log: [],
+      } };
+    }
+    return { status: 200, json: {
+      build_id: "test1234", mounts_known: true, mount_count: 1105,
+      scan: { gen: 2, busy: false, stale: false, ready: true, stalled: false,
+              mount_reason: "" },
+      disks: [{ path: "/dev/da1", diagnosis_label: "Ready to recover",
+                size_known: true, size: 62 * 1024 * 1024 * 1024 }],
+      log: [],
+    } };
+  };
+  await page.loadDiag();
+  assert.equal(rescans, 1, "control listener must request a rescan");
+  assert.match(element("diag-summary").textContent, /Ready to recover/);
+  assert.match(element("diag-summary").textContent, /build test1234/);
+  assert.doesNotMatch(element("diag-summary").textContent, /could not be verified/);
+  assert.doesNotMatch(element("diag-summary").textContent, /not current/);
+  assert.match(element("diag-out").textContent, /"gen": 2/);
+
+  // View-only: no rescan request, stale output explicitly labelled.
+  rescans = 0;
+  page.S.status = { view_only: true };
+  page.api = async (route) => {
+    assert.equal(route, "/api/diag", "view-only must not POST a rescan");
+    return { status: 200, json: {
+      mounts_known: false, mount_count: -1,
+      scan: { gen: 2, busy: true, stale: true, ready: true, stalled: false,
+              mount_reason: "mount inventory could not be read completely" },
+      disks: [], log: [],
+    } };
+  };
+  await page.loadDiag();
+  assert.equal(rescans, 0);
+  assert.match(element("diag-summary").textContent, /not current/);
+  assert.match(element("diag-summary").textContent, /could not be verified/);
+  console.log("job/diag UI: passed");
+}
+
+checkDiag().catch((err) => {
+  console.error(err);
+  process.exitCode = 1;
+});

@@ -212,6 +212,11 @@ struct flash_job_s {
   uint64_t speed;
   int      eta;
   uint64_t started, finished;
+  /* Monotonic per-job identity: next_id is the counter, id is the
+   * running/last job's number (0 before the first job).  The web UI
+   * uses it to render every terminal result exactly once, including
+   * jobs that fail before the first busy poll. */
+  uint64_t id, next_id;
   uint64_t hash_src, hash_out;
   char     sha_src[65];
   char     sha_expected[65];
@@ -250,6 +255,7 @@ typedef struct {
    * Distinct from sha_checked: staged without a supplied expected
    * digest is byte-stable but NOT publisher-verified. */
   int   source_staged;
+  uint64_t id;     /* running/last job identity (see flash_job_s) */
   int   pc_recovery; /* binding.pc_recovery of the running/last job */
   int   target_may_be_modified; /* see flash_job_t */
   char  analysis[2048];

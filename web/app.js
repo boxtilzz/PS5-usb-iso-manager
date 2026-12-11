@@ -10,7 +10,10 @@ var S = {
   busy: false,
   lastState: "idle",
   timer: null,
-  jobShown: false
+  jobShown: false,
+  pendingJobId: 0,
+  renderedJobId: 0,
+  jobBaselineSet: false
 };
 
 var KEY = "";
@@ -243,9 +246,11 @@ function renderJob(st) {
   var busy = !!job.busy;
   var prog = $("progress");
   var result = $("result");
+  var id = Number(job.id) || 0;
 
   if (busy) {
     S.jobShown = true;
+    if (id) S.pendingJobId = id;
     prog.classList.remove("hidden");
     result.classList.add("hidden");
     $("p-phase").textContent = job.phase || "Working";
@@ -259,7 +264,32 @@ function renderJob(st) {
     return;
   }
 
-  if (S.jobShown) {
+  if (!id) {
+    /* Id-less status (older payload): keep the busy-frame behaviour. */
+    if (S.jobShown) {
+      S.jobShown = false;
+      prog.classList.add("hidden");
+      showResult(job, st);
+    }
+    return;
+  }
+
+  if (!S.jobBaselineSet) {
+    S.jobBaselineSet = true;
+    if (S.pendingJobId !== id) {
+      /* A result that predates this page session: remember it so it
+       * is never replayed, but do not present it as new. */
+      S.renderedJobId = id;
+      prog.classList.add("hidden");
+      return;
+    }
+  }
+
+  if (id !== S.renderedJobId && S.pendingJobId && id >= S.pendingJobId) {
+    /* Our job's terminal result - including one that failed before
+     * any busy frame was ever polled.  Render it exactly once. */
+    S.renderedJobId = id;
+    S.pendingJobId = 0;
     S.jobShown = false;
     prog.classList.add("hidden");
     showResult(job, st);
@@ -447,6 +477,7 @@ function submitDriveJob(route, body) {
     if (r.status === 202) {
       S.busy = true;
       S.jobShown = true;
+      S.pendingJobId = (r.json && Number(r.json.job_id)) || 0;
       updateActions();
       poll();
     } else {
@@ -725,34 +756,75 @@ function quitPayload() {
 function loadDiag() {
   var button = $("btn-diag");
   var summary = $("diag-summary");
+  var viewOnly = !!(S.status && S.status.view_only);
   button.disabled = true;
-  summary.textContent = "Reading the latest USB scan…";
-  var timeout;
-  var deadline = new Promise(function (resolve, reject) {
-    timeout = setTimeout(function () { reject(new Error("timeout")); }, 5000);
-  });
-  return Promise.race([api("/api/diag"), deadline]).then(function (r) {
-    var scan = r.json.scan;
+  summary.textContent = viewOnly
+    ? "Reading the latest USB scan…"
+    : "Requesting a fresh USB scan…";
+
+  function renderDiag(r) {
+    var scan = r.json.scan || {};
     var drives = r.json.disks || [];
-    if (scan && scan.stalled) {
-      summary.textContent = "USB scan is stalled. Showing the last available result.";
-    } else if (scan && scan.busy && !scan.ready) {
-      summary.textContent = "USB scan is still running. Try Refresh again in a moment.";
+    var stale = !!scan.stale || !!scan.busy;
+    var prefix = stale
+      ? "Last USB scan result (a newer scan has not finished - not current): "
+      : "";
+    if (scan.stalled) {
+      summary.textContent =
+        "USB scan is stalled. Showing the last available result, not a fresh one.";
+    } else if (stale && !scan.ready) {
+      summary.textContent = prefix + "USB scan is still running and no result exists yet.";
     } else if (!r.json.mounts_known) {
-      summary.textContent = "The console’s mount table could not be verified. Writes are blocked."
-        + (scan && scan.mount_reason ? " " + scan.mount_reason : "");
+      summary.textContent = prefix +
+        "The console’s mount table could not be verified. Writes are blocked." +
+        (scan.mount_reason ? " " + scan.mount_reason : "");
     } else if (drives.length === 1) {
-      summary.textContent = drives[0].path + ": " + drives[0].diagnosis_label
-        + " · " + (drives[0].size_known ? fmtBytes(drives[0].size) : "size unknown")
-        + " · " + r.json.mount_count + " mounts checked";
+      summary.textContent = prefix + drives[0].path + ": " +
+        drives[0].diagnosis_label + " · " +
+        (drives[0].size_known ? fmtBytes(drives[0].size) : "size unknown") +
+        " · " + r.json.mount_count + " mounts checked";
     } else {
-      summary.textContent = drives.length ? drives.length + " USB drives detected." : "No USB drive detected.";
+      summary.textContent = prefix + (drives.length
+        ? drives.length + " USB drives detected."
+        : "No USB drive detected.");
+    }
+    if (r.json.build_id) {
+      summary.textContent += " · build " + r.json.build_id;
     }
     $("diag-out").textContent = JSON.stringify(r.json, null, 2);
-  }).catch(function () {
+  }
+
+  function waitFresh(startedAt, startGen) {
+    return api("/api/diag").then(function (r) {
+      var scan = r.json.scan || {};
+      if (typeof scan.gen !== "number") return r; /* older payload */
+      if (scan.gen > startGen && !scan.busy) return r;
+      if (Date.now() - startedAt > 10000) return r; /* rendered as stale */
+      return new Promise(function (resolve) {
+        setTimeout(resolve, 500);
+      }).then(function () { return waitFresh(startedAt, startGen); });
+    });
+  }
+
+  var request;
+  if (viewOnly) {
+    /* The remote view listener is read-only: never trigger a rescan
+     * from here; label whatever we get by its own stale flag. */
+    request = api("/api/diag");
+  } else {
+    request = api("/api/diag").then(function (r) {
+      var scan = r.json.scan || {};
+      var startGen = (typeof scan.gen === "number") ? scan.gen : -1;
+      return api("/api/rescan", {}).then(function () {
+        return waitFresh(Date.now(), startGen);
+      }, function () {
+        return r;
+      });
+    });
+  }
+  return request.then(renderDiag).catch(function () {
     summary.textContent = "No response from the payload. Reconnect the drive and retry.";
   }).then(function () {
-    clearTimeout(timeout);
     button.disabled = false;
   });
 }

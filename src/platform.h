@@ -12,6 +12,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <unistd.h>
 
 /* PS5/FreeBSD 11 uses MNAMELEN (88) and MFSNAMELEN (16). Keep the
  * larger host destination for Linux paths without inflating thousands
@@ -96,12 +97,20 @@ int platform_list_mounts_ex(mount_info_t *out, int max, char *err,
 #define PLATFORM_MOUNT_LIMIT 8192
 
 /* Obtain one complete snapshot. EOVERFLOW means the caller's buffer
- * was too small, so retry with more entries. Other errors fail closed. */
+ * was too small, so retry with more entries.  Plausibly transient
+ * enumeration failures (EAGAIN/EINTR/EIO/EBUSY - e.g. the table
+ * changing while a USB device is mounted/unmounted/rescanned) are
+ * retried a few times at the same capacity before failing closed;
+ * every other error fails closed immediately with its reason kept.
+ * A successful retry returns a complete snapshot exactly like a
+ * first-try success: completeness is never traded for availability. */
 static inline mount_info_t *
 platform_read_mounts(int *count, char *err, size_t errlen) {
   *count = -1;
   for(int cap = 256; cap <= PLATFORM_MOUNT_LIMIT; cap *= 2) {
     mount_info_t *mounts = malloc((size_t)cap * sizeof(*mounts));
+    int           failure = EOVERFLOW;
+
     if(!mounts) {
       if(err && errlen) {
         snprintf(err, errlen, "Not enough memory for the mount table");
@@ -109,18 +118,38 @@ platform_read_mounts(int *count, char *err, size_t errlen) {
       errno = ENOMEM;
       return NULL;
     }
-    int n = platform_list_mounts_ex(mounts, cap, err, errlen);
-    if(n >= 0) {
-      *count = n;
-      return mounts;
+    for(int attempt = 0; attempt < 3; attempt++) {
+      int n = platform_list_mounts_ex(mounts, cap, err, errlen);
+
+      if(n >= 0) {
+        *count = n;
+        return mounts;
+      }
+      failure = errno;
+      if(failure == EOVERFLOW) {
+        break; /* grow the buffer */
+      }
+      if(failure != EAGAIN && failure != EINTR && failure != EIO &&
+         failure != EBUSY) {
+        free(mounts);
+        errno = failure;
+        return NULL;
+      }
+      if(attempt < 2) {
+        usleep(50 * 1000);
+      }
     }
-    int failure = errno;
     free(mounts);
-    if(failure != EOVERFLOW || cap == PLATFORM_MOUNT_LIMIT) {
+    if(failure != EOVERFLOW) {
       errno = failure;
       return NULL;
     }
+    if(cap == PLATFORM_MOUNT_LIMIT) {
+      errno = EOVERFLOW;
+      return NULL;
+    }
   }
+  errno = EOVERFLOW;
   return NULL;
 }
 
@@ -187,6 +216,12 @@ void platform_sync(void);
  * permission refusal apart from media that reports itself
  * write-protected. */
 void platform_process_info(char *out, size_t outsz);
+
+/* Report the FreeBSD CAM write-protect detection knob
+ * (kern.cam.da.disable_wp_detection) read-only: present/enabled/
+ * disabled/unavailable.  Diagnostics uses it to explain an EROFS
+ * write refusal; nothing here changes the setting. */
+void platform_wp_detection_state(char *out, size_t outsz);
 
 void platform_notify(const char *msg);
 void platform_log(const char *msg);

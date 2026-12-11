@@ -4,6 +4,7 @@
  */
 #include "api.h"
 #include "download.h"
+#include "download_transport.h"
 #include "flash.h"
 #include "log.h"
 #include "platform.h"
@@ -48,6 +49,11 @@ static uint64_t      g_images_at;
 static drive_info_t  g_drives[ETCHER_MAX_DRIVES];
 static int           g_ndrives;
 static uint64_t      g_drives_at;
+/* Completed drive-scan generation: incremented once per finished
+ * scan_drives_task under g_scan_lock.  Diagnostics clients compare
+ * it across requests to know whether they are looking at a fresh
+ * result or at the previous scan's cached output. */
+static uint64_t      g_drive_scan_gen;
 static mount_info_t  g_mounts[DIAG_MOUNT_SAMPLE];
 static int           g_nmounts = -1;
 static int           g_mounts_sampled;
@@ -302,6 +308,7 @@ scan_drives_task(void *unused) {
   snprintf(g_mount_reason, sizeof(g_mount_reason), "%s", reason);
   g_scan_error = drives ? 0 : ENOMEM;
   g_drives_at = now_ms();
+  g_drive_scan_gen++;
   g_drive_scan_started = 0;
   pthread_mutex_unlock(&g_scan_lock);
   free(mounts);
@@ -357,11 +364,15 @@ drive_scan_stalled(void) {
 static void
 scan_state_json(sbuf_t *b) {
   sbuf_printf(b, "\"scan\":{\"busy\":%s,\"stalled\":%s,\"ready\":%s,"
+                 "\"gen\":%llu,\"completed_at\":%llu,\"stale\":%s,"
                  "\"images_scanning\":%s,\"error\":%d,\"mount_error\":%d,"
                  "\"mount_reason\":",
               g_drive_scan_started ? "true" : "false",
               drive_scan_stalled() ? "true" : "false",
               g_drives_at ? "true" : "false",
+              (unsigned long long)g_drive_scan_gen,
+              (unsigned long long)g_drives_at,
+              (!g_drives_at || g_drive_scan_started) ? "true" : "false",
               g_image_scan_started ? "true" : "false", g_scan_error,
               g_mount_error);
   sbuf_json_string(b, g_mount_reason);
@@ -379,9 +390,10 @@ job_json(sbuf_t *b) {
   flash_snapshot(&g_job, &s);
 
   sbuf_printf(b,
-              "{\"state\":\"%s\",\"busy\":%s,\"mode\":\"%s\","
+              "{\"state\":\"%s\",\"busy\":%s,\"id\":%llu,\"mode\":\"%s\","
               "\"phase\":",
               flash_state_name(s.state), s.busy ? "true" : "false",
+              (unsigned long long)s.id,
               s.mode == FJ_MODE_RESET ? "reset" :
               s.mode == FJ_MODE_RESTORE ? "restore" :
               (s.mode == FJ_MODE_PUP ? "pup" : "image"));
@@ -621,13 +633,33 @@ status_json(sbuf_t *b, int view_only) {
 
 static void
 diag_json(sbuf_t *b) {
-  refresh_scans(!g_async_scan);
+  char process[160];
+  char wp_state[128];
 
-  sbuf_printf(b, "{\"platform\":\"%s\",\"ip\":", platform_name());
+  refresh_scans(!g_async_scan);
+  /* Surface the platform network state honestly (initialising it
+   * here is idempotent and harmless) plus this process's disk-open
+   * credentials and the CAM write-protect detection setting, so a
+   * field report can distinguish "console refused write access"
+   * from "media reports itself write-protected" from "mount state
+   * was stale" instead of guessing. */
+  (void)download_platform_net_init();
+  platform_process_info(process, sizeof(process));
+  platform_wp_detection_state(wp_state, sizeof(wp_state));
+
+  sbuf_printf(b, "{\"version\":\"%s\",\"build_id\":\"%s\","
+                 "\"platform\":\"%s\",\"ip\":",
+              ETCHER_VERSION, ETCHER_BUILD_ID, platform_name());
   sbuf_json_string(b, g_ip);
   sbuf_printf(b, ",\"port\":%d,\"fw\":\"0x%08x\",\"root\":", g_port,
               platform_fw_version());
   sbuf_json_string(b, g_rootmsg);
+  sbuf_puts(b, ",\"process\":");
+  sbuf_json_string(b, process);
+  sbuf_puts(b, ",\"network\":");
+  sbuf_json_string(b, download_net_init_state());
+  sbuf_puts(b, ",\"wp_detection\":");
+  sbuf_json_string(b, wp_state);
   pthread_mutex_lock(&g_scan_lock);
   sbuf_putc(b, ',');
   scan_state_json(b);
@@ -1138,8 +1170,19 @@ h_drive_submit(http_req_t *req, int operation) {
   int rc = flash_start_bound(&g_job, binding, confirm, err, sizeof(err));
   approval_discard();
   if(rc == 0) {
+    flash_snapshot_t snap;
+    char             body[64];
+    int              len;
+
     log_msg("drive operation accepted: %s (%s)", binding->device,
             binding->dry_run ? "inspect only" : "write");
+    /* Include the job id so the UI can recognise this job's terminal
+     * result even when it fails before the first busy poll. */
+    flash_snapshot(&g_job, &snap);
+    len = snprintf(body, sizeof(body), "{\"ok\":true,\"job_id\":%llu}",
+                   (unsigned long long)snap.id);
+    http_reply(req, 202, "application/json", body, (size_t)len);
+    return;
   }
   flash_result(req, rc, err);
 }

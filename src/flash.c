@@ -3508,6 +3508,7 @@ flash_start_bound(flash_job_t *j, const flash_binding_t *binding,
   snprintf(j->message, sizeof(j->message), "Starting");
   snprintf(j->phase, sizeof(j->phase), "Preparing");
   j->state = FJ_PREPARING;
+  j->id    = ++j->next_id;
   j->cancel = 0;
 
   j->thread_running = 1;
@@ -3629,6 +3630,7 @@ flash_snapshot(flash_job_t *j, flash_snapshot_t *s) {
   snprintf(s->sha_expected, sizeof(s->sha_expected), "%s", j->sha_expected);
   s->sha_checked = j->sha_checked;
   s->source_staged = j->source_staged;
+  s->id            = j->id;
   s->pc_recovery   = j->binding_valid ? (j->binding.pc_recovery ? 1 : 0) : 0;
   s->target_may_be_modified = j->target_may_be_modified;
   snprintf(s->analysis, sizeof(s->analysis), "%s", j->analysis);

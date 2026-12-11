@@ -342,6 +342,11 @@ platform_process_info(char *out, size_t outsz) {
 }
 
 void
+platform_wp_detection_state(char *out, size_t outsz) {
+  snprintf(out, outsz, "host build: no CAM write-protect detection");
+}
+
+void
 platform_notify(const char *msg) {
   fprintf(stderr, "[notify] %s\n", msg);
 }

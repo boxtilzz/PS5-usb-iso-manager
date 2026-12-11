@@ -26,6 +26,7 @@
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/sysctl.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
@@ -422,6 +423,24 @@ platform_process_info(char *out, size_t outsz) {
   snprintf(out, outsz, "uid=%u gid=%u authid=0x%016llx caps=%s%s",
            (unsigned)getuid(), (unsigned)getgid(), (unsigned long long)authid,
            hex, known ? "" : " (unconfirmed)");
+}
+
+void
+platform_wp_detection_state(char *out, size_t outsz) {
+  int    value = 0;
+  size_t len   = sizeof(value);
+
+  if(sysctlbyname("kern.cam.da.disable_wp_detection", &value, &len, NULL,
+                  0) == 0 &&
+     len == sizeof(value)) {
+    snprintf(out, outsz, "kern.cam.da.disable_wp_detection=%d (%s)", value,
+             value ? "write-protect detection disabled"
+                   : "write-protect detection enabled");
+  } else {
+    snprintf(out, outsz,
+             "kern.cam.da.disable_wp_detection unavailable (errno %d)",
+             errno);
+  }
 }
 
 void
