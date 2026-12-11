@@ -260,10 +260,11 @@ function updateActions() {
 
   if (!img || !drv) {
     btn.disabled = true;
+    $("btn-quickflash").disabled = true;
     $("btn-compare").disabled = true;
     sum.textContent = drv && !unavailable && drv.recoverable !== false &&
       drv.mounts_known === true && !(drv.mounts || []).length
-      ? "USB detected but not mounted. For PS5 storage, Restore FAT32 erases this drive. If you need its files, stop and back them up on another computer."
+      ? "USB detected but not mounted. For PS5 storage, Quick format FAT32 erases this drive. If you need its files, stop and back them up on another computer."
       : (drv ? "Choose a drive action or an image to flash." : "Select a drive");
     return;
   }
@@ -275,6 +276,7 @@ function updateActions() {
     esc(drv.path) + "</b> · " + mode;
 
   btn.disabled = S.busy || S.previewPending || unavailable;
+  $("btn-quickflash").disabled = btn.disabled;
   $("btn-compare").disabled = btn.disabled;
 }
 
@@ -410,6 +412,43 @@ function showResult(job, st) {
 }
 
 /* ---------------------------------------------------------------- */
+
+/* One-tap flash with safe defaults: verify on, IDs unchanged, no
+ * fill/reserve/wipe, checksum auto-filled server-side from a
+ * sidecar file or preset pin.  The typed confirmation still
+ * applies; use "Flash with options" for anything else. */
+function openQuickFlash() {
+  var img = selectedImage();
+  var drv = selectedDrive();
+  var body;
+
+  if (!img || !drv || S.busy || S.previewPending || drv.protected || !drv.accessible) return;
+  body = {
+    mode: img.kind === "pup" ? "pup" : "image",
+    pc_recovery: false,
+    sanitize: false,
+    source: img.path,
+    device: drv.path,
+    verify: true,
+    dry: false,
+    fill: false,
+    reserve: false,
+    overwrite: false,
+    uuid: "keep",
+    guid: "",
+    sha256: ""
+  };
+  previewDriveJob("/api/flash", body, function (preview) {
+    $("m-title").textContent = "Confirm quick flash";
+    $("m-text").textContent = "Quick flash (verify on, drive IDs unchanged, " +
+      "leftover space untouched; checksum auto-filled from a sidecar " +
+      "file or preset pin when available): " +
+      img.name + " (" + fmtBytes(preview.source_size) + ") → " + preview.device +
+      " (" + fmtBytes(preview.size) + ", " + preview.sector +
+      "-byte sectors). Everything currently on the drive will be lost.";
+    showConfirm(preview.confirm, "Flash USB");
+  });
+}
 
 function openModal() {
   var img = selectedImage();
@@ -552,6 +591,18 @@ function renderDownload(job) {
   $("download-start").disabled = job.busy;
   $("download-cancel").hidden = !job.busy;
   $("download-torrent-option").hidden = !job.torrents;
+  var recent = job.recent || [];
+  var sig = recent.map(function (e) { return e.url; }).join("\n");
+
+  if (sig !== lastRecentSig) {
+    lastRecentSig = sig;
+    renderDownloadHistory(recent);
+  }
+  if (!downloadPrefilled && recent.length && recent[0].url) {
+    downloadPrefilled = true;
+    if (!$("download-url").value) $("download-url").value = recent[0].url;
+    if (!$("download-name").value) $("download-name").value = recent[0].name || "";
+  }
   $("download-url").placeholder = job.torrents
     ? "HTTPS image link, .torrent URL or magnet link"
     : "https://mirror.example/linux.iso";
@@ -631,6 +682,8 @@ function downloadChecksum(input, name) {
 }
 
 var DL_HISTORY_KEY = "usbiso-download-history";
+var lastRecentSig = null;
+var downloadPrefilled = false;
 
 function downloadHistory() {
   try {
@@ -641,20 +694,25 @@ function downloadHistory() {
   }
 }
 
-function renderDownloadHistory() {
+function renderDownloadHistory(serverList) {
   var list = $("download-history");
+  var merged = [];
+  var seen = {};
 
   if (!list) return;
   list.innerHTML = "";
-  downloadHistory().forEach(function (e) {
+  (serverList || []).concat(downloadHistory()).forEach(function (e) {
     var o;
 
-    if (!e || !e.url) return;
+    if (!e || !e.url || seen[e.url]) return;
+    seen[e.url] = true;
+    merged.push(e);
     o = document.createElement("option");
     o.value = e.url;
     o.label = e.name || "";
     list.appendChild(o);
   });
+  return merged;
 }
 
 /* Controller browsers make retyping long URLs painful: remember
@@ -800,6 +858,35 @@ function stopForUpdate(restart) {
   });
 }
 
+function renderPresetCheck(st) {
+  var c = st.preset_check;
+  var el, use;
+
+  if (!c) return;
+  el = $("preset-check-status");
+  use = $("btn-preset-use");
+  if (c.busy) {
+    el.className = "hint";
+    el.textContent = "Fetching publisher checksum…";
+    use.hidden = true;
+  } else if (c.state === 2) {
+    el.className = "hint";
+    el.textContent = "Publisher checksum matches the pin in this build.";
+    use.hidden = true;
+  } else if (c.state === 3) {
+    el.className = "hint error";
+    el.textContent = "Publisher has updated the image (upstream SHA-256 " +
+      c.upstream_sha256 + " differs from the pin " + c.pin_sha256 +
+      "). The preset download will refuse until this payload is " +
+      "updated — or use the upstream checksum explicitly:";
+    use.hidden = false;
+  } else if (c.state === 4) {
+    el.className = "hint error";
+    el.textContent = c.error || "Checksum recheck failed.";
+    use.hidden = true;
+  }
+}
+
 function renderImageCheck(st) {
   var c = st.image_check;
   var el;
@@ -866,6 +953,7 @@ function poll() {
     renderUpdate(r.json);
     renderImageCheck(r.json);
     renderDriveCheck(r.json);
+    renderPresetCheck(r.json);
     $("btn-quit").hidden = !!r.json.view_only;
     $("btn-quit").disabled = S.busy ||
       !!(r.json.download && r.json.download.busy) ||
@@ -1019,6 +1107,32 @@ window.addEventListener("DOMContentLoaded", function () {
   });
 
   $("btn-flash").addEventListener("click", openModal);
+  $("btn-quickflash").addEventListener("click", openQuickFlash);
+  $("btn-preset-check").addEventListener("click", function () {
+    api("/api/preset/check", { preset: $("download-source").value })
+      .then(function (r) {
+        if (r.status !== 202) {
+          showAlert(r.json.error || "Could not start the checksum recheck.");
+        }
+        poll();
+      })
+      .catch(function () { showAlert("Could not start the checksum recheck."); });
+  });
+  $("btn-preset-use").addEventListener("click", function () {
+    var c = S.status && S.status.preset_check;
+    var presets = (S.status && S.status.presets) || [];
+    var p = presets.filter(function (x) { return c && x.id === c.preset; })[0];
+
+    if (!c || !c.upstream_sha256 || !p) return;
+    $("download-source").value = "custom";
+    $("download-url").value = p.url || "";
+    $("download-name").value = p.artifact || "";
+    $("download-sha").value = c.upstream_sha256;
+    applyDownloadSource();
+    $("preset-check-status").textContent =
+      "Filled into the custom download form with the upstream " +
+      "checksum — review and press Download when ready.";
+  });
   $("btn-reset").addEventListener("click", openResetModal);
   $("btn-restore").addEventListener("click", function () { openEraseModal(true); });
   $("btn-inspect").addEventListener("click", inspectReset);

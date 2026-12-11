@@ -84,10 +84,25 @@ download_http(const char *url, int out_fd, download_progress_fn progress,
     }
     race_path[0] = '\0';
   }
+  static char manifest[256];
+  const unsigned char *serve     = canned;
+  size_t               serve_len = sizeof(canned);
+
+  if(strstr(url, "SHA256SUMS")) {
+    snprintf(manifest, sizeof(manifest), "%s  %s\n", SERVER_SHA, SERVER_NAME);
+    serve     = (const unsigned char *)manifest;
+    serve_len = strlen(manifest);
+  } else if(strstr(url, "CHECKSUM")) {
+    snprintf(manifest, sizeof(manifest),
+             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  %s\n",
+             WORKSTATION_NAME);
+    serve     = (const unsigned char *)manifest;
+    serve_len = strlen(manifest);
+  }
   size_t done = 0;
 
-  while(done < sizeof(canned)) {
-    ssize_t n = write(out_fd, canned + done, sizeof(canned) - done);
+  while(done < serve_len) {
+    ssize_t n = write(out_fd, serve + done, serve_len - done);
     if(n < 0 && errno == EINTR) {
       continue;
     }
@@ -114,6 +129,18 @@ wait_idle(download_status_t *out) {
     usleep(10000);
   }
   fail("download worker never went idle");
+}
+
+static int
+wait_preset_check(download_preset_check_t *out) {
+  for(int i = 0; i < 500; i++) {
+    download_preset_check_status(out);
+    if(!out->busy) {
+      return 0;
+    }
+    usleep(10000);
+  }
+  return -1;
 }
 
 static int
@@ -322,6 +349,75 @@ main(void) {
            "non-directory download root reports path + reason");
     setenv("ETCHER_DOWNLOAD_DIR", dir, 1);
     unlink(notadir);
+  }
+
+  /* Preset recheck: server manifest row matches the pin (state 2),
+   * workstation manifest row differs (state 3, stale). */
+  {
+    download_preset_check_t pc;
+
+    expect(download_preset_check("bluefin-server", err, sizeof(err)) == 0 &&
+               wait_preset_check(&pc) == 0,
+           "server preset recheck accepted");
+    expect(pc.state == 2 && !strcmp(pc.upstream_sha256, SERVER_SHA) &&
+               !strcmp(pc.pin_sha256, SERVER_SHA),
+           "server preset recheck reports pin current");
+    expect(download_preset_check("bluefin", err, sizeof(err)) == 0 &&
+               wait_preset_check(&pc) == 0,
+           "workstation preset recheck accepted");
+    expect(pc.state == 3 && pc.upstream_sha256[0] == 'a' &&
+               !strcmp(pc.pin_sha256, WORKSTATION_SHA),
+           "workstation preset recheck reports pin stale with upstream digest");
+  }
+
+  /* Sidecar discovery next to an image: manifest row wins, a
+   * conflicting dedicated sidecar refuses. */
+  {
+    char side_dir[600], file_path[700], sum_path[700], ded_path[700];
+    char sha_out[65] = "";
+    int  fd2;
+
+    snprintf(side_dir, sizeof(side_dir), "%s/sidecar", dir);
+    expect(mkdir(side_dir, 0700) == 0, "sidecar fixture dir created");
+    snprintf(file_path, sizeof(file_path), "%s/fake.iso", side_dir);
+    fd2 = open(file_path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    expect(fd2 >= 0 && close(fd2) == 0, "sidecar image fixture created");
+    snprintf(sum_path, sizeof(sum_path), "%s/SHA256SUMS", side_dir);
+    fd2 = open(sum_path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    expect(fd2 >= 0 &&
+               write(fd2, SERVER_SHA, strlen(SERVER_SHA)) > 0 &&
+               write(fd2, "  fake.iso\n", 11) > 0 && close(fd2) == 0,
+           "sidecar manifest fixture created");
+    expect(download_sidecar_reference(file_path, sha_out) == 1 &&
+               !strcmp(sha_out, SERVER_SHA),
+           "sidecar manifest row supplies the digest");
+    snprintf(ded_path, sizeof(ded_path), "%s/fake.iso.sha256", side_dir);
+    fd2 = open(ded_path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    expect(fd2 >= 0 &&
+               write(fd2, "0000000000000000000000000000000000000000000000000000000000000000\n", 65) > 0 &&
+               close(fd2) == 0,
+           "conflicting dedicated sidecar fixture created");
+    expect(download_sidecar_reference(file_path, sha_out) == -1,
+           "conflicting sidecar rows are reported");
+    unlink(ded_path);
+  }
+
+  /* The successful custom download above must be remembered in the
+   * download folder config (most recent first, url=/name= pairs). */
+  {
+    char   cfg[700], buf[4096] = "";
+    int    fd2;
+    ssize_t nrd;
+
+    snprintf(cfg, sizeof(cfg), "%s/.ps5iso-config", dir);
+    fd2 = open(cfg, O_RDONLY);
+    nrd = fd2 >= 0 ? read(fd2, buf, sizeof(buf) - 1) : -1;
+    if(fd2 >= 0) {
+      close(fd2);
+    }
+    expect(nrd > 0 && strstr(buf, "url=https://example.invalid/custom.iso") &&
+               strstr(buf, "name=custom.iso"),
+           "recent download persisted to folder config");
   }
 
   download_shutdown();

@@ -583,7 +583,19 @@ download_json(sbuf_t *b) {
   sbuf_json_string(b, download_preset_id(s.preset));
   sbuf_printf(b, ",\"sha_checked\":%s,\"error\":", s.sha_checked ? "true" : "false");
   sbuf_json_string(b, s.error);
-  sbuf_putc(b, '}');
+  sbuf_puts(b, ",\"recent\":[");
+
+  for(int i = 0; i < s.nrecent; i++) {
+    if(i) {
+      sbuf_putc(b, ',');
+    }
+    sbuf_puts(b, "{\"url\":");
+    sbuf_json_string(b, s.recent[i].url);
+    sbuf_puts(b, ",\"name\":");
+    sbuf_json_string(b, s.recent[i].name);
+    sbuf_putc(b, '}');
+  }
+  sbuf_puts(b, "]}");
 }
 
 static void
@@ -601,6 +613,8 @@ presets_json(sbuf_t *b) {
     sbuf_json_string(b, info.id);
     sbuf_puts(b, ",\"artifact\":");
     sbuf_json_string(b, info.artifact);
+    sbuf_puts(b, ",\"url\":");
+    sbuf_json_string(b, info.url);
     sbuf_puts(b, ",\"sha256\":");
     sbuf_json_string(b, info.sha256);
     sbuf_puts(b, ",\"checksum_url\":");
@@ -861,6 +875,23 @@ out:
 }
 
 static void
+preset_check_json(sbuf_t *b) {
+  download_preset_check_t s;
+
+  download_preset_check_status(&s);
+  sbuf_printf(b, "{\"state\":%d,\"busy\":%s,\"preset\":", s.state,
+              s.busy ? "true" : "false");
+  sbuf_json_string(b, s.preset);
+  sbuf_puts(b, ",\"pin_sha256\":");
+  sbuf_json_string(b, s.pin_sha256);
+  sbuf_puts(b, ",\"upstream_sha256\":");
+  sbuf_json_string(b, s.upstream_sha256);
+  sbuf_puts(b, ",\"error\":");
+  sbuf_json_string(b, s.error);
+  sbuf_putc(b, '}');
+}
+
+static void
 image_check_json(sbuf_t *b) {
   char path[PATH_MAX], expected[65], computed[65], error[256];
   int  busy, state;
@@ -952,6 +983,8 @@ status_json(sbuf_t *b, int view_only) {
   image_check_json(b);
   sbuf_puts(b, ",\"drive_check\":");
   drive_check_json(b);
+  sbuf_puts(b, ",\"preset_check\":");
+  preset_check_json(b);
   pthread_mutex_lock(&g_scan_lock);
   sbuf_putc(b, ',');
   scan_state_json(b);
@@ -1219,7 +1252,23 @@ parse_flash(const http_req_t *req, drive_options_t *o) {
     return "sha256 must be 64 hex characters";
   }
   if(!o->sha[0]) {
-    download_preset_reference(o->source, o->sha);
+    /* No pasted digest: trust anchors in order are a checksum
+     * sidecar file sitting next to the image (SHA256SUMS/CHECKSUM/
+     * <name>.sha256), then the compiled-in preset pin for preset
+     * artifacts.  Both present but disagreeing fails closed. */
+    char side[65] = "", pin[65] = "";
+    int  src = download_sidecar_reference(o->source, side);
+
+    if(src < 0) {
+      return "Conflicting SHA-256 rows in checksum files next to the "
+             "image; refusing to flash unverified";
+    }
+    download_preset_reference(o->source, pin);
+    if(src > 0 && pin[0] && strcasecmp(side, pin) != 0) {
+      return "Checksum file next to the image disagrees with the "
+             "pinned preset SHA-256; refusing to flash";
+    }
+    snprintf(o->sha, sizeof(o->sha), "%s", src > 0 ? side : pin);
   }
   const char *ext = strrchr(o->source, '.');
   int pup = ext && !strcasecmp(ext, ".pup");
@@ -1567,7 +1616,21 @@ h_image_check(http_req_t *req) {
     return;
   }
   if(!sha[0]) {
-    download_preset_reference(source, sha);
+    /* Sidecar checksum next to the image first, then preset pin. */
+    char side[65] = "";
+    int  src = download_sidecar_reference(source, side);
+
+    if(src < 0) {
+      flash_result(req, -1,
+                   "Conflicting SHA-256 rows in checksum files next "
+                   "to the image");
+      return;
+    }
+    if(src > 0) {
+      snprintf(sha, sizeof(sha), "%s", side);
+    } else {
+      download_preset_reference(source, sha);
+    }
   }
   pthread_mutex_lock(&g_img_check.lock);
   if(g_img_check.busy) {
@@ -1662,6 +1725,20 @@ h_drive_compare(http_req_t *req) {
     pthread_detach(thread);
   }
   flash_result(req, 0, "");
+}
+
+static void
+h_preset_check(http_req_t *req) {
+  char preset[32] = "";
+  char err[256]   = "";
+
+  if(!req->body ||
+     json_get_str(req->body, "preset", preset, sizeof(preset)) != 0 ||
+     !preset[0]) {
+    flash_result(req, -1, "Expected a preset id");
+    return;
+  }
+  flash_result(req, download_preset_check(preset, err, sizeof(err)), err);
 }
 
 static void
@@ -1934,6 +2011,10 @@ api_handle(http_req_t *req) {
   if(!strcmp(req->method, "POST") && !strcmp(p, "/api/rescan")) {
     refresh_scans(1);
     flash_result(req, 0, "");
+    return;
+  }
+  if(!strcmp(req->method, "POST") && !strcmp(p, "/api/preset/check")) {
+    h_preset_check(req);
     return;
   }
   if(!strcmp(req->method, "POST") && !strcmp(p, "/api/image/check")) {

@@ -865,6 +865,63 @@ print("exact-fit GPT rewritten in place with custom GUID")
 EOF
 [ $? -eq 0 ] && ok "exact-fit custom GUID verified" || bad "exact-fit custom GUID"
 
+say "=== 6i. sidecar checksum next to the image auto-fills expected SHA ==="
+python3 - "$SB" <<'EOF'
+import hashlib, os, sys
+sb = sys.argv[1]
+src = os.path.join(sb, "images/mbr.iso")
+h = hashlib.sha256(open(src, "rb").read()).hexdigest()
+with open(os.path.join(sb, "images/SHA256SUMS"), "w") as f:
+    f.write(h + "  mbr.iso\n")
+EOF
+out=$(flash "$SB/dev/da3" "$SB/images/mbr.iso" '{}')
+echo "$out" | grep -q 202 && ok "sidecar flash accepted" || bad "sidecar flash: $out"
+st=$(wait_job)
+[ "$st" = done ] && ok "sidecar flash job: $st" || bad "sidecar flash job: $st"
+python3 - "$SB" "$PORT" "$KEY" <<'EOF'
+import hashlib, json, os, sys, time, urllib.request
+sb, port, key = sys.argv[1], sys.argv[2], sys.argv[3]
+H = {"X-UsbIsoKey": key, "Content-Type": "application/json"}
+def api(method, path, body=None):
+    req = urllib.request.Request(
+        "http://127.0.0.1:%s%s" % (port, path),
+        data=json.dumps(body).encode() if body is not None else None,
+        headers=H, method=method)
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return r.status, json.loads(r.read().decode())
+def wait_idle_check():
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        _, st = api("GET", "/api/status")
+        if not st["image_check"]["busy"]:
+            return st
+        time.sleep(0.05)
+    raise AssertionError("image check timeout")
+
+src_path = os.path.join(sb, "images/mbr.iso")
+want = hashlib.sha256(open(src_path, "rb").read()).hexdigest()
+_, st = api("GET", "/api/status")
+assert st["job"].get("sha_checked") is True, st["job"]
+
+code, _ = api("POST", "/api/image/check", {"source": src_path, "sha256": ""})
+assert code == 202, code
+st = wait_idle_check()
+c = st["image_check"]
+assert c["state"] == 2 and c["expected"] == want, c
+
+# Corrupt the sidecar: the same check must now mismatch against it.
+with open(os.path.join(sb, "images/SHA256SUMS"), "w") as f:
+    f.write("0" * 64 + "  mbr.iso\n")
+code, _ = api("POST", "/api/image/check", {"source": src_path, "sha256": ""})
+assert code == 202, code
+st = wait_idle_check()
+c = st["image_check"]
+assert c["state"] == 3 and c["expected"] == "0" * 64, c
+os.unlink(os.path.join(sb, "images/SHA256SUMS"))
+print("sidecar auto-fill verified")
+EOF
+[ $? -eq 0 ] && ok "sidecar checksum auto-fill verified" || bad "sidecar checksum auto-fill"
+
 say "=== 7. oversize image is rejected (preview or job) ==="
 # Bad size may reject at preview (no token/final) or, if preview lets
 # it through, as a job error -- either way nothing may be written.

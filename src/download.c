@@ -6,6 +6,8 @@
 #include "sha256.h"
 #include "util.h"
 
+#include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #ifdef ETCHER_TORRENT
@@ -156,6 +158,468 @@ progress(void *ctx, uint64_t bytes, uint64_t total) {
     return 1;
   }
   return stop;
+}
+
+/* ------------------------------------------------------------------ */
+/* download root, sidecar checksum discovery, recent-download config   */
+/* ------------------------------------------------------------------ */
+
+static const char *
+download_root(void) {
+  if(platform_is_ps5()) {
+    return DOWNLOAD_PS5_DIR;
+  }
+  const char *env = getenv("ETCHER_DOWNLOAD_DIR");
+
+  return env && *env ? env : "downloads";
+}
+
+static int
+hex64_at(const char *p, size_t avail, char out[65]) {
+  if(avail < 64) {
+    return 0;
+  }
+  for(int i = 0; i < 64; i++) {
+    if(!isxdigit((unsigned char)p[i])) {
+      return 0;
+    }
+    out[i] = (char)tolower((unsigned char)p[i]);
+  }
+  out[64] = '\0';
+  return 1;
+}
+
+typedef struct {
+  char match[65];
+  int  have_match;
+  int  conflict;
+  char distinct[65];
+  int  distinct_count;
+} sha_parse_t;
+
+static void
+sha_note_distinct(sha_parse_t *r, const char *hash) {
+  if(!r->distinct[0]) {
+    snprintf(r->distinct, sizeof(r->distinct), "%s", hash);
+    r->distinct_count = 1;
+  } else if(strcmp(r->distinct, hash) != 0 && r->distinct_count == 1) {
+    r->distinct_count = 2;
+  }
+}
+
+static void
+sha_note_match(sha_parse_t *r, const char *hash) {
+  sha_note_distinct(r, hash);
+  if(!r->have_match) {
+    snprintf(r->match, sizeof(r->match), "%s", hash);
+    r->have_match = 1;
+  } else if(strcmp(r->match, hash) != 0) {
+    r->conflict = 1;
+  }
+}
+
+static int
+name_matches_base(const char *filename, size_t len, const char *base) {
+  const char *b = filename;
+  size_t      blen = strlen(base);
+
+  while(len > 0 && (filename[len - 1] == ' ' || filename[len - 1] == '\t' ||
+                    filename[len - 1] == '\r')) {
+    len--;
+  }
+  for(size_t i = 0; i < len; i++) {
+    if(filename[i] == '/') {
+      b = filename + i + 1;
+      len -= (size_t)(b - filename);
+      i    = (size_t)-1;
+    }
+  }
+  return len == blen && !strncasecmp(b, base, blen);
+}
+
+/* Parse one checksum-manifest line: GNU "hash<ws>[*]name", BSD
+ * "SHA256 (name) = hash", or a bare digest (only a match when
+ * allow_bare, i.e. a dedicated sidecar file for this image). */
+static void
+sha_parse_line(sha_parse_t *r, const char *line, size_t len,
+               const char *base, int allow_bare) {
+  char hash[65];
+
+  while(len && (*line == ' ' || *line == '\t')) {
+    line++;
+    len--;
+  }
+  while(len && (line[len - 1] == ' ' || line[len - 1] == '\t' ||
+                line[len - 1] == '\r')) {
+    len--;
+  }
+  if(!len) {
+    return;
+  }
+  if(len > 9 && !strncasecmp(line, "SHA256 (", 8)) {
+    const char *close = memchr(line, ')', len);
+    char        h[65];
+
+    if(close) {
+      const char *p = close + 1;
+      size_t      left = len - (size_t)(p - line);
+
+      while(left && (*p == ' ' || *p == '\t' || *p == '=')) {
+        p++;
+        left--;
+      }
+      if(hex64_at(p, left, h) &&
+         name_matches_base(line + 8, (size_t)(close - (line + 8)), base)) {
+        sha_note_match(r, h);
+      }
+    }
+    return;
+  }
+  if(!hex64_at(line, len, hash)) {
+    return;
+  }
+  if(len == 64) {
+    sha_note_distinct(r, hash);
+    if(allow_bare) {
+      sha_note_match(r, hash);
+    }
+    return;
+  }
+  {
+    size_t pos = 64;
+
+    if(line[pos] != ' ' && line[pos] != '\t') {
+      sha_note_distinct(r, hash);
+      return;
+    }
+    while(pos < len && (line[pos] == ' ' || line[pos] == '\t')) {
+      pos++;
+    }
+    if(pos < len && line[pos] == '*') {
+      pos++;
+    }
+    sha_note_distinct(r, hash);
+    if(name_matches_base(line + pos, len - pos, base)) {
+      sha_note_match(r, hash);
+    }
+  }
+}
+
+static void
+sha_parse_text(sha_parse_t *r, const char *text, size_t len,
+               const char *base, int allow_bare) {
+  const char *p = text;
+  const char *end = text + len;
+
+  while(p < end) {
+    const char *nl = memchr(p, '\n', (size_t)(end - p));
+    size_t      linelen = nl ? (size_t)(nl - p) : (size_t)(end - p);
+
+    sha_parse_line(r, p, linelen, base, allow_bare);
+    p += linelen + (nl ? 1 : 0);
+  }
+}
+
+static int
+read_small_file(const char *path, char **out, size_t *outlen,
+                size_t cap) {
+  int    fd = open(path, O_RDONLY | O_CLOEXEC);
+  struct stat st;
+  char  *buf;
+  size_t done = 0;
+
+  if(fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+     (uint64_t)st.st_size > cap) {
+    if(fd >= 0) {
+      close(fd);
+    }
+    return -1;
+  }
+  buf = malloc((size_t)st.st_size + 1);
+  if(!buf) {
+    close(fd);
+    return -1;
+  }
+  while(done < (size_t)st.st_size) {
+    ssize_t n = read(fd, buf + done, (size_t)st.st_size - done);
+
+    if(n < 0 && errno == EINTR) {
+      continue;
+    }
+    if(n <= 0) {
+      free(buf);
+      close(fd);
+      return -1;
+    }
+    done += (size_t)n;
+  }
+  close(fd);
+  buf[done] = '\0';
+  *out     = buf;
+  *outlen  = done;
+  return 0;
+}
+
+int
+download_sidecar_reference(const char *path, char sha[65]) {
+  char        dir[512], base[256];
+  const char *slash;
+  DIR        *d;
+  int         found = 0, conflict = 0;
+  char        found_hash[65] = "";
+
+  if(!path || !sha) {
+    return 0;
+  }
+  sha[0] = '\0';
+  slash  = strrchr(path, '/');
+  if(slash) {
+    size_t dlen = (size_t)(slash - path);
+
+    if(dlen == 0) {
+      dlen = 1;
+    }
+    if(dlen >= sizeof(dir) || strlen(slash + 1) >= sizeof(base)) {
+      return 0;
+    }
+    memcpy(dir, path, dlen);
+    dir[dlen] = '\0';
+    snprintf(base, sizeof(base), "%s", slash + 1);
+  } else {
+    snprintf(dir, sizeof(dir), ".");
+    snprintf(base, sizeof(base), "%s", path);
+  }
+  if(!base[0]) {
+    return 0;
+  }
+  d = opendir(dir);
+  if(!d) {
+    return 0;
+  }
+  struct dirent *dp;
+
+  while((dp = readdir(d)) != NULL) {
+    char   lname[256], full[768];
+    size_t blen = strlen(base);
+    int    dedicated;
+
+    if(!strcmp(dp->d_name, base) || strlen(dp->d_name) >= sizeof(lname)) {
+      continue;
+    }
+    for(size_t i = 0; dp->d_name[i]; i++) {
+      lname[i] = (char)tolower((unsigned char)dp->d_name[i]);
+    }
+    lname[strlen(dp->d_name)] = '\0';
+    size_t nlen = strlen(lname);
+
+    if((nlen > 4 && !strcmp(lname + nlen - 4, ".gpg")) ||
+       (nlen > 4 && !strcmp(lname + nlen - 4, ".sig")) ||
+       (nlen > 4 && !strcmp(lname + nlen - 4, ".asc"))) {
+      continue;
+    }
+    dedicated = !strncmp(dp->d_name, base, blen) && dp->d_name[blen] == '.';
+    if(!dedicated && !strstr(lname, "sha256") &&
+       !strstr(lname, "checksum")) {
+      continue;
+    }
+    if(snprintf(full, sizeof(full), "%s/%s", dir, dp->d_name) >=
+       (int)sizeof(full)) {
+      continue;
+    }
+    char  *text = NULL;
+    size_t tlen = 0;
+
+    if(read_small_file(full, &text, &tlen, 1024 * 1024) != 0) {
+      continue;
+    }
+    sha_parse_t parsed;
+    memset(&parsed, 0, sizeof(parsed));
+    sha_parse_text(&parsed, text, tlen, base, dedicated);
+    free(text);
+    if(parsed.conflict) {
+      conflict = 1;
+    }
+    if(parsed.have_match) {
+      if(found && strcmp(found_hash, parsed.match) != 0) {
+        conflict = 1;
+      }
+      found = 1;
+      snprintf(found_hash, sizeof(found_hash), "%s", parsed.match);
+    }
+  }
+  closedir(d);
+  if(conflict) {
+    return -1;
+  }
+  if(found) {
+    snprintf(sha, 65, "%s", found_hash);
+    return 1;
+  }
+  return 0;
+}
+
+/* Recent downloads, persisted as <download dir>/.ps5iso-config:
+ * simple "url="/"name=" line pairs, most recent first.  The file
+ * can also be hand-edited (or dropped in via FTP) to queue links
+ * without typing them on the console.  Loaded under `lock`. */
+#define RECENT_MAX 10
+#define RECENT_CONFIG_NAME ".ps5iso-config"
+
+typedef struct {
+  char url[DOWNLOAD_MAX_URL];
+  char name[DOWNLOAD_MAX_NAME];
+} recent_entry_t;
+
+static recent_entry_t g_recent[RECENT_MAX];
+static int            g_nrecent;
+static int            g_recent_loaded;
+static time_t         g_recent_mtime;
+static long           g_recent_mtime_nsec;
+
+static void
+recent_config_path(char *out, size_t outsz) {
+  snprintf(out, outsz, "%s/%s", download_root(), RECENT_CONFIG_NAME);
+}
+
+static void
+derive_name_from_url(const char *url, char *out, size_t outsz) {
+  const char *p = strrchr(url, '/');
+  size_t      n;
+
+  if(!p || !p[1]) {
+    snprintf(out, outsz, "image.iso");
+    return;
+  }
+  p++;
+  n = strcspn(p, "?#");
+  if(n == 0 || n >= outsz) {
+    snprintf(out, outsz, "image.iso");
+    return;
+  }
+  memcpy(out, p, n);
+  out[n] = '\0';
+}
+
+static void
+recent_load_locked(void) {
+  char        path[640];
+  struct stat st;
+  char       *text = NULL;
+  size_t      tlen = 0;
+  char        pending_url[DOWNLOAD_MAX_URL] = "";
+
+  recent_config_path(path, sizeof(path));
+  if(stat(path, &st) != 0) {
+    g_nrecent = 0;
+    g_recent_loaded = 1;
+    g_recent_mtime = 0;
+    g_recent_mtime_nsec = 0;
+    return;
+  }
+  if(g_recent_loaded && st.st_mtime == g_recent_mtime &&
+     (long)st.st_mtim.tv_nsec == g_recent_mtime_nsec) {
+    return;
+  }
+  g_nrecent = 0;
+  if(read_small_file(path, &text, &tlen, 64 * 1024) == 0) {
+    char *save = NULL;
+    char *line;
+
+    for(line = strtok_r(text, "\n", &save); line && g_nrecent < RECENT_MAX;
+        line = strtok_r(NULL, "\n", &save)) {
+      size_t len = strlen(line);
+
+      while(len && (line[len - 1] == '\r' || line[len - 1] == ' ' ||
+                    line[len - 1] == '\t')) {
+        line[--len] = '\0';
+      }
+      if(line[0] == '#' || !line[0]) {
+        continue;
+      }
+      if(!strncmp(line, "url=", 4)) {
+        snprintf(pending_url, sizeof(pending_url), "%s", line + 4);
+      } else if(!strncmp(line, "name=", 5) && pending_url[0]) {
+        snprintf(g_recent[g_nrecent].url, DOWNLOAD_MAX_URL, "%s",
+                 pending_url);
+        snprintf(g_recent[g_nrecent].name, DOWNLOAD_MAX_NAME, "%s",
+                 line + 5);
+        g_nrecent++;
+        pending_url[0] = '\0';
+      } else if(!strncasecmp(line, "http://", 7) ||
+                !strncasecmp(line, "https://", 8) ||
+                !strncasecmp(line, "magnet:?", 8)) {
+        snprintf(g_recent[g_nrecent].url, DOWNLOAD_MAX_URL, "%s", line);
+        derive_name_from_url(line, g_recent[g_nrecent].name,
+                             DOWNLOAD_MAX_NAME);
+        g_nrecent++;
+      }
+    }
+    free(text);
+  }
+  g_recent_loaded     = 1;
+  g_recent_mtime      = st.st_mtime;
+  g_recent_mtime_nsec = (long)st.st_mtim.tv_nsec;
+}
+
+static void
+recent_save_locked(void) {
+  char path[640], tmp[680];
+  FILE *f;
+
+  recent_config_path(path, sizeof(path));
+  if(port_mkdir_p(download_root(), 0700) != 0) {
+    return;
+  }
+  snprintf(tmp, sizeof(tmp), "%s.tmp%ld", path, (long)getpid());
+  f = fopen(tmp, "w");
+  if(!f) {
+    return;
+  }
+  fprintf(f,
+          "# PS5 USB ISO Manager download config: recent downloads,\n"
+          "# most recent first. Add \"url=\" / \"name=\" pairs (or bare\n"
+          "# URLs) to queue links without typing them on the console.\n");
+  for(int i = 0; i < g_nrecent; i++) {
+    fprintf(f, "url=%s\nname=%s\n", g_recent[i].url, g_recent[i].name);
+  }
+  if(fflush(f) != 0 || fsync(fileno(f)) != 0) {
+    fclose(f);
+    unlink(tmp);
+    return;
+  }
+  fclose(f);
+  if(rename(tmp, path) != 0) {
+    unlink(tmp);
+  }
+}
+
+static void
+record_recent(const char *url, const char *name) {
+  recent_entry_t entry;
+  recent_entry_t rebuilt[RECENT_MAX];
+  int            n = 0;
+
+  if(!url || !*url) {
+    return;
+  }
+  snprintf(entry.url, sizeof(entry.url), "%s", url);
+  if(name && *name) {
+    snprintf(entry.name, sizeof(entry.name), "%s", name);
+  } else {
+    derive_name_from_url(url, entry.name, sizeof(entry.name));
+  }
+  pthread_mutex_lock(&lock);
+  recent_load_locked();
+  rebuilt[n++] = entry;
+  for(int i = 0; i < g_nrecent && n < RECENT_MAX; i++) {
+    if(strcmp(g_recent[i].url, entry.url) != 0) {
+      rebuilt[n++] = g_recent[i];
+    }
+  }
+  memcpy(g_recent, rebuilt, sizeof(recent_entry_t) * (size_t)n);
+  g_nrecent = n;
+  recent_save_locked();
+  pthread_mutex_unlock(&lock);
 }
 
 static int
@@ -312,13 +776,7 @@ publish_staged(int dirfd, const char *payload, const char *name, char *err,
 static void *
 worker(void *unused) {
   (void)unused;
-  const char *root = DOWNLOAD_PS5_DIR;
-  if(!platform_is_ps5()) {
-    root = getenv("ETCHER_DOWNLOAD_DIR");
-    if(!root || !*root) {
-      root = "downloads";
-    }
-  }
+  const char *root = download_root();
   char path[512], stage[512], payload[sizeof(stage) + 32];
   char err[256] = "", sha[65] = "";
   int fd = -1, dirfd = -1, rc = -1, staged = 0;
@@ -531,6 +989,9 @@ worker(void *unused) {
     snprintf(status.path, sizeof(status.path), "%s", path);
   }
   pthread_mutex_unlock(&lock);
+  if(rc == 0) {
+    record_recent(request.url, request.name);
+  }
 
 finish:
   if(fd >= 0) {
@@ -683,9 +1144,175 @@ download_shutdown(void) {
   pthread_mutex_unlock(&lock);
 }
 
+/* ------------------------------------------------------------------ */
+/* preset publisher-checksum recheck                                   */
+/* ------------------------------------------------------------------ */
+
+static download_preset_check_t preset_check_state;
+static pthread_mutex_t         preset_check_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void
+preset_check_fail(const char *msg) {
+  pthread_mutex_lock(&preset_check_lock);
+  preset_check_state.state = 4;
+  preset_check_state.busy  = 0;
+  snprintf(preset_check_state.error, sizeof(preset_check_state.error), "%s",
+           msg);
+  pthread_mutex_unlock(&preset_check_lock);
+}
+
+static void *
+preset_check_task(void *arg) {
+  download_preset_t        preset = (download_preset_t)(intptr_t)arg;
+  download_preset_info_t   info;
+  char                     err[256] = "";
+  char                     tmpl[768];
+  char                    *text = NULL;
+  size_t                   tlen = 0;
+  int                      fd = -1;
+
+  if(!download_preset_lookup(download_preset_id(preset), &info)) {
+    preset_check_fail("unknown preset");
+    return NULL;
+  }
+  if(port_mkdir_p(download_root(), 0700) != 0) {
+    preset_check_fail("cannot create the download directory");
+    return NULL;
+  }
+  snprintf(tmpl, sizeof(tmpl), "%s/.preset-check-XXXXXX", download_root());
+  fd = mkstemp(tmpl);
+  if(fd < 0) {
+    preset_check_fail("cannot create a temporary file for the checksum check");
+    return NULL;
+  }
+  {
+    transfer_limits_t limits = { .limit = 1024 * 1024 };
+
+    if(download_http(info.checksum_url, fd, NULL, &limits, err,
+                     sizeof(err)) != 0) {
+      preset_check_fail(limits.exceeded
+                            ? "publisher checksum manifest is larger than 1 MiB"
+                            : (err[0] ? err : "failed to fetch the publisher checksum manifest"));
+      goto done;
+    }
+  }
+  if(lseek(fd, 0, SEEK_SET) < 0) {
+    preset_check_fail("cannot read back the publisher checksum manifest");
+    goto done;
+  }
+  text = malloc(1024 * 1024 + 1);
+  if(!text) {
+    preset_check_fail("out of memory during the checksum check");
+    goto done;
+  }
+  while(tlen <= 1024 * 1024) {
+    ssize_t n = read(fd, text + tlen, (1024 * 1024 + 1) - tlen);
+
+    if(n < 0 && errno == EINTR) {
+      continue;
+    }
+    if(n <= 0) {
+      break;
+    }
+    tlen += (size_t)n;
+  }
+  {
+    sha_parse_t parsed;
+    const char *upstream;
+
+    memset(&parsed, 0, sizeof(parsed));
+    sha_parse_text(&parsed, text, tlen, info.artifact, 0);
+    upstream = parsed.have_match ? parsed.match
+               : (parsed.distinct_count == 1 ? parsed.distinct : "");
+    if(parsed.conflict) {
+      preset_check_fail("publisher manifest has conflicting rows for the artifact");
+    } else if(!upstream[0]) {
+      char msg[320];
+
+      snprintf(msg, sizeof(msg),
+               "no checksum row for %s in the publisher manifest",
+               info.artifact);
+      preset_check_fail(msg);
+    } else {
+      pthread_mutex_lock(&preset_check_lock);
+      snprintf(preset_check_state.upstream_sha256,
+               sizeof(preset_check_state.upstream_sha256), "%s", upstream);
+      preset_check_state.state =
+          strcasecmp(upstream, info.sha256) != 0 ? 3 : 2;
+      preset_check_state.error[0] = '\0';
+      preset_check_state.busy     = 0;
+      pthread_mutex_unlock(&preset_check_lock);
+    }
+  }
+
+done:
+  if(fd >= 0) {
+    close(fd);
+    unlink(tmpl);
+  }
+  free(text);
+  return NULL;
+}
+
+int
+download_preset_check(const char *preset_id, char *err, size_t errlen) {
+  download_preset_info_t info;
+  pthread_t              thread;
+
+  if(!preset_id || !download_preset_lookup(preset_id, &info)) {
+    if(err && errlen) {
+      snprintf(err, errlen, "Unknown download preset");
+    }
+    return -1;
+  }
+  pthread_mutex_lock(&preset_check_lock);
+  if(preset_check_state.busy) {
+    pthread_mutex_unlock(&preset_check_lock);
+    if(err && errlen) {
+      snprintf(err, errlen, "A preset checksum check is already running");
+    }
+    return -2;
+  }
+  memset(preset_check_state.preset, 0, sizeof(preset_check_state.preset));
+  memset(preset_check_state.upstream_sha256, 0,
+         sizeof(preset_check_state.upstream_sha256));
+  memset(preset_check_state.error, 0, sizeof(preset_check_state.error));
+  snprintf(preset_check_state.preset, sizeof(preset_check_state.preset), "%s",
+           info.id);
+  snprintf(preset_check_state.pin_sha256,
+           sizeof(preset_check_state.pin_sha256), "%s", info.sha256);
+  preset_check_state.state = 1;
+  preset_check_state.busy  = 1;
+  pthread_mutex_unlock(&preset_check_lock);
+
+  if(pthread_create(&thread, NULL, preset_check_task,
+                    (void *)(intptr_t)info.preset) != 0) {
+    preset_check_fail("cannot start the checksum check thread");
+    if(err && errlen) {
+      snprintf(err, errlen, "Cannot start the checksum check");
+    }
+    return -1;
+  }
+  pthread_detach(thread);
+  return 0;
+}
+
+void
+download_preset_check_status(download_preset_check_t *out) {
+  pthread_mutex_lock(&preset_check_lock);
+  *out = preset_check_state;
+  pthread_mutex_unlock(&preset_check_lock);
+}
+
 void
 download_status(download_status_t *out) {
   pthread_mutex_lock(&lock);
-  *out = status;
+  recent_load_locked();
+  *out          = status;
+  out->nrecent  = g_nrecent;
+  for(int i = 0; i < g_nrecent; i++) {
+    memcpy(out->recent[i].url, g_recent[i].url, DOWNLOAD_MAX_URL);
+    memcpy(out->recent[i].name, g_recent[i].name, DOWNLOAD_MAX_NAME);
+  }
   pthread_mutex_unlock(&lock);
 }

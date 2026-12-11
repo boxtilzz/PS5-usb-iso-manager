@@ -46,7 +46,40 @@ typedef struct {
   char expected_sha256[65];     /* pin (preset) or supplied digest, if any */
   uint64_t bytes, total;
   char path[512], sha256[65], error[256];
+  /* Recent custom/preset downloads (most recent first), persisted
+   * in <download dir>/.ps5iso-config so links survive restarts and
+   * can be filled in from another device without retyping. */
+  int nrecent;
+  struct {
+    char url[DOWNLOAD_MAX_URL];
+    char name[DOWNLOAD_MAX_NAME];
+  } recent[10];
 } download_status_t;
+
+/* Publisher-checksum recheck for a pinned preset: fetches the
+ * preset's checksum manifest and compares the artifact's row with
+ * the compiled-in pin.  The pin is never replaced by the fetched
+ * value; a mismatch is reported as stale (state 3) so the caller
+ * can decide explicitly.  state: 0 idle, 1 checking, 2 pin current,
+ * 3 upstream differs, 4 error. */
+typedef struct {
+  int  busy, state;
+  char preset[32];
+  char pin_sha256[65];
+  char upstream_sha256[65];
+  char error[256];
+} download_preset_check_t;
+
+int download_preset_check(const char *preset_id, char *err, size_t errlen);
+void download_preset_check_status(download_preset_check_t *out);
+
+/* Look for a SHA-256 sidecar next to the image at `path` (same
+ * directory): SHA256SUMS/CHECKSUM-style manifests (GNU "hash  name"
+ * and BSD "SHA256 (name) = hash" rows) plus dedicated <name>.sha256
+ * files holding a bare digest.  Rows must name the image's basename.
+ * Returns 1 and fills sha[65] on a unique match, 0 when no usable
+ * sidecar row exists, -1 when rows conflict. */
+int download_sidecar_reference(const char *path, char sha[65]);
 
 /* Returns -2 for a busy worker, -1 for invalid input, 0 for accepted. */
 int download_start(const char *url, const char *name, const char *sha256,
