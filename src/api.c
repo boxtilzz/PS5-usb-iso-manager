@@ -1542,6 +1542,9 @@ typedef struct {
   uint64_t reserve_mb;
   int remove_fat;
   char grub_params[256];
+  int grub_default;
+  int grub_timeout;
+  char grub_entry_params[512];
 } drive_options_t;
 
 static const char *
@@ -1556,7 +1559,8 @@ parse_flash(const http_req_t *req, drive_options_t *o) {
     DRIVE_BOOL("overwrite", o->overwrite), DRIVE_BOOL("pc_recovery", o->pc_recovery),
     DRIVE_BOOL("sanitize", o->sanitize),
     DRIVE_BOOL("remove_fat", o->remove_fat),
-    DRIVE_TEXT("grub_params", o->grub_params)
+    DRIVE_TEXT("grub_params", o->grub_params),
+    DRIVE_TEXT("grub_entry_params", o->grub_entry_params)
   };
   o->verify = 1;
   if(drive_object(req, fields, sizeof(fields) / sizeof(fields[0])) != 0 ||
@@ -1576,12 +1580,32 @@ parse_flash(const http_req_t *req, drive_options_t *o) {
       }
       o->reserve_mb = (uint64_t)rmb;
     }
+    o->grub_default = -1;
+    o->grub_timeout = -1;
+    if(req->body && json_get_i64(req->body, "grub_default", &rmb) == 0) {
+      if(rmb < -1 || rmb > 64) {
+        return "grub_default out of range (-1..64)";
+      }
+      o->grub_default = (int)rmb;
+    }
+    if(req->body && json_get_i64(req->body, "grub_timeout", &rmb) == 0) {
+      if(rmb < -1 || rmb > 3600) {
+        return "grub_timeout out of range (-1..3600)";
+      }
+      o->grub_timeout = (int)rmb;
+    }
     /* grub_params land inside grub.cfg linux lines: printable only,
      * no shell/grub metachars that could smuggle extra lines. */
     for(gp = (unsigned char *)o->grub_params; *gp; gp++) {
       if(*gp < 0x20 || *gp == 0x7f || *gp == '`' || *gp == '\\' ||
          *gp == '$') {
         return "grub_params contains forbidden characters";
+      }
+    }
+    for(gp = (unsigned char *)o->grub_entry_params; *gp; gp++) {
+      if(*gp < 0x20 || *gp == 0x7f || *gp == '`' || *gp == '\\' ||
+         *gp == '$') {
+        return "grub_entry_params contains forbidden characters";
       }
     }
   }
@@ -1745,7 +1769,9 @@ capture_drive(const drive_options_t *o, flash_binding_t *binding,
                                  o->verify, o->dry, o->fill, o->reserve,
                                  o->overwrite, o->uuid_mode, o->guid, o->sha,
                                  o->reserve_mb, o->remove_fat,
-                                 o->grub_params, binding, err, errlen);
+                                 o->grub_params, o->grub_default,
+                                 o->grub_timeout, o->grub_entry_params,
+                                 binding, err, errlen);
   if(rc == 0) {
     binding->pc_recovery = o->pc_recovery;
     binding->sanitize    = o->sanitize;
@@ -1891,6 +1917,10 @@ h_drive_preview(http_req_t *req, int operation, int inspect) {
               (unsigned long long)binding.reserve_mb,
               binding.remove_fat ? "true" : "false");
   sbuf_json_string(&b, binding.grub_params);
+  sbuf_printf(&b, ",\"grub_default\":%d,\"grub_timeout\":%d,"
+                  "\"grub_entry_params\":",
+              binding.grub_default, binding.grub_timeout);
+  sbuf_json_string(&b, binding.grub_entry_params);
   sbuf_printf(&b, ",\"expires_in\":%d}", APPROVAL_SECONDS);
   http_reply(req, 200, "application/json", b.data, b.len);
   sbuf_free(&b);
@@ -1968,6 +1998,71 @@ h_drive_submit(http_req_t *req, int operation) {
     return;
   }
   flash_result(req, rc, err);
+}
+
+static void
+h_grub_scan(http_req_t *req) {
+  char        source[PATH_MAX] = "";
+  int         found = 0, fd, r;
+  grub_scan_t scan;
+  char        err[256] = "";
+  struct stat st;
+  sbuf_t      b;
+
+  if(!req->body ||
+     json_get_str(req->body, "source", source, sizeof(source)) != 0 ||
+     !source[0]) {
+    flash_result(req, -1, "Expected a source image path");
+    return;
+  }
+  refresh_scans(0);
+  pthread_mutex_lock(&g_scan_lock);
+  for(int i = 0; i < g_nimages; i++) {
+    if(!strcmp(g_images[i].path, source)) {
+      found = 1;
+      break;
+    }
+  }
+  pthread_mutex_unlock(&g_scan_lock);
+  if(!found) {
+    flash_result(req, -1,
+                 "Image is not in the current image list; rescan and "
+                 "try again");
+    return;
+  }
+  fd = open(source, O_RDONLY | O_CLOEXEC);
+  if(fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    if(fd >= 0) {
+      close(fd);
+    }
+    flash_result(req, -1, "Cannot open image read-only");
+    return;
+  }
+  r = image_grub_scan(fd, (uint64_t)st.st_size, &scan, err, sizeof(err));
+  close(fd);
+  if(r < 0) {
+    flash_result(req, -1, err[0] ? err : "GRUB scan failed");
+    return;
+  }
+  sbuf_init(&b);
+  sbuf_printf(&b, "{\"found\":%s,\"kind\":\"%s\",\"path\":",
+              scan.found ? "true" : "false",
+              scan.kind == 2 ? "systemd-boot" : (scan.kind == 1 ? "grub" : "none"));
+  sbuf_json_string(&b, scan.path);
+  sbuf_printf(&b, ",\"timeout\":%d,\"default\":%d,\"entries\":[",
+              scan.timeout, scan.deflt);
+  for(int i = 0; i < scan.nentries; i++) {
+    sbuf_printf(&b, "%s{\"title\":", i ? "," : "");
+    sbuf_json_string(&b, scan.entries[i].title);
+    sbuf_puts(&b, ",\"params\":");
+    sbuf_json_string(&b, scan.entries[i].params);
+    sbuf_puts(&b, ",\"id\":");
+    sbuf_json_string(&b, scan.entries[i].id);
+    sbuf_putc(&b, '}');
+  }
+  sbuf_puts(&b, "]}");
+  http_reply(req, 200, "application/json", b.data, b.len);
+  sbuf_free(&b);
 }
 
 static void
@@ -2584,6 +2679,10 @@ api_handle(http_req_t *req) {
   }
   if(!strcmp(req->method, "POST") && !strcmp(p, "/api/image/check")) {
     h_image_check(req);
+    return;
+  }
+  if(!strcmp(req->method, "POST") && !strcmp(p, "/api/grub/scan")) {
+    h_grub_scan(req);
     return;
   }
   if(!strcmp(req->method, "POST") && !strcmp(p, "/api/image/delete")) {

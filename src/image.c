@@ -128,6 +128,9 @@ rng_bytes(rng_t *r, unsigned char *out, size_t n) {
 /* GUID helpers (on-disk little-endian layout)                         */
 /* ------------------------------------------------------------------ */
 
+static const unsigned char GPT_ESP_TYPE[16] = {
+    0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11,
+    0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B};
 static const unsigned char GPT_MSR_TYPE[16] = {
     0x16, 0xE3, 0xC9, 0xE3, 0x5C, 0x0B, 0xB8, 0x4D,
     0x81, 0x7D, 0xF9, 0x2D, 0xF0, 0x02, 0x15, 0xAE};
@@ -758,262 +761,1469 @@ fat32_resolve(int fd, const fat32_view_t *v, const char *const *parts83,
   return 0;
 }
 
-/* Append params to linux/linuxefi lines of one grub.cfg.  Sets
- * ps->grub_edited / ps->grub_failed and adds patches when the
- * edited file fits the existing cluster chain. */
-static void
-grub_try_edit_fat32(image_patchset_t *ps, int fd, uint64_t part_off,
-                    const unsigned char *bs, const char *params) {
-  static const char *const cand83[3][3] = {
-      {"EFI        ", "BOOT       ", "GRUB    CFG"},
-      {"BOOT       ", "GRUB    CFG", NULL},
-      {"GRUB    CFG", NULL, NULL}};
-  static const char *const candlfn[3][3] = {
-      {"efi", "boot", "grub.cfg"},
-      {"boot", "grub.cfg", NULL},
-      {"grub.cfg", NULL, NULL}};
-  static const char *const candpath[3] = {"/EFI/BOOT/GRUB.CFG",
-                                          "/BOOT/GRUB.CFG", "/GRUB.CFG"};
+/* Locate + read grub.cfg on one FAT32 volume. 1 found, 0 absent,
+ * -1 error.  On found, loc owns content+chain (freed by caller). */
+typedef struct {
   fat32_view_t v;
   fat32_hit_t  hit;
-  int          found = 0;
-  int          ci;
+  uint32_t    *chain;
+  uint32_t     nch;
+  char        *content; /* NUL-terminated */
+  uint32_t     size;
+  int          cand_idx;
+} grub_loc_t;
 
-  memset(&v, 0, sizeof(v));
-  v.bps          = rd16(bs + 11);
-  v.spc          = bs[13];
-  v.rsv          = rd16(bs + 14);
-  v.nfats        = bs[16];
-  v.fat_secs     = rd32(bs + 36);
-  v.root_cluster = rd32(bs + 44);
-  v.part_off     = part_off;
-  v.fat_off      = part_off + (uint64_t)v.rsv * v.bps;
-  v.data_off     = part_off +
-                   ((uint64_t)v.rsv + (uint64_t)v.nfats * v.fat_secs) * v.bps;
-  if(!v.bps || !v.spc || !v.root_cluster || v.root_cluster < 2) {
-    return;
+static const char *const grub_cand83[3][3] = {
+    {"EFI        ", "BOOT       ", "GRUB    CFG"},
+    {"BOOT       ", "GRUB    CFG", NULL},
+    {"GRUB    CFG", NULL, NULL}};
+static const char *const grub_candlfn[3][3] = {
+    {"efi", "boot", "grub.cfg"}, {"boot", "grub.cfg", NULL},
+    {"grub.cfg", NULL, NULL}};
+static const char *const grub_candpath[3] = {"/EFI/BOOT/GRUB.CFG",
+                                             "/BOOT/GRUB.CFG", "/GRUB.CFG"};
+
+static int
+grub_edits_requested(const image_opts_t *o) {
+  return (o->grub_params[0] || o->grub_default >= 0 ||
+          o->grub_timeout >= 0 || o->grub_entry_params[0]);
+}
+
+static void
+grub_loc_free(grub_loc_t *loc) {
+  free(loc->chain);
+  free(loc->content);
+  memset(loc, 0, sizeof(*loc));
+}
+
+static int
+grub_locate(int fd, uint64_t part_off, const unsigned char *bs,
+            grub_loc_t *loc) {
+  int ci;
+
+  memset(loc, 0, sizeof(*loc));
+  loc->v.bps          = rd16(bs + 11);
+  loc->v.spc          = bs[13];
+  loc->v.rsv          = rd16(bs + 14);
+  loc->v.nfats        = bs[16];
+  loc->v.fat_secs     = rd32(bs + 36);
+  loc->v.root_cluster = rd32(bs + 44);
+  loc->v.part_off     = part_off;
+  loc->v.fat_off      = part_off + (uint64_t)loc->v.rsv * loc->v.bps;
+  loc->v.data_off     = part_off +
+                        ((uint64_t)loc->v.rsv +
+                         (uint64_t)loc->v.nfats * loc->v.fat_secs) *
+                        loc->v.bps;
+  if(!loc->v.bps || !loc->v.spc || !loc->v.root_cluster ||
+     loc->v.root_cluster < 2) {
+    return 0;
   }
 
-  for(ci = 0; ci < 3 && !found; ci++) {
-    int            nparts = cand83[ci][1] ? (cand83[ci][2] ? 3 : 2) : 1;
-    const char *const *p83 = cand83[ci];
-    const char *const *pl  = candlfn[ci];
-    int               r    = fat32_resolve(fd, &v, p83, pl, nparts, &hit);
-
+  for(ci = 0; ci < 3; ci++) {
+    int nparts = grub_cand83[ci][1] ? (grub_cand83[ci][2] ? 3 : 2) : 1;
+    int r = fat32_resolve(fd, &loc->v, grub_cand83[ci], grub_candlfn[ci],
+                          nparts, &loc->hit);
 
     if(r < 0) {
-      ps->grub_failed = 1;
-      patch_note(ps, "GRUB edit failed: cannot read FAT directory at +%llu",
-                 (unsigned long long)part_off);
-      return;
+      return -1;
     }
-    if(r > 0 && !(hit.attr & 0x10)) {
-      found = 1;
+    if(r > 0 && !(loc->hit.attr & 0x10)) {
+      loc->cand_idx = ci;
+      break;
     }
   }
-  if(!found) {
-    return;
+  if(ci >= 3) {
+    return 0;
   }
-
+  if(loc->hit.size == 0 || loc->hit.size > 16u * 1024u * 1024u ||
+     fat32_chain(fd, &loc->v, loc->hit.cluster, &loc->chain,
+                 &loc->nch) != 0 ||
+     loc->nch == 0) {
+    return -1;
+  }
+  loc->size    = loc->hit.size;
+  loc->content = malloc((size_t)loc->size + 1);
+  if(!loc->content) {
+    return -1;
+  }
+  loc->content[loc->size] = '\0';
   {
-    uint32_t *chain = NULL;
-    uint32_t  nch = 0, clen = v.spc * v.bps, i;
-    char     *content = NULL, *edited = NULL;
-    size_t    cap;
-    int       changed = 0;
+    uint32_t clen = loc->v.spc * loc->v.bps;
+    size_t   done = 0;
+    uint32_t i;
 
-    if(hit.size == 0 || hit.size > 16u * 1024u * 1024u ||
-       fat32_chain(fd, &v, hit.cluster, &chain, &nch) != 0 || nch == 0) {
-      free(chain);
-      ps->grub_failed = 1;
-      patch_note(ps, "GRUB edit failed: cannot read %s chain at +%llu",
-                 candpath[ci], (unsigned long long)part_off);
-      return;
+    if(loc->size > (size_t)loc->nch * clen) {
+      return -1;
     }
-    cap    = (size_t)nch * clen;
-    if(hit.size > cap) {
-      free(chain);
-      ps->grub_failed = 1;
-      patch_note(ps, "GRUB edit refused: %s size exceeds its chain",
-                 candpath[ci]);
-      return;
-    }
-    content = malloc((size_t)hit.size + 1);
-    if(!content) {
-      free(chain);
-      ps->grub_failed = 1;
-      return;
-    }
-    content[hit.size] = '\\0';
-    {
-      size_t done = 0;
+    for(i = 0; i < loc->nch && done < loc->size; i++) {
+      size_t want = clen;
 
-      for(i = 0; i < nch && done < hit.size; i++) {
-        size_t want = clen;
+      if(want > loc->size - done) {
+        want = loc->size - done;
+      }
+      if(read_at(fd, fat32_cluster_off(&loc->v, loc->chain[i]),
+                 loc->content + done, want) != 0) {
+        return -1;
+      }
+      done += want;
+    }
+    if(done < loc->size) {
+      return -1;
+    }
+  }
+  return 1;
+}
 
-        if(want > hit.size - done) {
-          want = hit.size - done;
+/* Trim helpers for line classification. */
+static const char *
+grub_skip_ws(const char *p, const char *end) {
+  while(p < end && (*p == ' ' || *p == '\t')) {
+    p++;
+  }
+  return p;
+}
+
+static int
+grub_is_cmd(const char *p, const char *end, const char *kw) {
+  size_t n = strlen(kw);
+
+  if((size_t)(end - p) < n || memcmp(p, kw, n) != 0) {
+    return 0;
+  }
+  return p + n == end || p[n] == ' ' || p[n] == '\t';
+}
+
+/* Parse menuentries + timeout/default from grub.cfg content. */
+static void
+grub_parse_entries(const char *content, size_t size, grub_scan_t *out) {
+  size_t ls = 0;
+  int    idx = -1;
+
+  memset(out, 0, sizeof(*out));
+  out->timeout = -1;
+  out->deflt   = -1;
+  while(ls < size) {
+    size_t      le = ls, line_end;
+    const char *p;
+    int         prev_nl = 0;
+
+    while(le < size && content[le] != '\n') {
+      le++;
+    }
+    line_end = le;
+    if(line_end > ls && content[line_end - 1] == '\r') {
+      line_end--;
+    }
+    p = grub_skip_ws(content + ls, content + line_end);
+    if(grub_is_cmd(p, content + line_end, "menuentry")) {
+      idx++;
+      if(idx < 16) {
+        const char *q1 = NULL, *q2 = NULL, *s;
+
+        for(s = p; s < content + line_end; s++) {
+          if(!q1 && (*s == '\'' || *s == '"')) {
+            q1 = s;
+          } else if(q1 && *s == *q1) {
+            q2 = s;
+            break;
+          }
         }
-        if(read_at(fd, fat32_cluster_off(&v, chain[i]), content + done,
-                   want) != 0) {
-          free(content);
-          free(chain);
-          ps->grub_failed = 1;
-          patch_note(ps, "GRUB edit failed: cannot read %s data",
-                     candpath[ci]);
-          return;
+        if(q1 && q2 && (size_t)(q2 - q1 - 1) < sizeof(out->entries[idx].title)) {
+          memcpy(out->entries[idx].title, q1 + 1, (size_t)(q2 - q1 - 1));
         }
-        done += want;
+        out->nentries = idx + 1;
+      }
+    } else if(idx >= 0 && idx < 16 &&
+              (grub_is_cmd(p, content + line_end, "linuxefi") ||
+               (grub_is_cmd(p, content + line_end, "linux") &&
+                !grub_is_cmd(p, content + line_end, "linuxefi")))) {
+      /* params = tokens after the kernel path token */
+      const char *k = p;
+      int         tok = 0;
+
+      while(k < content + line_end && tok < 2) {
+        while(k < content + line_end && (*k == ' ' || *k == '\t')) {
+          k++;
+        }
+        while(k < content + line_end && *k != ' ' && *k != '\t') {
+          k++;
+        }
+        tok++;
+      }
+      while(k < content + line_end && (*k == ' ' || *k == '\t')) {
+        k++;
+      }
+      if(k < content + line_end &&
+         (size_t)(content + line_end - k) < sizeof(out->entries[idx].params)) {
+        memcpy(out->entries[idx].params, k,
+               (size_t)(content + line_end - k));
+      }
+    } else if(grub_is_cmd(p, content + line_end, "set")) {
+      const char *q = grub_skip_ws(p + 3, content + line_end);
+      const char *eq = NULL;
+      const char *s;
+
+      for(s = q; s < content + line_end; s++) {
+        if(*s == '=') {
+          eq = s;
+          break;
+        }
+      }
+      if(eq) {
+        const char *v = grub_skip_ws(eq + 1, content + line_end);
+        char        num[32];
+        size_t      nl = 0;
+
+        while(v < content + line_end && *v != ' ' && *v != '\t' &&
+              nl < sizeof(num) - 1) {
+          if(*v != '"' && *v != '\'') {
+            num[nl++] = *v;
+          }
+          v++;
+        }
+        num[nl] = '\0';
+        if((size_t)(eq - q) >= 7 && !memcmp(q, "timeout", 7) &&
+           (eq - q == 7)) {
+          out->timeout = atoi(num);
+        } else if((size_t)(eq - q) >= 7 && !memcmp(q, "default", 7) &&
+                  (eq - q == 7)) {
+          char *e2 = NULL;
+          long  dv = strtol(num, &e2, 10);
+
+          out->deflt = (e2 != num && *e2 == '\0') ? (int)dv : -1;
+        }
       }
     }
-    edited = malloc(cap);
-    if(!edited) {
-      free(content);
-      free(chain);
-      ps->grub_failed = 1;
+    (void)prev_nl;
+    ls = le + 1;
+  }
+}
+
+/* Per-entry append map from "idx:params|idx:params" (validated
+ * enough: segments without ':' or bad idx are ignored). */
+static void
+grub_entry_param_for(const char *spec, int idx, char *out, size_t outsz) {
+  const char *p = spec;
+
+  out[0] = '\0';
+  if(!spec || !spec[0]) {
+    return;
+  }
+  while(*p) {
+    const char *bar = strchr(p, '|');
+    const char *colon = NULL;
+    const char *s;
+    size_t      seglen = bar ? (size_t)(bar - p) : strlen(p);
+    long        want = -1;
+
+    for(s = p; s < p + seglen; s++) {
+      if(*s == ':') {
+        colon = s;
+        break;
+      }
+    }
+    if(colon && colon > p) {
+      char tmp[16];
+      size_t tl = (size_t)(colon - p);
+
+      if(tl < sizeof(tmp)) {
+        memcpy(tmp, p, tl);
+        tmp[tl] = '\0';
+        want = strtol(tmp, NULL, 10);
+      }
+    }
+    if(want == idx && colon) {
+      size_t pl = seglen - (size_t)(colon + 1 - p);
+
+      if(pl >= outsz) {
+        pl = outsz - 1;
+      }
+      memcpy(out, colon + 1, pl);
+      out[pl] = '\0';
       return;
     }
-    {
-      size_t src = 0, dst = 0;
-      size_t plen = strlen(params);
-      int    overflow = 0;
+    if(!bar) {
+      break;
+    }
+    p = bar + 1;
+  }
+}
 
-      while(src < hit.size) {
-        size_t ls = src, le = src, line_end;
-        const char *p;
-        int         is_linux = 0;
+typedef struct {
+  char  *buf;
+  size_t len, cap;
+} dyn_buf_t;
 
-        while(le < hit.size && content[le] != '\n') {
-          le++;
-        }
-        line_end = le;
-        if(line_end > ls && content[line_end - 1] == '\r') {
-          line_end--;
-        }
-        p = content + ls;
-        while(p < content + line_end && (*p == ' ' || *p == '\t')) {
-          p++;
-        }
-        if(le - (size_t)(p - content) >= 8 &&
-           memcmp(p, "linuxefi", 8) == 0 &&
-           (p + 8 == content + line_end || p[8] == ' ' || p[8] == '\t')) {
-          is_linux = 1;
-        } else if(le - (size_t)(p - content) >= 5 &&
-                  memcmp(p, "linux", 5) == 0 &&
-                  (p + 5 == content + line_end || p[5] == ' ' ||
-                   p[5] == '\t')) {
-          is_linux = 1;
-        }
-        {
-          int already = 0;
+static int
+dyn_putn(dyn_buf_t *d, const char *s, size_t n) {
+  if(d->len + n > d->cap) {
+    size_t nc = d->cap ? d->cap * 2 : 4096;
+    char  *nb;
 
-          if(is_linux) {
-            for(size_t k = ls; k + plen <= line_end; k++) {
-              if(!memcmp(content + k, params, plen)) {
-                already = 1;
-                break;
+    while(nc < d->len + n) {
+      nc *= 2;
+    }
+    nb = realloc(d->buf, nc);
+    if(!nb) {
+      return -1;
+    }
+    d->buf = nb;
+    d->cap = nc;
+  }
+  memcpy(d->buf + d->len, s, n);
+  d->len += n;
+  return 0;
+}
+
+static int
+dyn_puts(dyn_buf_t *d, const char *s) {
+  return dyn_putn(d, s, strlen(s));
+}
+
+/* Transform grub.cfg content per opts. Returns 1 changed,
+ * 0 unchanged, -1 alloc failure. *out is malloc'd (caller frees)
+ * only when changed. */
+static int
+grub_transform(const char *content, size_t size, const image_opts_t *opts,
+               char **out, size_t *outsize) {
+  dyn_buf_t   d = {0};
+  size_t      ls = 0;
+  int         idx = -1;
+  int         changed = 0;
+  int         timeout_done = 0, default_done = 0;
+  char        header[256];
+  size_t      hlen = 0;
+
+  *out     = NULL;
+  *outsize = 0;
+  if(opts->grub_timeout >= 0) {
+    hlen += (size_t)snprintf(header + hlen, sizeof(header) - hlen,
+                             "set timeout=%d\n", opts->grub_timeout);
+    timeout_done = 0;
+  }
+  if(opts->grub_default >= 0) {
+    hlen += (size_t)snprintf(header + hlen, sizeof(header) - hlen,
+                             "set default=\"%d\"\n", opts->grub_default);
+  }
+
+  while(ls < size) {
+    size_t      le = ls, line_end;
+    const char *p;
+    int         is_entry = 0, is_linux = 0;
+
+    while(le < size && content[le] != '\n') {
+      le++;
+    }
+    line_end = le;
+    if(line_end > ls && content[line_end - 1] == '\r') {
+      line_end--;
+    }
+    p = grub_skip_ws(content + ls, content + line_end);
+
+    if(grub_is_cmd(p, content + line_end, "menuentry")) {
+      is_entry = 1;
+      idx++;
+    } else if(grub_is_cmd(p, content + line_end, "linuxefi") ||
+              (grub_is_cmd(p, content + line_end, "linux") &&
+               !grub_is_cmd(p, content + line_end, "linuxefi"))) {
+      is_linux = 1;
+    } else if(grub_is_cmd(p, content + line_end, "set")) {
+      const char *q = grub_skip_ws(p + 3, content + line_end);
+      const char *eq = NULL;
+      const char *s2;
+
+      for(s2 = q; s2 < content + line_end; s2++) {
+        if(*s2 == '=') {
+          eq = s2;
+          break;
+        }
+      }
+      if(eq && opts->grub_timeout >= 0 && (size_t)(eq - q) == 7 &&
+         !memcmp(q, "timeout", 7)) {
+        char   repl[64];
+        int    rn = snprintf(repl, sizeof(repl), "set timeout=%d",
+                             opts->grub_timeout);
+        size_t pre = (size_t)(p - (content + ls));
+
+        if(dyn_putn(&d, content + ls, pre) != 0 ||
+           dyn_putn(&d, repl, (size_t)rn) != 0) {
+          free(d.buf);
+          return -1;
+        }
+        changed      = 1;
+        timeout_done = 1;
+        goto next_line;
+      }
+      if(eq && opts->grub_default >= 0 && (size_t)(eq - q) == 7 &&
+         !memcmp(q, "default", 7)) {
+        char   repl[64];
+        int    rn = snprintf(repl, sizeof(repl), "set default=\"%d\"",
+                             opts->grub_default);
+        size_t pre = (size_t)(p - (content + ls));
+
+        if(dyn_putn(&d, content + ls, pre) != 0 ||
+           dyn_putn(&d, repl, (size_t)rn) != 0) {
+          free(d.buf);
+          return -1;
+        }
+        changed      = 1;
+        default_done = 1;
+        goto next_line;
+      }
+    }
+
+    if(is_linux) {
+      char   extra[768];
+      size_t elen = 0;
+      int    have = 0;
+
+      extra[0] = '\0';
+      if(opts->grub_params[0]) {
+        size_t pl = strlen(opts->grub_params);
+
+        if(pl >= sizeof(extra)) {
+          pl = sizeof(extra) - 1;
+        }
+        memcpy(extra, opts->grub_params, pl);
+        extra[pl] = '\0';
+        elen      = pl;
+        have      = 1;
+      }
+      if(idx >= 0) {
+        char   ep[512];
+        size_t pl;
+
+        grub_entry_param_for(opts->grub_entry_params, idx, ep, sizeof(ep));
+        if(ep[0]) {
+          pl = strlen(ep);
+          if(have && elen + 1 + pl >= sizeof(extra)) {
+            pl = sizeof(extra) - elen - 2;
+          }
+          if(have) {
+            extra[elen++] = ' ';
+          }
+          memcpy(extra + elen, ep, pl);
+          elen += pl;
+          extra[elen] = '\0';
+          have       = 1;
+        }
+      }
+      if(have) {
+        /* skip params already present on this line */
+        int already = 0;
+
+        for(size_t k = ls; k + elen <= line_end && !already; k++) {
+          if(!memcmp(content + k, extra, elen)) {
+            already = 1;
+          }
+        }
+        if(!already) {
+          if(dyn_putn(&d, content + ls, line_end - ls) != 0 ||
+             dyn_putn(&d, " ", 1) != 0 || dyn_putn(&d, extra, elen) != 0) {
+            free(d.buf);
+            return -1;
+          }
+          changed = 1;
+          goto next_line;
+        }
+      }
+    }
+
+    if(dyn_putn(&d, content + ls, line_end - ls) != 0) {
+      free(d.buf);
+      return -1;
+    }
+
+  next_line:
+    if(le < size) {
+      if(dyn_putn(&d, "\n", 1) != 0) {
+        free(d.buf);
+        return -1;
+      }
+    }
+    ls = le + 1;
+  }
+
+  if((opts->grub_timeout >= 0 && !timeout_done) ||
+     (opts->grub_default >= 0 && !default_done)) {
+    dyn_buf_t nd = {0};
+
+    if(dyn_putn(&nd, header, hlen) != 0 ||
+       dyn_putn(&nd, d.buf ? d.buf : "", d.len) != 0) {
+      free(d.buf);
+      free(nd.buf);
+      return -1;
+    }
+    free(d.buf);
+    d = nd;
+    changed = 1;
+  }
+
+  if(!changed) {
+    free(d.buf);
+    return 0;
+  }
+  *out     = d.buf;
+  *outsize = d.len;
+  return 1;
+}
+
+/* --- systemd-boot (Dakota) support --------------------------------
+ * Dakota boots via systemd-boot: /loader/loader.conf (default,
+ * timeout) + /loader/entries/*.conf (title/linux/initrd/options).
+ * Same fits-or-refuse patch discipline as the GRUB path. */
+
+typedef struct {
+  char        name83[12];
+  char        lfn[128];
+  fat32_hit_t hit;
+} fat32_listent_t;
+
+/* List one directory (non-LFN entries with assembled LFN). */
+static int
+fat32_list_dir(int fd, const fat32_view_t *v, uint32_t dir_cluster,
+               fat32_listent_t *out, int max) {
+  uint32_t *chain = NULL;
+  uint32_t  nch = 0, ci;
+  int       n = 0;
+  char      lfn[256];
+  size_t    lfn_len = 0;
+
+  if(fat32_chain(fd, v, dir_cluster, &chain, &nch) != 0) {
+    return -1;
+  }
+  lfn[0] = '\0';
+  for(ci = 0; ci < nch; ci++) {
+    uint64_t off  = fat32_cluster_off(v, chain[ci]);
+    uint32_t coff = 0;
+    uint32_t clen = v->spc * v->bps;
+
+    while(coff < clen) {
+      unsigned char e[32];
+
+      if(read_at(fd, off + coff, e, 32) != 0) {
+        free(chain);
+        return -1;
+      }
+      if(e[0] == 0x00) {
+        free(chain);
+        return n;
+      }
+      if(e[0] == 0xE5) {
+        lfn_len = 0;
+        coff   += 32;
+        continue;
+      }
+      if(e[11] == 0x0F) {
+        uint32_t seq = e[0] & 0x1F;
+        static const int pos[3][2] = {{1, 10}, {14, 25}, {28, 31}};
+        int          part, k;
+
+        if(seq == 0 || seq > 20) {
+          coff += 32;
+          continue;
+        }
+        if(seq == 1) {
+          lfn_len = 0;
+        }
+        for(part = 0; part < 3; part++) {
+          for(k = pos[part][0]; k <= pos[part][1]; k += 2) {
+            uint16_t ch = rd16(e + k);
+            size_t   base = 0;
+            int      pp;
+            size_t   at;
+
+            for(pp = 0; pp < part; pp++) {
+              base += (size_t)(pos[pp][1] - pos[pp][0]) / 2 + 1;
+            }
+            at = (size_t)(seq - 1) * 13 + base +
+                 (size_t)(k - pos[part][0]) / 2;
+            if(at < sizeof(lfn) - 1) {
+              lfn[at] = (ch >= 0x20 && ch < 0x7F) ? (char)ch : '?';
+              if(at + 1 > lfn_len) {
+                lfn_len = at + 1;
               }
             }
           }
-          if(is_linux && !already &&
-             dst + (line_end - ls) + 1 + plen <= cap) {
-          memcpy(edited + dst, content + ls, line_end - ls);
-          dst += line_end - ls;
-          edited[dst++] = ' ';
-          memcpy(edited + dst, params, plen);
-          dst += plen;
-          changed++;
-        } else {
-          size_t chunk = le - ls;
-
-          if(dst + chunk > cap) {
-            overflow = 1;
-            break;
-          }
-          memcpy(edited + dst, content + ls, chunk);
-          dst += chunk;
-          }
         }
-        if(le < hit.size) {
-          if(dst < cap) {
-            edited[dst++] = '\n';
-          } else {
-            overflow = 1;
-            break;
-          }
-          ls = le + 1;
-        }
-        src = le + 1;
-        if(le >= hit.size) {
-          break;
-        }
-        (void)ls;
+        coff += 32;
+        continue;
       }
-      if(overflow) {
-        ps->grub_failed = 1;
-        patch_note(ps,
-                   "GRUB edit refused: edited %s does not fit its "
-                   "allocated clusters; not edited",
-                   candpath[ci]);
-      } else if(changed == 0) {
-        patch_note(ps, "GRUB cmdline params already present in %s at +%llu",
-                   candpath[ci], (unsigned long long)part_off);
-        ps->grub_edited = 1;
-      } else if(dst > cap) {
-        ps->grub_failed = 1;
-        patch_note(ps,
-                   "GRUB edit refused: edited %s needs %llu bytes but "
-                   "only %llu are allocated; not edited",
-                   candpath[ci], (unsigned long long)dst,
-                   (unsigned long long)cap);
-      } else {
-        size_t done2 = 0;
-        int    failed = 0;
+      if(n < max) {
+        fat32_listent_t *le = &out[n];
 
-        for(i = 0; i < nch && done2 < dst; i++) {
-          size_t want = clen;
-          image_patch_t *pp;
-
-          if(want > dst - done2) {
-            want = dst - done2;
-          }
-          pp = patch_add(ps, fat32_cluster_off(&v, chain[i]), (uint32_t)want,
-                         0);
-          if(!pp) {
-            failed = 1;
-            break;
-          }
-          memcpy(pp->data, edited + done2, want);
-          done2 += want;
+        memset(le, 0, sizeof(*le));
+        memcpy(le->name83, e, 11);
+        le->name83[11] = '\0';
+        if(lfn_len > 0) {
+          lfn[lfn_len] = '\0';
+          snprintf(le->lfn, sizeof(le->lfn), "%s", lfn);
         }
-        if(!failed) {
-          unsigned char szb[4];
-          image_patch_t *pp;
+        le->hit.cluster   = ((uint32_t)rd16(e + 20) << 16) | rd16(e + 26);
+        le->hit.size      = rd32(e + 28);
+        le->hit.attr      = e[11];
+        le->hit.entry_off = off + coff;
+        n++;
+      }
+      lfn_len = 0;
+      coff   += 32;
+    }
+  }
+  free(chain);
+  return n;
+}
 
-          wr32(szb, (uint32_t)dst);
-          pp = patch_add(ps, hit.entry_off + 28, 4, 0);
-          if(pp) {
-            memcpy(pp->data, szb, 4);
-          } else {
-            failed = 1;
-          }
-        }
-        if(failed) {
-          ps->grub_failed = 1;
-          patch_note(ps, "GRUB edit failed: patch table full at +%llu",
-                     (unsigned long long)part_off);
+/* Read a whole file via its cluster chain. */
+static int
+fat32_read_file(int fd, const fat32_view_t *v, const fat32_hit_t *hit,
+                char **out, uint32_t **out_chain, uint32_t *out_nch) {
+  uint32_t *chain = NULL;
+  uint32_t  nch = 0, clen = v->spc * v->bps, i;
+  char     *buf;
+  size_t    done = 0;
+
+  *out = NULL;
+  *out_chain = NULL;
+  *out_nch = 0;
+  if(hit->size == 0 || hit->size > 16u * 1024u * 1024u ||
+     fat32_chain(fd, v, hit->cluster, &chain, &nch) != 0 || nch == 0 ||
+     hit->size > (size_t)nch * clen) {
+    free(chain);
+    return -1;
+  }
+  buf = malloc((size_t)hit->size + 1);
+  if(!buf) {
+    free(chain);
+    return -1;
+  }
+  buf[hit->size] = '\0';
+  for(i = 0; i < nch && done < hit->size; i++) {
+    size_t want = clen;
+
+    if(want > hit->size - done) {
+      want = hit->size - done;
+    }
+    if(read_at(fd, fat32_cluster_off(v, chain[i]), buf + done, want) != 0) {
+      free(buf);
+      free(chain);
+      return -1;
+    }
+    done += want;
+  }
+  if(done < hit->size) {
+    free(buf);
+    free(chain);
+    return -1;
+  }
+  *out       = buf;
+  *out_chain = chain;
+  *out_nch   = nch;
+  return 0;
+}
+
+/* Write edited content back as patches over the existing chain
+ * (fits-or-refuse). Returns 1 ok, 0 cannot fit, -1 patch table. */
+static int
+boot_patch_file(image_patchset_t *ps, const fat32_view_t *v,
+                const fat32_hit_t *hit, uint32_t *chain, uint32_t nch,
+                const char *data, size_t size) {
+  size_t cap = (size_t)nch * v->spc * v->bps;
+  size_t done = 0;
+  uint32_t i;
+
+  if(size > cap) {
+    return 0;
+  }
+  for(i = 0; i < nch && done < size; i++) {
+    size_t want = (size_t)v->spc * v->bps;
+    image_patch_t *pp;
+
+    if(want > size - done) {
+      want = size - done;
+    }
+    pp = patch_add(ps, fat32_cluster_off(v, chain[i]), (uint32_t)want, 0);
+    if(!pp) {
+      return -1;
+    }
+    memcpy(pp->data, data + done, want);
+    done += want;
+  }
+  {
+    unsigned char szb[4];
+    image_patch_t *pp;
+
+    wr32(szb, (uint32_t)size);
+    pp = patch_add(ps, hit->entry_off + 28, 4, 0);
+    if(!pp) {
+      return -1;
+    }
+    memcpy(pp->data, szb, 4);
+  }
+  return 1;
+}
+
+typedef struct {
+  fat32_view_t  v;
+  fat32_hit_t   loader_hit;
+  int           has_loader;
+  char         *loader_content;
+  uint32_t      loader_size;
+  uint32_t     *loader_chain;
+  uint32_t      loader_nch;
+  int           nentries;
+  struct {
+    char        filename[64];
+    fat32_hit_t hit;
+    char       *content;
+    uint32_t    size;
+    uint32_t   *chain;
+    uint32_t    nch;
+  } entries[16];
+} sb_loc_t;
+
+static void
+sb_loc_free(sb_loc_t *loc) {
+  int i;
+
+  free(loc->loader_content);
+  free(loc->loader_chain);
+  for(i = 0; i < loc->nentries; i++) {
+    free(loc->entries[i].content);
+    free(loc->entries[i].chain);
+  }
+  memset(loc, 0, sizeof(*loc));
+}
+
+static int
+sb_name_is_conf(const fat32_listent_t *e) {
+  size_t n;
+
+  if(e->lfn[0]) {
+    n = strlen(e->lfn);
+    return n > 5 && !strcasecmp(e->lfn + n - 5, ".conf");
+  }
+  return !memcmp(e->name83 + 8, "CONF", 4);
+}
+
+/* 1 = systemd-boot config found, 0 = absent, -1 = error. */
+static int
+sb_locate(int fd, uint64_t part_off, const unsigned char *bs,
+          sb_loc_t *loc) {
+  static const char *const loader83[1] = {"LOADER     "};
+  static const char *const loaderlfn[1] = {"loader"};
+  static const char *const entries83[1] = {"ENTRIES    "};
+  static const char *const entrieslfn[1] = {"entries"};
+  fat32_hit_t        dirhit;
+  fat32_listent_t    listed[40];
+  int                n, i, r;
+
+  memset(loc, 0, sizeof(*loc));
+  loc->v.bps          = rd16(bs + 11);
+  loc->v.spc          = bs[13];
+  loc->v.rsv          = rd16(bs + 14);
+  loc->v.nfats        = bs[16];
+  loc->v.fat_secs     = rd32(bs + 36);
+  loc->v.root_cluster = rd32(bs + 44);
+  loc->v.part_off     = part_off;
+  loc->v.fat_off      = part_off + (uint64_t)loc->v.rsv * loc->v.bps;
+  loc->v.data_off     = part_off +
+                        ((uint64_t)loc->v.rsv +
+                         (uint64_t)loc->v.nfats * loc->v.fat_secs) *
+                        loc->v.bps;
+  if(!loc->v.bps || !loc->v.spc || !loc->v.root_cluster ||
+     loc->v.root_cluster < 2) {
+    return 0;
+  }
+  r = fat32_resolve(fd, &loc->v, loader83, loaderlfn, 1, &dirhit);
+  if(r <= 0) {
+    return r < 0 ? -1 : 0;
+  }
+  /* loader.conf (optional but expected) */
+  {
+    static const char *const lc83[1] = {"LOADER  CONF"};
+    static const char *const lclfn[1] = {"loader.conf"};
+    const char *const *pp83[1] = {lc83};
+    const char *const *ppl[1] = {lclfn};
+    fat32_hit_t saved_root = {0};
+    uint32_t    saved = loc->v.root_cluster;
+
+    (void)saved_root;
+    loc->v.root_cluster = dirhit.cluster;
+    r = fat32_resolve(fd, &loc->v, pp83[0], ppl[0], 1, &loc->loader_hit);
+    loc->v.root_cluster = saved;
+    if(r > 0) {
+      loc->has_loader = 1;
+    } else if(r < 0) {
+      return -1;
+    }
+  }
+  if(loc->has_loader &&
+     fat32_read_file(fd, &loc->v, &loc->loader_hit, &loc->loader_content,
+                     &loc->loader_chain, &loc->loader_nch) != 0) {
+    return -1;
+  }
+  /* entries dir */
+  {
+    fat32_hit_t edhit;
+    uint32_t    saved = loc->v.root_cluster;
+
+    loc->v.root_cluster = dirhit.cluster;
+    r = fat32_resolve(fd, &loc->v, entries83, entrieslfn, 1, &edhit);
+    loc->v.root_cluster = saved;
+    if(r <= 0) {
+      return r < 0 ? -1 : 0;
+    }
+    n = fat32_list_dir(fd, &loc->v, edhit.cluster, listed, 40);
+    if(n < 0) {
+      return -1;
+    }
+    for(i = 0; i < n && loc->nentries < 16; i++) {
+      if(listed[i].hit.attr & 0x10) {
+        continue;
+      }
+      if(!sb_name_is_conf(&listed[i])) {
+        continue;
+      }
+      {
+        int idx = loc->nentries;
+        const char *nm = listed[i].lfn[0] ? listed[i].lfn : listed[i].name83;
+        char       *content = NULL;
+        uint32_t   *chain = NULL;
+        uint32_t    nch = 0;
+
+        /* display name: LFN as-is; 8.3 rendered as NAME.EXT */
+        if(listed[i].lfn[0]) {
+          snprintf(loc->entries[idx].filename,
+                   sizeof(loc->entries[idx].filename), "%s", nm);
         } else {
-          ps->grub_edited = 1;
-          patch_note(ps, "GRUB cmdline += '%s' in %s at +%llu (%d line(s))",
-                     params, candpath[ci],
-                     (unsigned long long)part_off, changed);
+          char   base[9], ext[4];
+          size_t bl = 8;
+
+          while(bl > 0 && listed[i].name83[bl - 1] == ' ') {
+            bl--;
+          }
+          memcpy(base, listed[i].name83, bl);
+          base[bl] = '\0';
+          {
+            size_t el = 3;
+
+            while(el > 0 && listed[i].name83[8 + el - 1] == ' ') {
+              el--;
+            }
+            memcpy(ext, listed[i].name83 + 8, el);
+            ext[el] = '\0';
+          }
+          if(ext[0]) {
+            snprintf(loc->entries[idx].filename,
+                     sizeof(loc->entries[idx].filename), "%s.%s", base,
+                     ext);
+          } else {
+            snprintf(loc->entries[idx].filename,
+                     sizeof(loc->entries[idx].filename), "%s", base);
+          }
         }
+        loc->entries[idx].hit = listed[i].hit;
+        if(fat32_read_file(fd, &loc->v, &listed[i].hit, &content, &chain,
+                           &nch) != 0) {
+          return -1;
+        }
+        loc->entries[idx].content = content;
+        loc->entries[idx].size    = listed[i].hit.size;
+        loc->entries[idx].chain   = chain;
+        loc->entries[idx].nch     = nch;
+        loc->nentries++;
       }
     }
-    free(content);
-    free(edited);
-    free(chain);
   }
+  return loc->nentries > 0 ? 1 : 0;
+}
+
+/* Parse one systemd-boot entry/config line value. */
+static void
+sb_line_value(const char *content, size_t size, const char *key,
+              char *out, size_t outsz) {
+  size_t ls = 0;
+  size_t klen = strlen(key);
+
+  out[0] = '\0';
+  while(ls < size) {
+    size_t      le = ls, line_end;
+    const char *p;
+
+    while(le < size && content[le] != '\n') {
+      le++;
+    }
+    line_end = le;
+    if(line_end > ls && content[line_end - 1] == '\r') {
+      line_end--;
+    }
+    p = grub_skip_ws(content + ls, content + line_end);
+    if((size_t)(content + line_end - p) > klen &&
+       !memcmp(p, key, klen) &&
+       (p[klen] == ' ' || p[klen] == '\t')) {
+      const char *v = grub_skip_ws(p + klen, content + line_end);
+
+      if((size_t)(content + line_end - v) < outsz) {
+        memcpy(out, v, (size_t)(content + line_end - v));
+        out[(size_t)(content + line_end - v)] = '\0';
+      }
+      return;
+    }
+    ls = le + 1;
+  }
+}
+
+/* Append params to the options line of one entry file.
+ * 1 changed, 0 unchanged, -1 error. */
+static int
+sb_transform_entry(const char *content, size_t size, const char *append,
+                   char **out, size_t *outsize) {
+  dyn_buf_t   d = {0};
+  size_t      ls = 0;
+  int         changed = 0;
+  size_t      alen = strlen(append);
+
+  *out     = NULL;
+  *outsize = 0;
+  while(ls < size) {
+    size_t      le = ls, line_end;
+    const char *p;
+    int         is_opts = 0;
+
+    while(le < size && content[le] != '\n') {
+      le++;
+    }
+    line_end = le;
+    if(line_end > ls && content[line_end - 1] == '\r') {
+      line_end--;
+    }
+    p = grub_skip_ws(content + ls, content + line_end);
+    if(grub_is_cmd(p, content + line_end, "options")) {
+      is_opts = 1;
+    }
+    if(is_opts && alen > 0) {
+      int already = 0;
+
+      for(size_t k = ls; k + alen <= line_end && !already; k++) {
+        if(!memcmp(content + k, append, alen)) {
+          already = 1;
+        }
+      }
+      if(!already) {
+        if(dyn_putn(&d, content + ls, line_end - ls) != 0 ||
+           dyn_putn(&d, " ", 1) != 0 || dyn_putn(&d, append, alen) != 0) {
+          free(d.buf);
+          return -1;
+        }
+        changed = 1;
+        goto sb_next;
+      }
+    }
+    if(dyn_putn(&d, content + ls, line_end - ls) != 0) {
+      free(d.buf);
+      return -1;
+    }
+  sb_next:
+    if(le < size && dyn_putn(&d, "\n", 1) != 0) {
+      free(d.buf);
+      return -1;
+    }
+    ls = le + 1;
+  }
+  if(!changed) {
+    free(d.buf);
+    return 0;
+  }
+  *out     = d.buf;
+  *outsize = d.len;
+  return 1;
+}
+
+/* Rewrite/insert default+timeout in loader.conf content. */
+static int
+sb_transform_loader(const char *content, size_t size, const image_opts_t *opts,
+                    const char *default_name, char **out, size_t *outsize) {
+  dyn_buf_t   d = {0};
+  size_t      ls = 0;
+  int         changed = 0, have_def = 0, have_to = 0;
+  char        header[256];
+  size_t      hlen = 0;
+
+  *out     = NULL;
+  *outsize = 0;
+  if(opts->grub_timeout >= 0) {
+    hlen += (size_t)snprintf(header + hlen, sizeof(header) - hlen,
+                             "timeout %d\n", opts->grub_timeout);
+  }
+  if(opts->grub_default >= 0 && default_name) {
+    hlen += (size_t)snprintf(header + hlen, sizeof(header) - hlen,
+                             "default %s\n", default_name);
+  }
+  while(ls < size) {
+    size_t      le = ls, line_end;
+    const char *p;
+    int         replaced = 0;
+
+    while(le < size && content[le] != '\n') {
+      le++;
+    }
+    line_end = le;
+    if(line_end > ls && content[line_end - 1] == '\r') {
+      line_end--;
+    }
+    p = grub_skip_ws(content + ls, content + line_end);
+    if(opts->grub_timeout >= 0 &&
+       grub_is_cmd(p, content + line_end, "timeout")) {
+      char repl[64];
+      int  rn = snprintf(repl, sizeof(repl), "timeout %d",
+                         opts->grub_timeout);
+
+      if(dyn_putn(&d, repl, (size_t)rn) != 0) {
+        free(d.buf);
+        return -1;
+      }
+      changed  = 1;
+      have_to  = 1;
+      replaced = 1;
+    } else if(opts->grub_default >= 0 && default_name &&
+              grub_is_cmd(p, content + line_end, "default")) {
+      char repl[192];
+      int  rn = snprintf(repl, sizeof(repl), "default %s", default_name);
+
+      if(dyn_putn(&d, repl, (size_t)rn) != 0) {
+        free(d.buf);
+        return -1;
+      }
+      changed  = 1;
+      have_def = 1;
+      replaced = 1;
+    }
+    if(!replaced &&
+       dyn_putn(&d, content + ls, line_end - ls) != 0) {
+      free(d.buf);
+      return -1;
+    }
+    if(le < size && dyn_putn(&d, "\n", 1) != 0) {
+      free(d.buf);
+      return -1;
+    }
+    ls = le + 1;
+  }
+  if((opts->grub_timeout >= 0 && !have_to) ||
+     (opts->grub_default >= 0 && default_name && !have_def)) {
+    dyn_buf_t nd = {0};
+
+    if(dyn_putn(&nd, header, hlen) != 0 ||
+       dyn_putn(&nd, d.buf ? d.buf : "", d.len) != 0) {
+      free(d.buf);
+      free(nd.buf);
+      return -1;
+    }
+    free(d.buf);
+    d       = nd;
+    changed = 1;
+  }
+  if(!changed) {
+    free(d.buf);
+    return 0;
+  }
+  *out     = d.buf;
+  *outsize = d.len;
+  return 1;
+}
+
+/* Apply edits to a systemd-boot ESP. 1 = handled (edited or
+ * failed), 0 = no systemd-boot config on this volume. */
+static int
+sb_try_edit(image_patchset_t *ps, int fd, uint64_t part_off,
+            const unsigned char *bs, const image_opts_t *opts) {
+  sb_loc_t loc;
+  int      r = sb_locate(fd, part_off, bs, &loc);
+  int      i;
+
+  if(r == 0) {
+    return 0;
+  }
+  if(r < 0) {
+    ps->grub_failed = 1;
+    patch_note(ps, "boot edit failed: cannot read systemd-boot config at +%llu",
+               (unsigned long long)part_off);
+    sb_loc_free(&loc);
+    return 1;
+  }
+
+  for(i = 0; i < loc.nentries; i++) {
+    char   append[768];
+    char   ep[512];
+    size_t alen = 0;
+    char  *edited = NULL;
+    size_t edited_size = 0;
+    int    tr, pr;
+
+    append[0] = '\0';
+    if(opts->grub_params[0]) {
+      size_t pl = strlen(opts->grub_params);
+
+      if(pl >= sizeof(append)) {
+        pl = sizeof(append) - 1;
+      }
+      memcpy(append, opts->grub_params, pl);
+      append[pl] = '\0';
+      alen       = pl;
+    }
+    grub_entry_param_for(opts->grub_entry_params, i, ep, sizeof(ep));
+    if(ep[0]) {
+      size_t pl = strlen(ep);
+
+      if(alen > 0 && alen + 1 < sizeof(append)) {
+        append[alen++] = ' ';
+      }
+      if(alen + pl >= sizeof(append)) {
+        pl = sizeof(append) - alen - 1;
+      }
+      memcpy(append + alen, ep, pl);
+      alen += pl;
+      append[alen] = '\0';
+    }
+    if(!append[0]) {
+      continue;
+    }
+    tr = sb_transform_entry(loc.entries[i].content, loc.entries[i].size,
+                            append, &edited, &edited_size);
+    if(tr < 0) {
+      ps->grub_failed = 1;
+      patch_note(ps, "boot edit failed: out of memory at +%llu",
+                 (unsigned long long)part_off);
+      sb_loc_free(&loc);
+      return 1;
+    }
+    if(tr == 0) {
+      continue;
+    }
+    pr = boot_patch_file(ps, &loc.v, &loc.entries[i].hit,
+                         loc.entries[i].chain, loc.entries[i].nch, edited,
+                         edited_size);
+    free(edited);
+    if(pr == 0) {
+      ps->grub_failed = 1;
+      patch_note(ps,
+                 "boot edit refused: edited %s does not fit its "
+                 "allocated clusters; not edited",
+                 loc.entries[i].filename);
+      sb_loc_free(&loc);
+      return 1;
+    }
+    if(pr < 0) {
+      ps->grub_failed = 1;
+      patch_note(ps, "boot edit failed: patch table full at +%llu",
+                 (unsigned long long)part_off);
+      sb_loc_free(&loc);
+      return 1;
+    }
+    ps->grub_edited = 1;
+    patch_note(ps, "systemd-boot options += '%s' in %s at +%llu", append,
+               loc.entries[i].filename, (unsigned long long)part_off);
+  }
+
+  if(loc.has_loader &&
+     (opts->grub_default >= 0 || opts->grub_timeout >= 0)) {
+    const char *dfltname = NULL;
+    char       *edited = NULL;
+    size_t      edited_size = 0;
+    int         tr, pr;
+
+    if(opts->grub_default >= 0) {
+      if(opts->grub_default >= loc.nentries) {
+        ps->grub_failed = 1;
+        patch_note(ps, "boot edit refused: default entry %d out of range",
+                   opts->grub_default);
+        sb_loc_free(&loc);
+        return 1;
+      }
+      dfltname = loc.entries[opts->grub_default].filename;
+    }
+    tr = sb_transform_loader(loc.loader_content, loc.loader_size, opts,
+                             dfltname, &edited, &edited_size);
+    if(tr < 0) {
+      ps->grub_failed = 1;
+      patch_note(ps, "boot edit failed: out of memory (loader.conf)");
+      sb_loc_free(&loc);
+      return 1;
+    }
+    if(tr > 0) {
+      pr = boot_patch_file(ps, &loc.v, &loc.loader_hit, loc.loader_chain,
+                           loc.loader_nch, edited, edited_size);
+      free(edited);
+      if(pr == 0) {
+        ps->grub_failed = 1;
+        patch_note(ps,
+                   "boot edit refused: edited loader.conf does not fit; "
+                   "not edited");
+        sb_loc_free(&loc);
+        return 1;
+      }
+      if(pr < 0) {
+        ps->grub_failed = 1;
+        patch_note(ps, "boot edit failed: patch table full (loader.conf)");
+        sb_loc_free(&loc);
+        return 1;
+      }
+      ps->grub_edited = 1;
+      patch_note(ps, "systemd-boot loader.conf updated at +%llu",
+                 (unsigned long long)part_off);
+    }
+  }
+
+  sb_loc_free(&loc);
+  return 1;
+}
+
+/* Apply GRUB edits to one FAT32 volume at flash-patch time. */
+static void
+grub_try_edit_fat32(image_patchset_t *ps, int fd, uint64_t part_off,
+                    const unsigned char *bs, const image_opts_t *opts) {
+  grub_loc_t loc;
+  int        r = grub_locate(fd, part_off, bs, &loc);
+  char      *edited = NULL;
+  size_t     edited_size = 0;
+  int        tr;
+
+  if(r == 0) {
+    (void)sb_try_edit(ps, fd, part_off, bs, opts);
+    return;
+  }
+  if(r < 0) {
+    ps->grub_failed = 1;
+    patch_note(ps, "GRUB edit failed: cannot read grub.cfg at +%llu",
+               (unsigned long long)part_off);
+    grub_loc_free(&loc);
+    return;
+  }
+
+  tr = grub_transform(loc.content, loc.size, opts, &edited, &edited_size);
+  if(tr < 0) {
+    ps->grub_failed = 1;
+    patch_note(ps, "GRUB edit failed: out of memory at +%llu",
+               (unsigned long long)part_off);
+    grub_loc_free(&loc);
+    return;
+  }
+  if(tr == 0) {
+    patch_note(ps, "GRUB settings already present in %s at +%llu",
+               grub_candpath[loc.cand_idx],
+               (unsigned long long)part_off);
+    ps->grub_edited = 1;
+    grub_loc_free(&loc);
+    return;
+  }
+  {
+    size_t cap = (size_t)loc.nch * loc.v.spc * loc.v.bps;
+
+    if(edited_size > cap) {
+      ps->grub_failed = 1;
+      patch_note(ps,
+                 "GRUB edit refused: edited %s needs %llu bytes but "
+                 "only %llu are allocated; not edited",
+                 grub_candpath[loc.cand_idx],
+                 (unsigned long long)edited_size,
+                 (unsigned long long)cap);
+      free(edited);
+      grub_loc_free(&loc);
+      return;
+    }
+  }
+  {
+    size_t done = 0;
+    int    failed = 0;
+    uint32_t i;
+
+    for(i = 0; i < loc.nch && done < edited_size; i++) {
+      size_t want = (size_t)loc.v.spc * loc.v.bps;
+      image_patch_t *pp;
+
+      if(want > edited_size - done) {
+        want = edited_size - done;
+      }
+      pp = patch_add(ps, fat32_cluster_off(&loc.v, loc.chain[i]),
+                     (uint32_t)want, 0);
+      if(!pp) {
+        failed = 1;
+        break;
+      }
+      memcpy(pp->data, edited + done, want);
+      done += want;
+    }
+    if(!failed) {
+      unsigned char szb[4];
+      image_patch_t *pp;
+
+      wr32(szb, (uint32_t)edited_size);
+      pp = patch_add(ps, loc.hit.entry_off + 28, 4, 0);
+      if(pp) {
+        memcpy(pp->data, szb, 4);
+      } else {
+        failed = 1;
+      }
+    }
+    if(failed) {
+      ps->grub_failed = 1;
+      patch_note(ps, "GRUB edit failed: patch table full at +%llu",
+                 (unsigned long long)part_off);
+    } else {
+      ps->grub_edited = 1;
+      patch_note(ps, "GRUB edited in %s at +%llu (%llu -> %llu bytes)",
+                 grub_candpath[loc.cand_idx],
+                 (unsigned long long)part_off,
+                 (unsigned long long)loc.size,
+                 (unsigned long long)edited_size);
+    }
+  }
+  free(edited);
+  grub_loc_free(&loc);
+}
+
+/* Try one volume for GRUB, then systemd-boot. 1 = filled out. */
+static int
+grub_scan_volume(int fd, uint64_t part_off, const unsigned char *bs,
+                 grub_scan_t *out) {
+  grub_loc_t loc;
+  int        r = grub_locate(fd, part_off, bs, &loc);
+
+  if(r > 0) {
+    grub_parse_entries(loc.content, loc.size, out);
+    out->found = 1;
+    out->kind  = 1;
+    snprintf(out->path, sizeof(out->path), "%s",
+             grub_candpath[loc.cand_idx]);
+    grub_loc_free(&loc);
+    return 1;
+  }
+  if(r < 0) {
+    grub_loc_free(&loc);
+  }
+  {
+    sb_loc_t sb;
+    int      sr = sb_locate(fd, part_off, bs, &sb);
+
+    if(sr > 0) {
+      char tbuf[128], dbuf[128];
+
+      memset(out, 0, sizeof(*out));
+      out->found   = 1;
+      out->kind    = 2;
+      out->timeout = -1;
+      out->deflt   = -1;
+      snprintf(out->path, sizeof(out->path), "/loader/entries");
+      for(int i = 0; i < sb.nentries; i++) {
+        grub_entry_t *ge = &out->entries[out->nentries];
+
+        sb_line_value(sb.entries[i].content, sb.entries[i].size, "title",
+                      ge->title, sizeof(ge->title));
+        sb_line_value(sb.entries[i].content, sb.entries[i].size, "options",
+                      ge->params, sizeof(ge->params));
+        snprintf(ge->id, sizeof(ge->id), "%s", sb.entries[i].filename);
+        out->nentries++;
+      }
+      if(sb.has_loader) {
+        sb_line_value(sb.loader_content, sb.loader_size, "timeout", tbuf,
+                      sizeof(tbuf));
+        if(tbuf[0]) {
+          out->timeout = atoi(tbuf);
+        }
+        sb_line_value(sb.loader_content, sb.loader_size, "default", dbuf,
+                      sizeof(dbuf));
+        if(dbuf[0]) {
+          for(int i = 0; i < out->nentries; i++) {
+            const char *fn = out->entries[i].id;
+            size_t      fl = strlen(fn);
+            int         stem_match =
+                (fl > 5 && !strcasecmp(fn + fl - 5, ".conf") &&
+                 strlen(dbuf) == fl - 5 &&
+                 !strncasecmp(fn, dbuf, fl - 5)) ||
+                !strcmp(dbuf, fn) || !strcmp(dbuf, out->entries[i].title);
+
+            if(stem_match) {
+              out->deflt = i;
+              break;
+            }
+          }
+        }
+      }
+      sb_loc_free(&sb);
+      return 1;
+    }
+    if(sr < 0) {
+      sb_loc_free(&sb);
+    }
+  }
+  return 0;
+}
+
+/* Read-only scan used by the boot editor UI. */
+int
+image_grub_scan(int fd, uint64_t image_size, grub_scan_t *out, char *err,
+                size_t errlen) {
+  unsigned char mbr[512];
+  gpt_t         g;
+  int           have_mbr = 0;
+
+  memset(out, 0, sizeof(*out));
+  out->timeout = -1;
+  out->deflt   = -1;
+  if(err && errlen) {
+    err[0] = '\0';
+  }
+  gpt_read(fd, image_size, &g);
+  if(g.valid) {
+    for(uint32_t i = 0; i < g.num; i++) {
+      const unsigned char *e = g.entries + (size_t)i * g.esz;
+      uint64_t             first = rd64(e + 32), last = rd64(e + 40);
+      unsigned char        bs[512];
+
+      if(!first || last < first ||
+         memcmp(e, GPT_ESP_TYPE, 16) != 0) {
+        continue;
+      }
+      if(read_at(fd, first * 512, bs, 512) != 0) {
+        continue;
+      }
+      if(grub_scan_volume(fd, first * 512, bs, out)) {
+        gpt_free(&g);
+        return 1;
+      }
+    }
+    gpt_free(&g);
+    return 0;
+  }
+  if(image_size >= 512 && read_at(fd, 0, mbr, 512) == 0) {
+    have_mbr = (mbr[510] == 0x55 && mbr[511] == 0xAA);
+  }
+  if(have_mbr) {
+    for(int i = 0; i < 4; i++) {
+      const unsigned char *e = mbr + 446 + i * 16;
+      uint32_t             st = rd32(e + 8), sz = rd32(e + 12);
+      unsigned char        bs[512];
+
+      if(!e[4] || !sz) {
+        continue;
+      }
+      if(read_at(fd, (uint64_t)st * 512, bs, 512) != 0) {
+        continue;
+      }
+      if(grub_scan_volume(fd, (uint64_t)st * 512, bs, out)) {
+        return 1;
+      }
+    }
+  }
+  {
+    unsigned char bs[512];
+
+    if(image_size >= 512 && read_at(fd, 0, bs, 512) == 0 &&
+       grub_scan_volume(fd, 0, bs, out)) {
+      return 1;
+    }
+  }
+  return 0;
 }
 
 /* Detect the filesystem that starts at part_off and, when patching is
@@ -1022,7 +2232,7 @@ static int
 detect_and_patch_fs(image_patchset_t *ps, int fd, uint64_t part_off,
                     uint64_t part_size, int uuid_mode,
                     const unsigned char *guid, uint32_t part_index,
-                    rng_t *rng, const char *grub_params) {
+                    rng_t *rng, const image_opts_t *gopts) {
   unsigned char bs[512];
   int           patch = (uuid_mode != IMAGE_UUID_KEEP);
 
@@ -1205,8 +2415,8 @@ detect_and_patch_fs(image_patchset_t *ps, int fd, uint64_t part_off,
         }
         ps->fs_patched = 1;
       }
-      if(is32 && grub_params && grub_params[0]) {
-        grub_try_edit_fat32(ps, fd, part_off, bs, grub_params);
+      if(is32 && gopts && grub_edits_requested(gopts)) {
+        grub_try_edit_fat32(ps, fd, part_off, bs, gopts);
       }
       return IMAGE_FS_FAT;
     }
@@ -1262,9 +2472,6 @@ align_up_1m(uint64_t v) {
 /* Grow the GPT so its backup lands at the real end of the drive, rewrite
  * IDs and optionally add a hidden "Microsoft Reserved" entry covering the
  * leftover space. */
-static const unsigned char GPT_ESP_TYPE[16] = {
-    0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11,
-    0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B};
 static const unsigned char GPT_MSBASIC_TYPE[16] = {
     0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44,
     0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7};
@@ -2428,8 +3635,7 @@ image_build_patches(int fd, uint64_t image_size, uint64_t device_size,
 
   /* filesystem serial/UUID rewrites (and GRUB cmdline edits,
    * which are independent of UUID patching) */
-  if(opts->uuid_mode != IMAGE_UUID_KEEP ||
-     (opts->grub_params && opts->grub_params[0])) {
+  if(opts->uuid_mode != IMAGE_UUID_KEEP || grub_edits_requested(opts)) {
     if(is_gpt) {
       uint32_t fs_idx = 0;
 
@@ -2449,7 +3655,7 @@ image_build_patches(int fd, uint64_t image_size, uint64_t device_size,
         if(n >= s) {
           detect_and_patch_fs(ps, fd, s * 512, (n - s + 1) * 512,
                               opts->uuid_mode, opts->guid, fs_idx, &r,
-                              opts->grub_params);
+                              opts);
           fs_idx++;
         }
       }
@@ -2463,17 +3669,17 @@ image_build_patches(int fd, uint64_t image_size, uint64_t device_size,
           detect_and_patch_fs(ps, fd, (uint64_t)st * 512, (uint64_t)sz * 512,
                               opts->uuid_mode, opts->guid,
                               (uint32_t)(parts - 1), &r,
-                              opts->grub_params);
+                              opts);
         }
       }
       if(!parts) {
         /* superfloppy with a 0x55AA signature but no entries */
         detect_and_patch_fs(ps, fd, 0, image_size, opts->uuid_mode,
-                            opts->guid, 0, &r, opts->grub_params);
+                            opts->guid, 0, &r, opts);
       }
     } else {
       detect_and_patch_fs(ps, fd, 0, image_size, opts->uuid_mode,
-                          opts->guid, 0, &r, opts->grub_params);
+                          opts->guid, 0, &r, opts);
     }
   }
 
@@ -2485,13 +3691,14 @@ image_build_patches(int fd, uint64_t image_size, uint64_t device_size,
     }
   }
 
-  if(opts->grub_params[0] && !ps->grub_edited && !ps->grub_failed) {
+  if(grub_edits_requested(opts) && !ps->grub_edited &&
+     !ps->grub_failed) {
     ps->grub_failed = 1;
     patch_note(ps,
                "no grub.cfg found in any FAT32 volume (UEFI ESP "
                "grub.cfg only; BIOS/ISO9660 grub.cfg is not edited)");
   }
-  if(opts->grub_params[0] && ps->grub_failed) {
+  if(grub_edits_requested(opts) && ps->grub_failed) {
     if(errlen) {
       snprintf(err, errlen,
                "GRUB cmdline edit refused (see preview notes)");
