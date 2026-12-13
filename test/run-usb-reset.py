@@ -815,10 +815,15 @@ def main():
         cc = shutil.which("cc") or shutil.which("gcc")
         check("cc available for fault-injection preload", cc is not None)
         so_path = sb / "badsector.so"
-        subprocess.run(
-            [cc, "-O1", "-shared", "-fPIC", "-o", str(so_path),
+        build = subprocess.run(
+            [cc, "-Werror=implicit-function-declaration", "-O1", "-shared", "-fPIC", "-o", str(so_path),
              str(ROOT / "test/badsector_preload.c"), "-ldl"],
-            check=True, capture_output=True, timeout=60)
+            text=True, capture_output=True, timeout=60)
+        check("bad-sector fixture builds with declared functions", build.returncode == 0,
+              "Fix the compiler diagnostics in badsector_preload.c (snprintf needs stdio.h):\n"
+              + build.stderr)
+        if build.returncode:
+            raise AbortSuite()
         port2 = free_port()
         API_BASE = "http://127.0.0.1:%d" % port2
         env2 = dict(env)
