@@ -18,6 +18,7 @@
 #define _GNU_SOURCE 1
 #endif
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -70,6 +71,8 @@ static int           g_port;
 static char          g_ip[64];
 static uint64_t      g_started;
 static int           g_restart;
+static int           g_restart_generic;
+static int           g_uninstall;
 static unsigned      g_update_request;
 static char          g_rootmsg[256];
 
@@ -319,6 +322,64 @@ api_shutdown(void) {
 int
 api_restart_requested(void) {
   return g_restart;
+}
+
+int
+api_restart_generic_requested(void) {
+  return g_restart_generic;
+}
+
+int
+api_uninstall_requested(void) {
+  return g_uninstall;
+}
+
+/* Stale-running detection for externally installed updates (Payload
+ * Manager overwrote eboot.elf while this process kept running):
+ * hash the canonical installed ELF once at first status call, then
+ * report stale when the on-disk file's hash no longer matches. */
+static char g_disk_sha0[65];
+static int  g_disk_sha_init;
+
+static int
+disk_elf_sha256(char out[65]) {
+  unsigned char buf[65536];
+  unsigned char digest[32];
+  sha256_ctx_t  c;
+  FILE         *f;
+  size_t        n;
+
+  f = fopen(PLATFORM_ETCHER_INSTALLED_PATH, "rb");
+  if(!f) {
+    return -1;
+  }
+  sha256_init(&c);
+  while((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+    sha256_update(&c, buf, n);
+  }
+  if(ferror(f)) {
+    fclose(f);
+    return -1;
+  }
+  fclose(f);
+  sha256_final(&c, digest);
+  sha256_hex(digest, out);
+  return 0;
+}
+
+static int
+payload_stale(void) {
+  char cur[65];
+
+  if(disk_elf_sha256(cur) != 0) {
+    return 0;
+  }
+  if(!g_disk_sha_init) {
+    memcpy(g_disk_sha0, cur, sizeof(g_disk_sha0));
+    g_disk_sha_init = 1;
+    return 0;
+  }
+  return g_disk_sha0[0] && strcmp(cur, g_disk_sha0) != 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1245,7 +1306,9 @@ status_json(sbuf_t *b, int view_only) {
   pthread_mutex_unlock(&g_scan_lock);
   sbuf_puts(b, ",\"log\":");
   log_json(b);
-  sbuf_putc(b, '}');
+  sbuf_printf(b, ",\"stale\":%s,\"can_system_restart\":%s}",
+              payload_stale() ? "true" : "false",
+              platform_is_ps5() ? "true" : "false");
 }
 
 static void
@@ -2445,6 +2508,121 @@ h_update_stop(http_req_t *req, int restart) {
   http_request_shutdown();
 }
 
+/* Generic restart (e.g. after Payload Manager replaced eboot.elf
+ * behind this process's back): same elfldr handoff as the
+ * self-update restart, but not bound to a verified update artifact.
+ * The URI always targets the canonical installed path, and the handoff
+ * only happens in main() after listeners close. */
+static void
+h_system_restart(http_req_t *req) {
+  char err[256];
+  if(operations_busy()) {
+    flash_result(req, -2, "Wait for the current operation to finish");
+    return;
+  }
+  if(platform_is_ps5() &&
+     platform_prepare_update_restart(err, sizeof(err)) != 0) {
+    flash_result(req, -1, err);
+    return;
+  }
+  flash_result(req, 0, "");
+  g_restart_generic = 1;
+  http_request_shutdown();
+}
+
+/* Recursive remove (no symlink following). Depth-capped; counts
+ * successfully removed entries. Callers pass allowlisted roots only. */
+static int
+remove_tree_count(const char *path, int depth) {
+  struct stat st;
+  int         count = 0;
+
+  if(depth > 8 || lstat(path, &st) != 0) {
+    return 0;
+  }
+  if(S_ISDIR(st.st_mode)) {
+    DIR *d = opendir(path);
+    if(d) {
+      struct dirent *e;
+      while((e = readdir(d)) != NULL) {
+        char child[640];
+        if(!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) {
+          continue;
+        }
+        if(snprintf(child, sizeof(child), "%s/%s", path, e->d_name) >=
+           (int)sizeof(child)) {
+          continue;
+        }
+        count += remove_tree_count(child, depth + 1);
+      }
+      closedir(d);
+    }
+    if(rmdir(path) == 0) {
+      count++;
+    }
+  } else if(unlink(path) == 0) {
+    count++;
+  }
+  return count;
+}
+
+/* Clean uninstall: removes the home-screen tile registration, the
+ * installed ELF directory written by Payload Manager / self-update,
+ * and (only with deleteData) downloaded images. The process then
+ * exits without restarting; reinstall anytime from Payload Manager.
+ * Firmware offers no tile-unregister call for these staged titles,
+ * so the /user/app + /user/appmeta dirs are removed directly
+ * (best-effort; failures are omitted from the count, never fatal). */
+static void
+h_system_uninstall(http_req_t *req) {
+  static const char *const roots[] = {
+      "/user/app/ISOM00001", "/user/appmeta/ISOM00001",
+      "/data/homebrew/PS5ISOManager"};
+  static const char *const data_roots[] = {DOWNLOAD_PS5_DIR,
+                                           DOWNLOAD_PS5_DIR_ALT};
+  char confirm[32] = "";
+  int  delete_data = 0;
+  int  removed     = 0;
+  unsigned i;
+
+  if(operations_busy()) {
+    flash_result(req, -2, "Wait for the current operation to finish");
+    return;
+  }
+  if(!req->body ||
+     json_get_str(req->body, "confirm", confirm, sizeof(confirm)) != 0 ||
+     strcmp(confirm, "UNINSTALL") != 0) {
+    flash_result(req, -1, "Type UNINSTALL to confirm");
+    return;
+  }
+  if(json_key_present(req->body, "deleteData") &&
+     json_get_bool(req->body, "deleteData", &delete_data) != 0) {
+    flash_result(req, -1, "deleteData must be a boolean");
+    return;
+  }
+  for(i = 0; i < sizeof(roots) / sizeof(roots[0]); i++) {
+    removed += remove_tree_count(roots[i], 0);
+  }
+  if(delete_data) {
+    for(i = 0; i < sizeof(data_roots) / sizeof(data_roots[0]); i++) {
+      removed += remove_tree_count(data_roots[i], 0);
+    }
+  }
+  {
+    sbuf_t b;
+    char   msg[256];
+    snprintf(msg, sizeof(msg),
+             "{\"ok\":true,\"removed\":%d,\"deleteData\":%s}", removed,
+             delete_data ? "true" : "false");
+    sbuf_init(&b);
+    sbuf_puts(&b, msg);
+    http_reply(req, 200, "application/json", b.data, b.len);
+    sbuf_free(&b);
+  }
+  g_uninstall = 1;
+  http_request_shutdown();
+}
+
 static int
 image_stat_matches(const image_info_t *img, const struct stat *st) {
   int64_t sec;
@@ -2749,6 +2927,14 @@ api_handle(http_req_t *req) {
   }
   if(!strcmp(req->method, "POST") && !strcmp(p, "/api/update/stop")) {
     h_update_stop(req, 0);
+    return;
+  }
+  if(!strcmp(req->method, "POST") && !strcmp(p, "/api/system/restart")) {
+    h_system_restart(req);
+    return;
+  }
+  if(!strcmp(req->method, "POST") && !strcmp(p, "/api/system/uninstall")) {
+    h_system_uninstall(req);
     return;
   }
   if(!strcmp(req->method, "POST") && !strcmp(p, "/api/cancel")) {

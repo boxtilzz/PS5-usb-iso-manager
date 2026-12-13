@@ -921,6 +921,30 @@ main(int argc, char **argv) {
        * after its own listen() succeeds. */
       log_msg("self-restart submitted to elfldr; exiting for new instance");
     }
+  } else if(api_restart_generic_requested()) {
+    /* Generic restart (externally installed update): same elfldr
+     * handoff, target always the canonical installed ELF path. */
+    if(!platform_is_ps5()) {
+      log_msg("generic restart requested on a non-PS5 host; exiting "
+              "for relaunch");
+    } else if(platform_submit_elfldr_restart(PLATFORM_ELFLDR_PORT,
+                                             effective_port, loopback,
+                                             no_browser) != 0) {
+      log_msg("generic restart via elfldr on 127.0.0.1:%d failed",
+              PLATFORM_ELFLDR_PORT);
+      platform_notify("PS5 USB ISO Manager: restart failed\n"
+                      "Could not reach elfldr on 127.0.0.1:9021. "
+                      "Re-launch the payload from Payload Manager.");
+    } else {
+      log_msg("generic restart submitted to elfldr; exiting");
+    }
+  }
+
+  if(api_uninstall_requested()) {
+    log_msg("uninstall complete: tile and installed files removed; "
+            "exiting without restart");
+    platform_notify("PS5 USB ISO Manager uninstalled\n"
+                    "Reinstall anytime from Payload Manager.");
   }
 
   log_msg("shutting down");

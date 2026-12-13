@@ -1094,6 +1094,9 @@ function renderUpdate(st) {
   if (!job) return;
   var busy = st.view_only || job.busy || S.busy || (st.download && st.download.busy);
   $("update-current").textContent = "Running version: " + st.version;
+  if ($("stale-banner")) $("stale-banner").hidden = !st.stale;
+  if ($("sys-restart")) $("sys-restart").disabled = busy;
+  if ($("sys-uninstall")) $("sys-uninstall").disabled = busy;
   $("update-install").disabled = busy;
   $("update-restart").hidden = !job.can_restart;
   $("update-restart").disabled = busy;
@@ -1166,6 +1169,62 @@ function stopForUpdate(restart) {
     $("update-error").textContent = "Could not contact the payload.";
     button.disabled = false;
   });
+}
+
+/* Restart the installed payload (generic path: also works after
+ * Payload Manager replaced the ELF under this running process). */
+function sysRestart() {
+  $("sys-error").textContent = "";
+  $("sys-status").textContent = "Restarting payload…";
+  api("/api/system/restart", {}).then(function (r) {
+    if (r.json && r.json.error) {
+      $("sys-error").textContent = r.json.error;
+      $("sys-status").textContent = "";
+      return;
+    }
+    $("sys-status").textContent = "Restart requested. The payload should reopen this page in a few seconds.";
+  }).catch(function () {
+    $("sys-status").textContent = "Restart requested. The payload should reopen this page in a few seconds.";
+  });
+}
+
+/* Two-press uninstall: first press arms ("Press Uninstall again…")
+ * for 5 seconds, second press POSTs with typed UNINSTALL confirm. */
+var sysUninstallArmUntil = 0;
+function sysUninstall() {
+  var btn = $("sys-uninstall");
+  var now = Date.now();
+  if (sysUninstallArmUntil && now < sysUninstallArmUntil) {
+    sysUninstallArmUntil = 0;
+    btn.disabled = true;
+    $("sys-status").textContent = "Uninstalling…";
+    api("/api/system/uninstall", {
+      confirm: "UNINSTALL",
+      deleteData: !!($("sys-uninstall-data") && $("sys-uninstall-data").checked)
+    }).then(function (r) {
+      if (r.json && r.json.error) {
+        $("sys-error").textContent = r.json.error;
+        btn.disabled = false;
+        btn.textContent = "Uninstall payload";
+        btn.classList.remove("armed");
+        return;
+      }
+      $("sys-status").textContent = "Uninstalled. This page will stop responding; reinstall anytime from Payload Manager.";
+    }).catch(function () {
+      $("sys-status").textContent = "Uninstalled. Reinstall anytime from Payload Manager.";
+    });
+    return;
+  }
+  sysUninstallArmUntil = now + 5000;
+  btn.textContent = "Press Uninstall again to remove payload";
+  btn.classList.add("armed");
+  setTimeout(function () {
+    if (Date.now() >= sysUninstallArmUntil) {
+      sysUninstallArmUntil = 0;
+      btn.textContent = "Uninstall payload";
+      btn.classList.remove("armed");
+    }
+  }, 5000);
 }
 
 function renderPresetCheck(st) {
@@ -1593,6 +1652,9 @@ var UI = {
 window.addEventListener("DOMContentLoaded", function () {
   $("update-form").addEventListener("submit", installUpdate);
   $("update-restart").addEventListener("click", function () { stopForUpdate(true); });
+  if ($("sys-restart")) $("sys-restart").addEventListener("click", sysRestart);
+  if ($("sys-restart-stale")) $("sys-restart-stale").addEventListener("click", sysRestart);
+  if ($("sys-uninstall")) $("sys-uninstall").addEventListener("click", sysUninstall);
   $("update-stop").addEventListener("click", function () { stopForUpdate(false); });
   if ($("download-source")) $("download-source").addEventListener("change", applyDownloadSource);
   if ($("download-url")) $("download-url").addEventListener("change", function () {

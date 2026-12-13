@@ -201,6 +201,20 @@
     <p id="update-error" class="hint error" role="alert"></p>
   </details>
 
+  <details class="card system" open>
+    <summary>Restart &amp; uninstall</summary>
+    <p id="stale-banner" class="hint" hidden>A newer version of this payload is installed on disk (for example via Payload Manager), but this running copy is older. Restart to use the new version.
+      <button id="sys-restart-stale" type="button" class="btn small">Restart payload now</button></p>
+    <p class="hint">Restart reloads the payload from the installed file — use it after updating through Payload Manager instead of hunting for the loader. Uninstall removes the home-screen tile and the installed payload files, then exits; downloaded images stay unless you tick the box. You can reinstall anytime from Payload Manager.</p>
+    <div class="diag-actions">
+      <button id="sys-restart" type="button" class="btn small">Restart payload</button>
+      <label class="hint"><input type="checkbox" id="sys-uninstall-data"> also delete downloaded images</label>
+      <button id="sys-uninstall" type="button" class="btn small danger">Uninstall payload</button>
+    </div>
+    <p id="sys-status" class="hint" role="status"></p>
+    <p id="sys-error" class="hint error" role="alert"></p>
+  </details>
+
   <p class="foot">A raw write destroys all data on the target drive. After
   flashing, the console may ask to reformat the USB drive - that is expected.
   Drive control is available on the console. Remote viewing requires

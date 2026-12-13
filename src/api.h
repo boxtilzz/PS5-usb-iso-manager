@@ -10,6 +10,8 @@ void api_init(int port);
 void api_handle(http_req_t *req);
 void api_shutdown(void);
 int api_restart_requested(void);
+int api_restart_generic_requested(void);
+int api_uninstall_requested(void);
 void api_set_key(const char *key);
 const char *api_get_key(void);
 /* Generate a fresh per-run key from the OS CSPRNG (32 bytes, hex).
