@@ -1,0 +1,16 @@
+#!/bin/sh
+# Pre-commit gate (iso-manager). Enable: git config core.hooksPath .githooks
+# Fast gate only (host build); run the FULL gate before publishing:
+#   make -f Makefile.host check
+set -u
+cd "$(git rev-parse --show-toplevel)" || exit 1
+FAIL=0
+for f in $(git diff --cached --name-only --diff-filter=ACM | grep '\.sh$' || true); do
+  [ -f "$f" ] || continue
+  sh -n "$f" || { echo "FAIL: syntax error in $f — HOW: fix and re-add."; FAIL=1; }
+done
+make -f Makefile.host -j4 > /tmp/.precommit-iso.log 2>&1 || {
+  echo "FAIL: host build — WHY: see /tmp/.precommit-iso.log tail. HOW: fix compile errors; run full gate (make -f Makefile.host check) before publishing."
+  tail -20 /tmp/.precommit-iso.log; FAIL=1; }
+[ "$FAIL" = 0 ] && echo "[pre-commit] PASS" || echo "[pre-commit] FAIL — commit blocked"
+exit $FAIL
