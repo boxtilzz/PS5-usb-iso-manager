@@ -46,7 +46,7 @@ extern int sceKernelSendNotificationRequest(int, notify_request_t *, size_t, int
  * Link with -lSceSystemService -lSceUserService. */
 int sceUserServiceInitialize(void *);
 int sceUserServiceTerminate(void);
-int sceSystemServiceLaunchWebBrowser(const char *uri, void *);
+int sceSystemServiceLaunchWebBrowser(const char *uri);
 
 /* Process naming for the console process manager. */
 int sceKernelSetProcessName(const char *name);
@@ -586,19 +586,25 @@ platform_notify(const char *msg) {
 
 int
 platform_open_browser(const char *url) {
+  static int us_initialized = 0;
   int rc;
 
   if(!url || !*url) {
     return -1;
   }
-  if(sceUserServiceInitialize(0) != 0) {
-    return -1;
+  if(!us_initialized) {
+    int prio = 256;
+    if(sceUserServiceInitialize(&prio) != 0) {
+      return -1;
+    }
+    us_initialized = 1;
   }
   /* Only asks the shell to open the browser; does not wait for a
    * renderer.  The caller is main() before the serve loop, and the
-   * listen backlog queues the browser's first connection meanwhile. */
-  rc = sceSystemServiceLaunchWebBrowser(url, 0);
-  sceUserServiceTerminate();
+   * listen backlog queues the browser's first connection meanwhile.
+   * UserService stays initialized for process lifetime (pldmgr
+   * pattern): terminating right after launch drops the launch. */
+  rc = sceSystemServiceLaunchWebBrowser(url);
   return rc == 0 ? 0 : -1;
 }
 
