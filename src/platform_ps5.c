@@ -320,6 +320,84 @@ platform_media_info_fd(int fd, platform_media_info_t *info) {
   return 0;
 }
 
+/* Bounded privilege window for a writable raw-device open.
+ *
+ * On some firmware/loader credential contexts the payload runs as
+ * uid=1 with a restricted authid/caps set, so open(O_RDWR) on
+ * /dev/daN returns EPERM even for a healthy, unprotected stick
+ * (observed on hardware: authid 0x480000001000000e, mounted USB).
+ * Elevation is tried weakest-first, only around the open() itself,
+ * and the original credentials are ALWAYS restored afterwards
+ * (the opened descriptor keeps its access; the process identity
+ * does not stay elevated). Candidates, from SDK/BFpilot practice:
+ *   1. SDK test_privileges sample authid 0x4800000000010003
+ *   2. #1 plus all-ones caps (SDK sample pattern)
+ *   3. firmware install identity (shellcore <11 / system-install
+ *      >=11, BFpilot pkg-worker pattern) + caps + uid/gid 0
+ * Any failure leaves credentials exactly as found and the caller
+ * sees the original errno. */
+static int
+open_media_elevated(const char *path) {
+  static const uint64_t kTestAuthid = UINT64_C(0x4800000000010003);
+  pid_t                 pid = getpid();
+  uint64_t              saved_authid;
+  uint8_t               saved_caps[16];
+  uid_t                 saved_ruid, saved_svuid;
+  gid_t                 saved_rgid, saved_svgid;
+  uint64_t              fw_authid;
+  unsigned              fw_major;
+  int                   i;
+
+  if(pid <= 0) {
+    return -1;
+  }
+  saved_authid = kernel_get_ucred_authid(pid);
+  if(saved_authid == 0) {
+    return -1;
+  }
+  (void)kernel_get_ucred_caps(pid, saved_caps);
+  saved_ruid  = kernel_get_ucred_ruid(pid);
+  saved_svuid = kernel_get_ucred_svuid(pid);
+  saved_rgid  = kernel_get_ucred_rgid(pid);
+  saved_svgid = kernel_get_ucred_svgid(pid);
+  fw_major    = (unsigned)((kernel_get_fw_version() >> 24) & 0xff);
+  fw_authid   = fw_major >= 11 ? UINT64_C(0x4801000000000013)
+                               : UINT64_C(0x3800000000000010);
+
+  for(i = 0; i < 3; i++) {
+    uint64_t target = (i < 2) ? kTestAuthid : fw_authid;
+    int      fd     = -1;
+
+    if(kernel_set_ucred_authid(pid, target) != 0 ||
+       kernel_get_ucred_authid(pid) != target) {
+      continue;
+    }
+    if(i >= 1) {
+      uint8_t allcaps[16];
+      memset(allcaps, 0xff, sizeof(allcaps));
+      (void)kernel_set_ucred_caps(pid, allcaps);
+    }
+    if(i >= 2) {
+      (void)kernel_set_ucred_ruid(pid, 0);
+      (void)kernel_set_ucred_svuid(pid, 0);
+      (void)kernel_set_ucred_rgid(pid, 0);
+      (void)kernel_set_ucred_svgid(pid, 0);
+    }
+    fd = open(path, O_RDWR);
+    /* always restore the loader identity before returning */
+    (void)kernel_set_ucred_caps(pid, saved_caps);
+    (void)kernel_set_ucred_ruid(pid, saved_ruid);
+    (void)kernel_set_ucred_svuid(pid, saved_svuid);
+    (void)kernel_set_ucred_rgid(pid, saved_rgid);
+    (void)kernel_set_ucred_svgid(pid, saved_svgid);
+    (void)kernel_set_ucred_authid(pid, saved_authid);
+    if(fd >= 0) {
+      return fd;
+    }
+  }
+  return -1;
+}
+
 int
 platform_open_media(const char *path, int writable, int *fd_out,
                     platform_media_info_t *info_out) {
@@ -332,6 +410,13 @@ platform_open_media(const char *path, int writable, int *fd_out,
   }
 
   fd = open(path, writable ? O_RDWR : O_RDONLY);
+  if(fd < 0 && writable && (errno == EPERM || errno == EACCES)) {
+    int saved_errno = errno;
+    fd              = open_media_elevated(path);
+    if(fd < 0) {
+      return -saved_errno;
+    }
+  }
   if(fd < 0) {
     return -errno;
   }
