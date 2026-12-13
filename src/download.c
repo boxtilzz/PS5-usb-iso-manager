@@ -616,6 +616,35 @@ recent_load_locked(void) {
   g_recent_mtime_nsec = (long)st.st_mtim.tv_nsec;
 }
 
+/* Open a config temp file for writing without ever following a
+ * planted symlink at the predictable "<config>.tmp<pid>" name: the
+ * temp is created O_EXCL|O_NOFOLLOW, and on EEXIST the stale name is
+ * unlinked (removing the link itself, never its target) and creation
+ * retried once.  Returns NULL on failure (callers treat the save as
+ * best-effort history, exactly as with the old fopen). */
+static FILE *
+config_tmp_open(const char *tmp) {
+  for(int attempt = 0; attempt < 2; attempt++) {
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                  0644);
+
+    if(fd >= 0) {
+      FILE *f = fdopen(fd, "w");
+
+      if(f) {
+        return f;
+      }
+      close(fd);
+      return NULL;
+    }
+    if(errno != EEXIST || attempt == 1) {
+      return NULL;
+    }
+    unlink(tmp);
+  }
+  return NULL;
+}
+
 static void
 recent_save_locked(void) {
   char path[640], tmp[680];
@@ -626,7 +655,7 @@ recent_save_locked(void) {
     return;
   }
   snprintf(tmp, sizeof(tmp), "%s.tmp%ld", path, (long)getpid());
-  f = fopen(tmp, "w");
+  f = config_tmp_open(tmp);
   if(!f) {
     return;
   }
@@ -811,7 +840,7 @@ receipts_save_locked(void) {
     return;
   }
   snprintf(tmp, sizeof(tmp), "%s.tmp%ld", path, (long)getpid());
-  f = fopen(tmp, "w");
+  f = config_tmp_open(tmp);
   if(!f) {
     return;
   }
@@ -1476,6 +1505,27 @@ download_shutdown(void) {
 static download_preset_check_t preset_check_state;
 static pthread_mutex_t         preset_check_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* Progress callback for preset_check_task: enforces the manifest size
+ * cap DURING the transfer.  preset_check_task previously passed
+ * progress=NULL, so its transfer_limits_t could never fire and an
+ * oversize (or lying-Content-Length) manifest was written to the temp
+ * file in full before the read-back truncation noticed.  Deliberately
+ * does not touch the download status fields the shared progress()
+ * maintains for real downloads. */
+static int
+preset_check_progress(void *context, uint64_t bytes, uint64_t total) {
+  transfer_limits_t *limits = (transfer_limits_t *)context;
+
+  if(!limits) {
+    return 0;
+  }
+  if(bytes > limits->limit || (total && total > limits->limit)) {
+    limits->exceeded = 1;
+    return 1;
+  }
+  return 0;
+}
+
 static void
 preset_check_fail(const char *msg) {
   pthread_mutex_lock(&preset_check_lock);
@@ -1513,8 +1563,8 @@ preset_check_task(void *arg) {
   {
     transfer_limits_t limits = { .limit = 1024 * 1024 };
 
-    if(download_http(info.checksum_url, fd, NULL, &limits, err,
-                     sizeof(err)) != 0) {
+    if(download_http(info.checksum_url, fd, preset_check_progress, &limits,
+                     err, sizeof(err)) != 0) {
       preset_check_fail(limits.exceeded
                             ? "publisher checksum manifest is larger than 1 MiB"
                             : (err[0] ? err : "failed to fetch the publisher checksum manifest"));

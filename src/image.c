@@ -465,7 +465,12 @@ gpt_read(int fd, uint64_t image_size, gpt_t *g) {
   if(g->entries_len > (1u << 20)) {
     return;
   }
-  if(g->entries_lba * 512 + g->entries_len > image_size) {
+  /* Bounds-check by division, never entries_lba * 512: a hostile LBA
+   * near 2^55 wraps the product back into the image and would pass a
+   * multiply-first check, accepting out-of-image entries at the
+   * wrapped offset. */
+  if(image_size < g->entries_len ||
+     g->entries_lba > (image_size - g->entries_len) / 512) {
     return;
   }
   if(g->my_lba != 1) {
@@ -495,11 +500,15 @@ gpt_read(int fd, uint64_t image_size, gpt_t *g) {
 
   g->valid = 1;
 
-  if(g->alt_lba && g->alt_lba * 512 + 512 <= image_size) {
+  /* Same division form as the primary entries bound above: alt_lba
+   * and b_entries_lba are untrusted header fields, and *512 wraps. */
+  if(g->alt_lba && image_size >= 512 &&
+     g->alt_lba <= (image_size - 512) / 512) {
     if(read_at(fd, g->alt_lba * 512, g->bhdr, 512) == 0 &&
        !memcmp(g->bhdr, "EFI PART", 8) && rd64(g->bhdr + 24) == g->alt_lba) {
       g->b_entries_lba = rd64(g->bhdr + 72);
-      if(g->b_entries_lba * 512 + g->entries_len <= image_size) {
+      if(image_size >= g->entries_len &&
+         g->b_entries_lba <= (image_size - g->entries_len) / 512) {
         g->bentries = malloc(g->entries_len);
         if(g->bentries &&
            read_at(fd, g->b_entries_lba * 512, g->bentries, g->entries_len) ==
@@ -2226,7 +2235,10 @@ image_grub_scan(int fd, uint64_t image_size, grub_scan_t *out, char *err,
       uint64_t             first = rd64(e + 32), last = rd64(e + 40);
       unsigned char        bs[512];
 
-      if(!first || last < first ||
+      /* Division bound: first * 512 below must not wrap (untrusted
+       * entry LBA near 2^55 would read at a wrapped in-image offset). */
+      if(!first || last < first || image_size < 512 ||
+         first > (image_size - 512) / 512 ||
          memcmp(e, GPT_ESP_TYPE, 16) != 0) {
         continue;
       }
@@ -2526,13 +2538,16 @@ static const unsigned char GPT_MSBASIC_TYPE[16] = {
  * and a plausible FAT boot sector)?  Used only for the opt-in
  * FAT-partition removal. */
 static int
-gpt_entry_is_fat(int fd, const unsigned char *e) {
+gpt_entry_is_fat(int fd, const unsigned char *e, uint64_t image_size) {
   uint64_t      first = rd64(e + 32);
   uint64_t      last  = rd64(e + 40);
   unsigned char bs[512];
   uint32_t      bps, spc, rsv, nf, t16, t32, f16, f32;
 
-  if(!first || last < first) {
+  /* Division bound before first * 512 (see gpt_read): a wrapping
+   * first LBA must not probe a boot sector at a wrapped offset. */
+  if(!first || last < first || image_size < 512 ||
+     first > (image_size - 512) / 512) {
     return 0;
   }
   if(memcmp(e, GPT_ESP_TYPE, 16) != 0 &&
@@ -2574,7 +2589,7 @@ gpt_remove_fat_entries(image_patchset_t *ps, int fd, unsigned char *entries,
         break;
       }
     }
-    if(used && gpt_entry_is_fat(fd, e)) {
+    if(used && gpt_entry_is_fat(fd, e, ps->image_size)) {
       patch_note(ps,
                  "removing FAT partition at LBA %llu from GPT (data "
                  "left in place; UEFI boot from this stick will "
@@ -2631,6 +2646,17 @@ gpt_grow_and_reserve(image_patchset_t *ps, int fd, const gpt_t *g,
       continue;
     }
     uint64_t end = rd64(e + 40);
+
+    /* A partition ending beyond the image is malformed; refusing to
+     * relocate (caller falls back to in-place rewrite) also keeps
+     * (max_end + 1) * 512 below from overflowing on a hostile end
+     * LBA near 2^64. */
+    if(end >= image_sectors) {
+      patch_note(ps,
+                 "GPT partition end LBA %llu beyond image: not relocated",
+                 (unsigned long long)end);
+      return -1;
+    }
     if(end > max_end) {
       max_end = end;
     }
@@ -3698,7 +3724,13 @@ image_build_patches(int fd, uint64_t image_size, uint64_t device_size,
           continue;
         }
         uint64_t s = rd64(e + 32), n = rd64(e + 40);
-        if(n >= s) {
+
+        /* Both LBAs must lie inside the image (checked by division)
+         * before s * 512 / (n - s + 1) * 512: an offset pair near
+         * 2^55 wraps both products back to in-image values and would
+         * patch a filesystem at the wrapped offset. */
+        if(n >= s && image_size >= 512 &&
+           s <= (image_size - 512) / 512 && n <= (image_size - 512) / 512) {
           detect_and_patch_fs(ps, fd, s * 512, (n - s + 1) * 512,
                               opts->uuid_mode, opts->guid, fs_idx, &r,
                               opts);

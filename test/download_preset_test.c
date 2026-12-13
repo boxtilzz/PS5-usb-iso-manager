@@ -41,6 +41,10 @@ static int seen_url_set;
  * between the worker's up-front existence check and publish. */
 static char race_path[600];
 #define RACE_SENTINEL "SENTINEL-pre-existing-image-must-survive\n"
+/* When set, the SHA256SUMS manifest served to preset rechecks is
+ * oversize (>1 MiB); the stub honours the progress contract chunk by
+ * chunk like the real transport. */
+static int oversize_manifest;
 
 static void
 fail(const char *what) {
@@ -101,6 +105,29 @@ download_http(const char *url, int out_fd, download_progress_fn progress,
     serve_len = strlen(manifest);
   }
   size_t done = 0;
+
+  if(oversize_manifest && strstr(url, "SHA256SUMS")) {
+    static unsigned char big[8192];
+    size_t               total = 2 * 1024 * 1024;
+
+    memset(big, 'a', sizeof(big));
+    while(done < total) {
+      size_t   chunk = total - done > sizeof(big) ? sizeof(big) : total - done;
+      ssize_t  n     = write(out_fd, big, chunk);
+
+      if(n < 0 && errno == EINTR) {
+        continue;
+      }
+      if(n <= 0) {
+        return -1;
+      }
+      done += (size_t)n;
+      if(progress && progress(context, done, done)) {
+        return 1; /* caller size cap: stop like the real transport */
+      }
+    }
+    return 0;
+  }
 
   while(done < serve_len) {
     ssize_t n = write(out_fd, serve + done, serve_len - done);
@@ -295,6 +322,34 @@ main(void) {
            "workstation preset download published nothing");
   }
 
+  /* Symlink fixtures for the config saves below: a planted symlink at
+   * the predictable ".ps5iso-config.tmp<pid>" / ".ps5iso-receipts.tmp
+   * <pid>" temp names must never be followed (fopen "w" would truncate
+   * the victim).  Fix: O_EXCL create (unlink the stale temp, retry
+   * once) in recent_save_locked/receipts_save_locked. */
+  {
+    char   victim_r[600], victim_c[600], link_r[640], link_c[640];
+    char const *sentinel = "VICTIM-MUST-SURVIVE\n";
+    int    fd2;
+
+    snprintf(victim_r, sizeof(victim_r), "%s/victim-receipts.txt", dir);
+    snprintf(victim_c, sizeof(victim_c), "%s/victim-recent.txt", dir);
+    snprintf(link_r, sizeof(link_r), "%s/.ps5iso-receipts.tmp%ld", dir,
+             (long)getpid());
+    snprintf(link_c, sizeof(link_c), "%s/.ps5iso-config.tmp%ld", dir,
+             (long)getpid());
+    fd2 = open(victim_r, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    expect(fd2 >= 0 &&
+               write(fd2, sentinel, strlen(sentinel)) > 0 && close(fd2) == 0,
+           "receipts symlink victim fixture created");
+    fd2 = open(victim_c, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    expect(fd2 >= 0 &&
+               write(fd2, sentinel, strlen(sentinel)) > 0 && close(fd2) == 0,
+           "recent-config symlink victim fixture created");
+    expect(symlink(victim_r, link_r) == 0 && symlink(victim_c, link_c) == 0,
+           "temp-config symlinks planted at predictable save names");
+  }
+
   /* custom download with the correct supplied digest still publishes
    * through the shared worker (regression for the start refactor). */
   expect(download_start("https://example.invalid/custom.iso", "custom.iso", want, 0,
@@ -309,6 +364,31 @@ main(void) {
                st.preset == DOWNLOAD_PRESET_NONE && !strcmp(st.expected_sha256, want) &&
                stat(published, &pst) == 0 && pst.st_size == (off_t)sizeof(canned),
            "custom download with matching digest publishes and checks");
+  }
+  {
+    /* Both config saves ran during the successful publish above:
+     * neither planted temp symlink may have been followed. */
+    char   victim[600], buf[128] = "";
+    int    fd2;
+    ssize_t nrd;
+
+    snprintf(victim, sizeof(victim), "%s/victim-receipts.txt", dir);
+    fd2 = open(victim, O_RDONLY);
+    nrd = fd2 >= 0 ? read(fd2, buf, sizeof(buf) - 1) : -1;
+    if(fd2 >= 0) {
+      close(fd2);
+    }
+    expect(nrd > 0 && !strcmp(buf, "VICTIM-MUST-SURVIVE\n"),
+           "receipts save did not follow planted temp symlink");
+    memset(buf, 0, sizeof(buf));
+    snprintf(victim, sizeof(victim), "%s/victim-recent.txt", dir);
+    fd2 = open(victim, O_RDONLY);
+    nrd = fd2 >= 0 ? read(fd2, buf, sizeof(buf) - 1) : -1;
+    if(fd2 >= 0) {
+      close(fd2);
+    }
+    expect(nrd > 0 && !strcmp(buf, "VICTIM-MUST-SURVIVE\n"),
+           "recent-config save did not follow planted temp symlink");
   }
 
   /* wrong supplied digest still refuses to publish (existing gate). */
@@ -387,6 +467,19 @@ main(void) {
     expect(pc.state == 3 && pc.upstream_sha256[0] == 'a' &&
                !strcmp(pc.pin_sha256, WORKSTATION_SHA),
            "workstation preset recheck reports pin stale with upstream digest");
+
+    /* Oversize manifest: the 1 MiB cap must abort the transfer, not
+     * merely truncate the read-back.  Pre-fix preset_check_task passed
+     * progress=NULL, so limits.exceeded could never fire and the whole
+     * body was written to the temp file first.  Fix: pass a progress
+     * callback that enforces the limit during the transfer. */
+    oversize_manifest = 1;
+    expect(download_preset_check("bluefin-server", err, sizeof(err)) == 0 &&
+               wait_preset_check(&pc) == 0,
+           "oversize preset recheck accepted");
+    oversize_manifest = 0;
+    expect(pc.state == 4 && strstr(pc.error, "larger than 1 MiB") != NULL,
+           "oversize publisher manifest aborted by the 1 MiB cap");
   }
 
   /* Sidecar discovery next to an image: manifest row wins, a

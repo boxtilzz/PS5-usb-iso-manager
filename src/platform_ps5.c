@@ -269,6 +269,16 @@ platform_list_disks(char names[][16], int max) {
 
 int
 platform_disk_path(const char *name, char *out, size_t outsz) {
+  char disk[16];
+
+  /* Only a plain whole-disk name (daN) may be joined under /dev:
+   * traversal ("../da0"), partition names ("da0s1") or embedded
+   * separators are rejected, never turned into a path.  Mirrors the
+   * host implementation (host-tested there; this file is PS5-only). */
+  if(!name || !out ||
+     extract_disk(name, disk, sizeof(disk)) != 0 || strcmp(disk, name)) {
+    return -1;
+  }
   if(snprintf(out, outsz, "/dev/%s", name) >= (int)outsz) {
     return -1;
   }
@@ -335,10 +345,18 @@ platform_media_info_fd(int fd, platform_media_info_t *info) {
  *   3. firmware install identity (shellcore <11 / system-install
  *      >=11, BFpilot pkg-worker pattern) + caps + uid/gid 0
  * Any failure leaves credentials exactly as found and the caller
- * sees the original errno. */
+ * sees the original errno.  Credential saves are checked before any
+ * elevation (if the saved caps cannot be read, elevation is refused
+ * outright rather than restoring garbage), every restore setter's
+ * result is checked, and the authid is verified restored; a restore
+ * that still fails is logged loudly, the just-opened descriptor is
+ * discarded, and further elevated opens are refused for the rest of
+ * the process run (the process identity may still be elevated, so
+ * compounding the window again would be worse than failing closed). */
 static int
 open_media_elevated(const char *path) {
   static const uint64_t kTestAuthid = UINT64_C(0x4800000000010003);
+  static int            creds_poisoned;
   pid_t                 pid = getpid();
   uint64_t              saved_authid;
   uint8_t               saved_caps[16];
@@ -348,14 +366,18 @@ open_media_elevated(const char *path) {
   unsigned              fw_major;
   int                   i;
 
-  if(pid <= 0) {
+  if(pid <= 0 || creds_poisoned) {
     return -1;
   }
   saved_authid = kernel_get_ucred_authid(pid);
   if(saved_authid == 0) {
     return -1;
   }
-  (void)kernel_get_ucred_caps(pid, saved_caps);
+  if(kernel_get_ucred_caps(pid, saved_caps) != 0) {
+    log_msg("elevated open refused: cannot save process caps; "
+            "not elevating");
+    return -1;
+  }
   saved_ruid  = kernel_get_ucred_ruid(pid);
   saved_svuid = kernel_get_ucred_svuid(pid);
   saved_rgid  = kernel_get_ucred_rgid(pid);
@@ -367,30 +389,61 @@ open_media_elevated(const char *path) {
   for(i = 0; i < 3; i++) {
     uint64_t target = (i < 2) ? kTestAuthid : fw_authid;
     int      fd     = -1;
+    int      creds_ok = 1;
+    int      restored = 0;
 
     if(kernel_set_ucred_authid(pid, target) != 0 ||
        kernel_get_ucred_authid(pid) != target) {
+      /* Nothing else was changed this iteration; put the authid back
+       * before trying the next candidate. */
+      (void)kernel_set_ucred_authid(pid, saved_authid);
       continue;
     }
     if(i >= 1) {
       uint8_t allcaps[16];
       memset(allcaps, 0xff, sizeof(allcaps));
-      (void)kernel_set_ucred_caps(pid, allcaps);
+      if(kernel_set_ucred_caps(pid, allcaps) != 0) {
+        creds_ok = 0;
+      }
     }
-    if(i >= 2) {
-      (void)kernel_set_ucred_ruid(pid, 0);
-      (void)kernel_set_ucred_svuid(pid, 0);
-      (void)kernel_set_ucred_rgid(pid, 0);
-      (void)kernel_set_ucred_svgid(pid, 0);
+    if(creds_ok && i >= 2) {
+      if(kernel_set_ucred_ruid(pid, 0) != 0 ||
+         kernel_set_ucred_svuid(pid, 0) != 0 ||
+         kernel_set_ucred_rgid(pid, 0) != 0 ||
+         kernel_set_ucred_svgid(pid, 0) != 0) {
+        creds_ok = 0;
+      }
     }
-    fd = open(path, O_RDWR);
-    /* always restore the loader identity before returning */
-    (void)kernel_set_ucred_caps(pid, saved_caps);
-    (void)kernel_set_ucred_ruid(pid, saved_ruid);
-    (void)kernel_set_ucred_svuid(pid, saved_svuid);
-    (void)kernel_set_ucred_rgid(pid, saved_rgid);
-    (void)kernel_set_ucred_svgid(pid, saved_svgid);
-    (void)kernel_set_ucred_authid(pid, saved_authid);
+    if(creds_ok) {
+      fd = open(path, O_RDWR);
+    }
+    /* Always restore the loader identity before returning.  Every
+     * setter is attempted even if an earlier one fails (no
+     * short-circuit), then the restore is verified; one bounded
+     * retry of the whole sequence is allowed. */
+    for(int attempt = 0; attempt < 2 && !restored; attempt++) {
+      int r_caps   = kernel_set_ucred_caps(pid, saved_caps) == 0;
+      int r_ruid   = kernel_set_ucred_ruid(pid, saved_ruid) == 0;
+      int r_svuid  = kernel_set_ucred_svuid(pid, saved_svuid) == 0;
+      int r_rgid   = kernel_set_ucred_rgid(pid, saved_rgid) == 0;
+      int r_svgid  = kernel_set_ucred_svgid(pid, saved_svgid) == 0;
+      int r_authid = kernel_set_ucred_authid(pid, saved_authid) == 0;
+
+      restored = r_caps && r_ruid && r_svuid && r_rgid && r_svgid &&
+                 r_authid &&
+                 kernel_get_ucred_authid(pid) == saved_authid;
+    }
+    if(!restored) {
+      creds_poisoned = 1;
+      log_msg("FATAL: process credentials could not be restored after "
+              "elevated open of %s; discarding descriptor and refusing "
+              "further elevated opens this run",
+              path);
+      if(fd >= 0) {
+        close(fd);
+      }
+      return -1;
+    }
     if(fd >= 0) {
       return fd;
     }

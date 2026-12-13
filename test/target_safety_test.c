@@ -237,6 +237,29 @@ test_mount_enumeration(void) {
 
   printf("mount enumeration: truncation/failure fails closed\n");
 
+  /* platform_disk_path must only ever build a whole-disk path from a
+   * plain daN disk name: traversal ("../da0"), partition names
+   * ("da0s1") or embedded separators must be rejected, not joined.
+   * Fix: validate the name with extract_disk + exact equality in both
+   * platform_disk_path implementations before snprintf-joining. */
+  {
+    char dp[700];
+
+    check(platform_disk_path("da0", dp, sizeof(dp)) == 0 &&
+              !strcmp(dp + strlen(dp) - 3, "da0"),
+          "disk_path builds <devdir>/da0 for a plain disk name");
+    check(platform_disk_path("../da0", dp, sizeof(dp)) != 0,
+          "disk_path rejects traversal name ../da0");
+    check(platform_disk_path("da0s1", dp, sizeof(dp)) != 0,
+          "disk_path rejects partition name da0s1");
+    check(platform_disk_path("da0/evil", dp, sizeof(dp)) != 0,
+          "disk_path rejects embedded separator da0/evil");
+    check(platform_disk_path("", dp, sizeof(dp)) != 0,
+          "disk_path rejects empty name");
+    check(platform_disk_path(NULL, dp, sizeof(dp)) != 0,
+          "disk_path rejects NULL name");
+  }
+
   snprintf(content, sizeof(content),
            "%s/dev/da0s1 /mnt/usb0 vfat rw 0 0\n"
            "%s/dev/da0s2 /mnt/usb1 vfat rw 0 0\n"

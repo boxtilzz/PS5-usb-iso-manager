@@ -322,6 +322,52 @@ build_gpt_tiny_entries(const char *path, uint64_t size) {
 }
 
 
+/* Valid GPT with one partition entry whose first LBA (2^60) is far
+ * beyond the device.  The entry geometry itself is in range for the
+ * header check, so this reaches the leftover scan: its interval must
+ * be skipped/clamped to the device, never used as a gap bound whose
+ * sampling reads (with lba*512 wrapping) past the end of the drive.
+ * Fix: skip/clamp out-of-device intervals in scan_leftover_scan. */
+static int
+build_gpt_huge_entry(const char *path, uint64_t size) {
+  const uint64_t sectors = size / 512;
+  const uint64_t last    = sectors - 1;
+  unsigned char  entries[128 * 128];
+  unsigned char  hdr[512];
+  uint32_t       entries_crc;
+  int            fd;
+
+  if(build_valid_gpt(path, size) != 0) {
+    return -1;
+  }
+  fd = open(path, O_RDWR);
+  if(fd < 0) {
+    return -1;
+  }
+  memset(entries, 0, sizeof(entries));
+  memset(entries, 0xAA, 16); /* used entry: nonzero type GUID */
+  wr64le(entries + 32, 1ull << 60);
+  wr64le(entries + 40, (1ull << 60) + 2047);
+  entries_crc = crc32_buf(entries, sizeof(entries));
+  if(pwrite_all(fd, entries, sizeof(entries), 2 * 512) != 0 ||
+     pwrite_all(fd, entries, sizeof(entries), (off_t)(last - 32) * 512) != 0) {
+    close(fd);
+    return -1;
+  }
+  gpt_header(hdr, 1, last, 34, last - 33, 2, entries_crc);
+  if(pwrite_all(fd, hdr, sizeof(hdr), 512) != 0) {
+    close(fd);
+    return -1;
+  }
+  gpt_header(hdr, last, 1, 34, last - 33, last - 32, entries_crc);
+  if(pwrite_all(fd, hdr, sizeof(hdr), (off_t)last * 512) != 0) {
+    close(fd);
+    return -1;
+  }
+  close(fd);
+  return 0;
+}
+
 static void
 test_read_only_scan_and_typed_states(void) {
   drive_info_t drives[ETCHER_MAX_DRIVES];
@@ -379,6 +425,11 @@ test_read_only_scan_and_typed_states(void) {
   dev_path("da8", path, sizeof(path));
   check(build_gpt_tiny_entries(path, 8 * 1024 * 1024) == 0,
         "da8 fixture (undersized GPT entry geometry)");
+
+  /* da9: valid GPT, one partition entry far beyond the device. */
+  dev_path("da9", path, sizeof(path));
+  check(build_gpt_huge_entry(path, 8 * 1024 * 1024) == 0,
+        "da9 fixture (GPT entry first LBA beyond device)");
 
   dev_path("da5", path, sizeof(path));
   da5_hash = file_hash(path);
@@ -453,6 +504,14 @@ test_read_only_scan_and_typed_states(void) {
     drive_info_t *d = find_drive(drives, n, "da8");
     check(d && d->diag == DRIVE_DIAG_METADATA_CORRUPT,
           "undersized entry geometry: metadata_corrupt, not parsed");
+  }
+
+  {
+    drive_info_t *d = find_drive(drives, n, "da9");
+    check(d && d->leftover_checked && !d->leftover_unknown &&
+              d->leftover_regions == 0,
+          "entry beyond device: leftover scan stays known-clean "
+          "on-device (out-of-device intervals skipped/clamped)");
   }
 
   {

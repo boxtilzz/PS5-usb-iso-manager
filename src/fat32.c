@@ -580,19 +580,48 @@ fat32_compute_layout(uint64_t device_sectors, uint64_t pup_size,
       }
       L->total_clusters = (uint32_t)avail;
     } else {
-      uint64_t data_start = L->reserved + 2ull * fat_size;
-      uint64_t sectors    = data_start + (uint64_t)need_clusters * spc;
-      sectors             = (sectors + 2047) & ~2047ull;
-      if(L->part_start_lba + sectors > device_sectors) {
+      uint64_t sectors = 0;
+      int      fat_ok  = 0;
+
+      /* Size the FAT for the PADDED partition.  Padding sectors up to
+       * a 2048-sector multiple raises total_clusters beyond the
+       * need_clusters the iteration above converged on (by up to
+       * 2047/spc clusters); a FAT with fewer entries than
+       * total_clusters + 2 is an invalid volume (fsck.fat: "only
+       * space for N FAT entries" for a larger cluster count).  Grow
+       * fat_size until it covers the padded count: each growth adds
+       * only 2 sectors of overhead per FAT sector, so this converges
+       * in a few iterations; 8 is a generous bound. */
+      for(int k = 0; k < 8; k++) {
+        uint64_t data_start = L->reserved + 2ull * fat_size;
+        uint32_t padded_clusters, need_fat;
+
+        sectors = data_start + (uint64_t)need_clusters * spc;
+        sectors = (sectors + 2047) & ~2047ull;
+        if(L->part_start_lba + sectors > device_sectors) {
+          snprintf(err, errlen,
+                   "PUP (%llu bytes) does not fit on this drive",
+                   (unsigned long long)pup_size);
+          return -1;
+        }
+        padded_clusters = (uint32_t)((sectors - data_start) / spc);
+        need_fat =
+            (uint32_t)(((uint64_t)padded_clusters + 2) * 4 / F32_BPS + 1);
+        if(need_fat <= fat_size) {
+          L->fat_size      = fat_size;
+          L->part_sectors  = sectors;
+          L->total_sectors = (uint32_t)sectors;
+          L->total_clusters = padded_clusters;
+          fat_ok           = 1;
+          break;
+        }
+        fat_size = need_fat;
+      }
+      if(!fat_ok) {
         snprintf(err, errlen,
-                 "PUP (%llu bytes) does not fit on this drive",
-                 (unsigned long long)pup_size);
+                 "internal error: FAT size did not converge");
         return -1;
       }
-      L->part_sectors  = sectors;
-      L->total_sectors = (uint32_t)sectors;
-      L->total_clusters =
-          (uint32_t)((sectors - data_start) / spc);
     }
 
     if(L->total_clusters < need_clusters) {
@@ -611,6 +640,11 @@ fat32_compute_layout(uint64_t device_sectors, uint64_t pup_size,
   if(L->total_clusters < L->pup_clusters + 3) {
     L->free_clusters = 0;
     snprintf(err, errlen, "PUP does not fit (clusters)");
+    return -1;
+  }
+  if((uint64_t)L->fat_size * F32_BPS / 4 <
+     (uint64_t)L->total_clusters + 2) {
+    snprintf(err, errlen, "internal error: FAT too small for cluster count");
     return -1;
   }
 

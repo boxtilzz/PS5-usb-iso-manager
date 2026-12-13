@@ -255,7 +255,12 @@ run_case(const unsigned char *img, uint64_t img_len, uint64_t dev_len,
     return -1;
   }
   memset(&opts, 0, sizeof(opts));
-  opts.uuid_mode = uuid_mode;
+  /* memset leaves grub_default/timeout at 0, which requests a grub
+   * edit and makes the builder refuse every case; production always
+   * passes -1 (leave unchanged). */
+  opts.grub_default = -1;
+  opts.grub_timeout = -1;
+  opts.uuid_mode    = uuid_mode;
   if(custom_guid) {
     memcpy(opts.guid, custom_guid, 16);
   }

@@ -753,8 +753,13 @@ scan_leftover_scan(int fd, const unsigned char *mbr,
 
     gpt_ok = 1;
     if(niv < 40) {
+      uint64_t ent_hi = entries_lba + ent_sectors - 1;
+
+      if(ent_hi > last_lba) {
+        ent_hi = last_lba;
+      }
       iv[niv].lo = 0;
-      iv[niv].hi = entries_lba + ent_sectors - 1;
+      iv[niv].hi = ent_hi;
       niv++;
     }
     {
@@ -781,6 +786,14 @@ scan_leftover_scan(int fd, const unsigned char *mbr,
           uint64_t             last  = scan_rd64le(e + 40);
 
           if(first == 0 && last == 0) {
+            continue;
+          }
+          /* Skip out-of-device or inverted entries: an unclamped
+           * huge first LBA would become a gap bound past the end of
+           * the drive, and the sampler's lba * 512 wraps on overflow,
+           * silently sampling the wrong sector as "clean".  The
+           * region those bytes occupy is still sampled as gap. */
+          if(first >= sectors || last < first) {
             continue;
           }
           if(last >= sectors) {

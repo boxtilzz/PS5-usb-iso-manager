@@ -431,6 +431,103 @@ test_structures(void) {
     }
   }
 
+  /* entries_lba overflow: (2 + 2^55) * 512 wraps to ENTRIES_LBA*512
+   * (mod 2^64), so a parser that multiplies before bounds-checking
+   * accepts this header and reads the real entries at the wrapped
+   * offset with passing CRCs.  Why it matters: every later GPT offset
+   * (backup, partitions, patches) is derived from these LBAs.  Fix:
+   * bounds-check entries_lba against image_size/512 by division in
+   * gpt_read (and the backup-header equivalents). */
+  {
+    unsigned char *bad = malloc(sizeof(gpt_image));
+
+    if(!bad) {
+      check(0, "allocate wrapping-entries GPT fixture");
+    } else {
+      unsigned char *hdr = bad + SECTOR;
+
+      memcpy(bad, gpt_image, sizeof(gpt_image));
+      wr64(hdr + 72, (uint64_t)ENTRIES_LBA + (1ull << 55));
+      wr32(hdr + 16, 0);
+      wr32(hdr + 16, t_crc32(hdr, 92));
+      if(write_file("gpt-wrap-entries.img", bad, sizeof(gpt_image)) != 0) {
+        check(0, "write wrapping-entries GPT fixture");
+      } else {
+        rc = probe_fixture("gpt-wrap-entries.img", &p, err, sizeof(err));
+        check(rc == 0 && p.structures == IMAGE_STRUCT_NONE,
+              "GPT entries_lba wrapping *512 past 2^64 is rejected, not "
+              "read at the wrapped offset");
+        check(gate_fixture("gpt-wrap-entries.img", &p, err, sizeof(err)) ==
+                  IMAGE_RECOVERY_UNRECOGNIZED,
+              "wrapping-entries GPT refused by recovery gate");
+      }
+      free(bad);
+    }
+  }
+
+  /* Partition first/last both offset by 2^55: s*512 wraps to the real
+   * partition offset and (n-s+1)*512 to the real size, so without a
+   * bounds check against the image size in sectors a FAT serial patch
+   * lands at the wrapped in-image offset.  Fix: skip partitions whose
+   * first LBA is outside the image before multiplying (in
+   * image_build_patches / image_grub_scan). */
+  {
+    unsigned char *img = malloc(sizeof(gpt_image));
+
+    if(!img) {
+      check(0, "allocate wrapping-partition GPT fixture");
+    } else {
+      unsigned char *ents = img + ENTRIES_LBA * SECTOR;
+      unsigned char *hdr  = img + SECTOR;
+      unsigned char *bhdr = img + BACKUP_LBA * SECTOR;
+      uint32_t       ecrc;
+
+      memcpy(img, gpt_image, sizeof(gpt_image));
+      build_fat(img + 2048 * SECTOR, 2048 * SECTOR);
+      wr64(ents + 32, 2048ull + (1ull << 55));
+      wr64(ents + 40, 4095ull + (1ull << 55));
+      ecrc = t_crc32(ents, ENTRIES_LEN);
+      memcpy(img + B_ENTRIES * SECTOR, ents, ENTRIES_LEN);
+      wr32(hdr + 88, ecrc);
+      wr32(hdr + 16, 0);
+      wr32(hdr + 16, t_crc32(hdr, 92));
+      wr32(bhdr + 88, ecrc);
+      wr32(bhdr + 16, 0);
+      wr32(bhdr + 16, t_crc32(bhdr, 92));
+      if(write_file("gpt-wrap-part.img", img, sizeof(gpt_image)) != 0) {
+        check(0, "write wrapping-partition GPT fixture");
+      } else {
+        image_opts_t     opts2;
+        image_patchset_t ps2;
+        int              fd2, rc2, serial_patch = 0;
+
+        memset(&opts2, 0, sizeof(opts2));
+        opts2.uuid_mode     = IMAGE_UUID_RANDOM;
+        opts2.grub_default  = -1; /* production default: no grub edit */
+        opts2.grub_timeout  = -1;
+        fd2             = open(fx("gpt-wrap-part.img"), O_RDONLY);
+        rc2             = fd2 < 0
+                              ? -1
+                              : image_build_patches(
+                                    fd2, sizeof(gpt_image), sizeof(gpt_image),
+                                    SECTOR, &opts2, &ps2, err, sizeof(err));
+        if(fd2 >= 0) {
+          for(int i = 0; i < ps2.count; i++) {
+            if(ps2.patches[i].off == 2048ull * SECTOR) {
+              serial_patch = 1;
+            }
+          }
+          image_patchset_free(&ps2);
+          close(fd2);
+        }
+        check(rc2 == 0 && !serial_patch,
+              "GPT partition with wrapping first LBA gets no FAT patch "
+              "at the wrapped offset");
+      }
+      free(img);
+    }
+  }
+
   build_iso(iso, sizeof(iso));
   if(write_file("valid.iso", iso, sizeof(iso)) != 0) {
     check(0, "write ISO fixture");
@@ -561,8 +658,13 @@ test_custom_raw_and_preservation(void) {
     return;
   }
   memset(&opts, 0, sizeof(opts));
-  opts.uuid_mode = IMAGE_UUID_KEEP;
-  fd = open(fx("custom.raw"), O_RDONLY);
+  opts.uuid_mode    = IMAGE_UUID_KEEP;
+  /* memset leaves grub_default/timeout at 0, which requests a grub
+   * edit; production always passes -1 (leave).  Without this the
+   * builder's grub-refusal path fails these cases spuriously. */
+  opts.grub_default = -1;
+  opts.grub_timeout = -1;
+  fd                = open(fx("custom.raw"), O_RDONLY);
   rc = fd < 0 ? -1
               : image_build_patches(fd, sizeof(raw), sizeof(raw), SECTOR, &opts,
                                     &ps, err, sizeof(err));
@@ -593,7 +695,9 @@ test_custom_raw_and_preservation(void) {
   }
   fd = open(fx("keep-gpt.img"), O_RDONLY);
   memset(&opts, 0, sizeof(opts));
-  opts.uuid_mode = IMAGE_UUID_KEEP;
+  opts.uuid_mode    = IMAGE_UUID_KEEP;
+  opts.grub_default = -1;
+  opts.grub_timeout = -1;
   rc = fd < 0 ? -1
               : image_build_patches(fd, sizeof(gpt_image), sizeof(gpt_image),
                                     SECTOR, &opts, &ps, err, sizeof(err));

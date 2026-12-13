@@ -242,6 +242,13 @@ struct flash_job_s {
   uint64_t id, next_id;
   uint64_t hash_src, hash_out;
   char     sha_src[65];
+  /* Digest of the exact bytes staged for writing (decoded bytes for
+   * .xz sources), "" until staging completes.  sha_src reports the
+   * source-file digest (compressed bytes for .xz, which is what a
+   * manual/sidecar reference binds to); the write workers re-read the
+   * staged copy, so their "source changed while writing" check must
+   * compare against sha_staged, never sha_src. */
+  char     sha_staged[65];
   char     sha_expected[65];
   int      sha_checked;
   char     phase[48];

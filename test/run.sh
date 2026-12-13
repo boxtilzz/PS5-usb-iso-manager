@@ -150,6 +150,20 @@ with open(os.path.join(sb, "images/PS5UPDATE.PUP"), "wb") as f:
 with open(os.path.join(sb, "images/big.iso"), "wb") as f:
     f.write(os.urandom(9 * 1024 * 1024))
 
+# .xz variants of mbr.iso for staging regressions (section 6l below):
+# single stream, two concatenated streams (decoded = mbr.iso), and a
+# valid stream plus garbage tail that must be refused while staging.
+import lzma
+raw = open(os.path.join(sb, "images/mbr.iso"), "rb").read()
+open(os.path.join(sb, "images/mbr.iso.xz"), "wb").write(
+    lzma.compress(raw, format=lzma.FORMAT_XZ))
+half = len(raw) // 2
+open(os.path.join(sb, "images/mbr.iso.xz.concat"), "wb").write(
+    lzma.compress(raw[:half], format=lzma.FORMAT_XZ) +
+    lzma.compress(raw[half:], format=lzma.FORMAT_XZ))
+open(os.path.join(sb, "images/mbr.iso.xz.garbage"), "wb").write(
+    lzma.compress(raw, format=lzma.FORMAT_XZ) + b"GARBAGE-TAIL")
+
 # devices: da0/da1 = 8MB pre-filled with 0x41, da2 = 1MB (too small for PUP)
 for name, size in (("da0", 8), ("da1", 8), ("da2", 1), ("da3", 8),
                    ("da4", 1024), ("da5", 8)):
@@ -1326,6 +1340,63 @@ assert "nomodeset" in aout, aout
 print("ok: systemd-boot edits applied on drive (default/timeout/options)")
 EOF
 [ $? -eq 0 ] && ok "boot editor scan + systemd-boot edits verified" || bad "boot editor"
+
+say "=== 6l. xz staging: decoded-bytes hash vs compressed reference hash ==="
+# Regression: stage_source_copy reports the COMPRESSED .xz file digest
+# (what a manual/sidecar reference binds to) in sha_src, while the
+# write worker re-reads the DECODED staged copy. Pre-fix image_worker
+# compared the decoded stream against the compressed digest and failed
+# AFTER writing the image ("source changed while it was being
+# written"), leaving an unsealed stick. Fix: workers compare against
+# the staged-bytes digest returned by the staging layer. Concatenated
+# xz streams must decode fully; a garbage tail after the stream must
+# fail staging BEFORE the target is opened (device untouched).
+XZSHA=$(sha256sum "$SB/images/mbr.iso.xz" | cut -d' ' -f1)
+out=$(flash "$SB/dev/da3" "$SB/images/mbr.iso.xz" "{\"sha256\":\"$XZSHA\"}")
+echo "$out" | grep -q 202 && ok "xz flash accepted" || bad "xz flash: $out"
+st=$(wait_job)
+[ "$st" = done ] && ok "xz flash job: $st" || bad "xz flash job state: $st (decoded-vs-compressed digest comparison in image_worker)"
+python3 - "$SB" <<'EOF'
+import os, sys
+sb = sys.argv[1]
+raw = open(os.path.join(sb, "images/mbr.iso"), "rb").read()
+dev = open(os.path.join(sb, "dev/da3"), "rb").read(len(raw))
+assert dev == raw, "device prefix != decoded mbr.iso"
+print("xz device prefix == decoded image")
+EOF
+[ $? -eq 0 ] && ok "xz flash wrote the decoded image bytes" || bad "xz flash device bytes"
+
+out=$(flash "$SB/dev/da3" "$SB/images/mbr.iso.xz.concat" '{}')
+echo "$out" | grep -q 202 && ok "concatenated xz flash accepted" || bad "concatenated xz flash: $out"
+st=$(wait_job)
+[ "$st" = done ] && ok "concatenated xz job: $st" || bad "concatenated xz job state: $st (second xz stream must decode, not be silently dropped)"
+python3 - "$SB" <<'EOF'
+import os, sys
+sb = sys.argv[1]
+raw = open(os.path.join(sb, "images/mbr.iso"), "rb").read()
+dev = open(os.path.join(sb, "dev/da3"), "rb").read(len(raw))
+assert dev == raw, "device prefix != concatenated decoded mbr.iso"
+print("concatenated xz device prefix == full decoded image")
+EOF
+[ $? -eq 0 ] && ok "concatenated xz wrote both streams" || bad "concatenated xz device bytes"
+
+python3 - "$SB" <<'EOF'
+import os, sys
+with open(os.path.join(sys.argv[1], "dev/da3"), "wb") as f:
+    f.write(b"\x42" * (8 * 1024 * 1024))
+EOF
+GSHA=$(sha256sum "$SB/images/mbr.iso.xz.garbage" | cut -d' ' -f1)
+before=$(sha256sum "$SB/dev/da3" | cut -d' ' -f1)
+out=$(flash "$SB/dev/da3" "$SB/images/mbr.iso.xz.garbage" "{\"sha256\":\"$GSHA\"}")
+if echo "$out" | grep -q 202; then
+  st=$(wait_job)
+  [ "$st" = error ] && ok "xz garbage tail rejected in staging: $st" || bad "xz garbage job state: $st"
+else
+  echo "$out" | grep -Eq '^(400|403|409|410|413|422)( |$)' \
+    && ok "xz garbage tail rejected at preview ($out)" || bad "xz garbage preview: $out"
+fi
+after=$(sha256sum "$SB/dev/da3" | cut -d' ' -f1)
+[ "$before" = "$after" ] && ok "xz garbage tail wrote nothing" || bad "xz garbage tail modified device (staging must fail before writable open)"
 
 say "=== 7. oversize image is rejected (preview or job) ==="
 # Bad size may reject at preview (no token/final) or, if preview lets

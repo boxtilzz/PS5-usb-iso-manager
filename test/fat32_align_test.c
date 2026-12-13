@@ -191,6 +191,49 @@ main(void) {
     fail("free cluster count does not match the allocated clusters");
   }
 
+  /* FAT capacity invariant across layouts: the FATs must have room
+   * for every cluster of the (2048-sector-padded) partition.  Pre-fix
+   * the size iteration converged on the unpadded need_clusters, then
+   * padding raised total_clusters past fat_size*512/4 (fsck.fat:
+   * "only space for N FAT entries" for a larger cluster count).
+   * Fix: fat32_compute_layout must grow fat_size until it covers the
+   * padded cluster count. */
+  {
+    static const struct {
+      uint64_t dev_mb;
+      uint64_t pup_bytes;
+    } combos[] = {
+      {8, 1024ull * 1024 - 300},
+      {8, 3ull * 1024 * 1024 + 123},
+      {64, 1024ull * 1024},
+      {512, 31ull * 1024 * 1024},
+      {1024, 5ull * 1024 * 1024},
+      {4096, 1000ull * 1024 * 1024},
+    };
+
+    for(size_t i = 0; i < sizeof(combos) / sizeof(combos[0]); i++) {
+      fat32_t  P;
+      uint64_t dev_sectors = combos[i].dev_mb * 1024 * 1024 / 512;
+
+      if(fat32_compute_layout(dev_sectors, combos[i].pup_bytes, "PS5", 0,
+                              &P, err, sizeof(err)) != 0) {
+        fail(err);
+      }
+      if((uint64_t)P.fat_size * 512 / 4 < (uint64_t)P.total_clusters + 2) {
+        fail("FAT too small for the padded cluster count (fix: "
+             "iterate fat_size over the padded total in "
+             "fat32_compute_layout)");
+      }
+      if(P.part_start_lba + P.part_sectors > dev_sectors) {
+        fail("partition extends past the device");
+      }
+      if(P.total_sectors != P.part_sectors) {
+        fail("total_sectors field does not match partition size");
+      }
+    }
+    printf("ok: FAT capacity covers padded cluster count in all layouts\n");
+  }
+
   {
     const unsigned char sig[4] = {0x12, 0x34, 0x56, 0x78};
     memcpy(L.volume_serial, sig, 4);

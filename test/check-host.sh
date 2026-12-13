@@ -118,6 +118,7 @@ run_all() {
   run_cmd mount-snapshot   bash test/run-mount-snapshot.sh
   run_cmd view-listener    bash test/run-view-listener.sh
   run_cmd scan-diagnostics bash test/run-scan-diagnostics.sh
+  run_cmd image-probe      bash test/run-image-probe.sh
   run_cmd sector-align     bash test/run-sector-align.sh
   run_cmd image-align      bash test/run-image-align.sh
   run_cmd updater          bash test/run-update.sh

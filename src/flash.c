@@ -953,8 +953,8 @@ static int
 stage_source_copy(flash_job_t *j, int srcfd,
                   const flash_source_snapshot_t *expected,
                   const char *target_disk, int *fd_out, char sha_hex[65],
-                  char *errbuf, size_t errlen, uint64_t out_cap,
-                  uint64_t *staged_size_out) {
+                  char staged_hex[65], char *errbuf, size_t errlen,
+                  uint64_t out_cap, uint64_t *staged_size_out) {
   const char               *dir;
   char                      tmpl[PATH_MAX];
   struct stat               st0, st1;
@@ -970,6 +970,9 @@ stage_source_copy(flash_job_t *j, int srcfd,
 
   *fd_out = -1;
   sha_hex[0] = '\0';
+  if(staged_hex) {
+    staged_hex[0] = '\0';
+  }
   errbuf[0] = '\0';
 
   if(fstat(srcfd, &st0) != 0 || !S_ISREG(st0.st_mode) || st0.st_size <= 0) {
@@ -1153,7 +1156,15 @@ stage_source_copy(flash_job_t *j, int srcfd,
       int           input_done = 0;
 
       sha256_init(&sc_in);
-      if(lzma_stream_decoder(&strm, UINT64_MAX, 0) != LZMA_OK) {
+      /* LZMA_CONCATENATED: decode concatenated .xz streams to true
+       * EOF instead of stopping at the first stream end.  Without it
+       * a second stream (and any garbage tail) was silently dropped:
+       * the compressed-input hash then covered only the bytes read
+       * so far, and the decoded image was silently truncated.  With
+       * it, STREAM_END means EOF was reached and garbage tails are a
+       * decode error, failing staging before the target is touched. */
+      if(lzma_stream_decoder(&strm, UINT64_MAX, LZMA_CONCATENATED) !=
+         LZMA_OK) {
         snprintf(errbuf, errlen,
                  "xz decoder initialisation failed - target untouched");
         goto fail;
@@ -1371,6 +1382,12 @@ xz_staged_done:
   }
 
   sha256_hex(digest, sha_hex);
+  /* Digest of the staged bytes themselves (decoded for .xz): the
+   * write workers re-read the staged copy and must compare against
+   * this, not the (possibly compressed-input) sha_hex above. */
+  if(staged_hex) {
+    sha256_hex(digest, staged_hex);
+  }
   if(comp_hex[0]) {
     /* xz: report the compressed-input hash (preview/reference binding);
      * the decoded staged bytes were verified against sc above. */
@@ -1592,10 +1609,17 @@ image_worker(flash_job_t *j, int imgfd, int devfd) {
 
   sha256_final(&wsc, wdg);
   sha256_hex(wdg, whex);
-  if(j->sha_src[0] && strcmp(whex, j->sha_src)) {
-    set_error(j, "source file changed while it was being written - "
-                 "refusing to trust the result");
-    goto out;
+  {
+    /* Compare against the staged-bytes digest: for .xz sources
+     * sha_src is the compressed file's digest, which can never equal
+     * a hash of the decoded stream being written here. */
+    const char *want_sha = j->sha_staged[0] ? j->sha_staged : j->sha_src;
+
+    if(want_sha[0] && strcmp(whex, want_sha)) {
+      set_error(j, "source file changed while it was being written - "
+                   "refusing to trust the result");
+      goto out;
+    }
   }
 
   /* ---- erase leftover space ---- */
@@ -1960,9 +1984,11 @@ pup_worker(flash_job_t *j, int pupfd, int devfd) {
   /* SHA-256 of the exact PUP stream written, not a re-read of the source
    * (which may have changed since). */
   {
-    char hhex[65];
+    char       hhex[65];
+    const char *want_sha = j->sha_staged[0] ? j->sha_staged : j->sha_src;
+
     sha256_hex(pup_digest, hhex);
-    if(j->sha_src[0] && strcmp(hhex, j->sha_src)) {
+    if(want_sha[0] && strcmp(hhex, want_sha)) {
       set_error(j, "PUP file changed while it was being written - "
                    "refusing to trust the result");
       return;
@@ -3024,6 +3050,7 @@ worker(void *arg) {
      * descriptor + hash loop below (nothing is written anyway). ---- */
     char stage_err[256];
     char stage_sha[65];
+    char stage_staged_sha[65] = "";
     uint64_t staged_size = 0;
     uint64_t xz_note = 0;
 
@@ -3041,7 +3068,7 @@ worker(void *arg) {
       const flash_source_snapshot_t *exp_snap =
           binding_valid ? &binding.source_id : NULL;
       int src_rc = stage_source_copy(j, srcfd, exp_snap, j->disk, &stagefd,
-                                     stage_sha, stage_err,
+                                     stage_sha, stage_staged_sha, stage_err,
                                      sizeof(stage_err),
                                      binding_valid ? binding.target.size : 0,
                                      &staged_size);
@@ -3059,6 +3086,7 @@ worker(void *arg) {
 
     pthread_mutex_lock(&j->lock);
     snprintf(j->sha_src, sizeof(j->sha_src), "%s", stage_sha);
+    snprintf(j->sha_staged, sizeof(j->sha_staged), "%s", stage_staged_sha);
     j->sha_checked = 0;
     j->source_staged = 1;
     if(staged_size && staged_size != j->source_size) {
@@ -3965,6 +3993,7 @@ flash_start_bound(flash_job_t *j, const flash_binding_t *binding,
            b.grub_entry_params);
   memcpy(j->custom_guid, b.custom_guid, 16);
   j->sha_src[0] = '\0';
+  j->sha_staged[0] = '\0';
   j->sha_checked = 0;
   snprintf(j->sha_expected, sizeof(j->sha_expected), "%s",
            b.expected_sha);

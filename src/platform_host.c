@@ -175,8 +175,13 @@ platform_list_disks(char names[][16], int max) {
 int
 platform_disk_path(const char *name, char *out, size_t outsz) {
   const char *dirpath = dev_dir();
+  char        disk[16];
 
-  if(!dirpath) {
+  /* Only a plain whole-disk name (daN) may be joined under the dev
+   * dir: traversal ("../da0"), partition names ("da0s1") or embedded
+   * separators are rejected, never turned into a path. */
+  if(!dirpath || !name || !out ||
+     extract_disk(name, disk, sizeof(disk)) != 0 || strcmp(disk, name)) {
     return -1;
   }
   if(snprintf(out, outsz, "%s/%s", dirpath, name) >= (int)outsz) {
