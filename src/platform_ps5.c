@@ -745,7 +745,8 @@ tile_canonical_eboot_ok(char *err, size_t errlen, int *absent_out) {
   unsigned char eh[64];
   struct stat   st;
   ssize_t       n;
-  int           fd, e;
+  size_t        have;
+  int           fd, e, attempts, read_err;
 
   if(absent_out) {
     *absent_out = 0;
@@ -787,15 +788,34 @@ tile_canonical_eboot_ok(char *err, size_t errlen, int *absent_out) {
     }
     return -1;
   }
-  n = read(fd, eh, sizeof(eh));
-  e = errno;
+  /* Bounded full read: a single read() may return short or EINTR on
+   * a perfectly valid ELF, which used to refuse the tile. Retry
+   * EINTR at most 32 times; EOF before 64 bytes is a short header. */
+  have = 0;
+  attempts = 0;
+  read_err = 0;
+  while(have < sizeof(eh)) {
+    n = read(fd, eh + have, sizeof(eh) - have);
+    if(n < 0) {
+      if(errno == EINTR && ++attempts <= 32) {
+        continue;
+      }
+      read_err = errno;
+      break;
+    }
+    if(n == 0) {
+      break;
+    }
+    have += (size_t)n;
+  }
   close(fd);
-  if(n != (ssize_t)sizeof(eh)) {
+  if(have != sizeof(eh)) {
     if(err && errlen) {
       snprintf(err, errlen, "read %s header failed: %s (errno %d); tile "
                "not registered",
                PLATFORM_ETCHER_INSTALLED_PATH,
-               n < 0 ? strerror(e) : "short read", n < 0 ? e : EIO);
+               read_err ? strerror(read_err) : "short read",
+               read_err ? read_err : EIO);
     }
     return -1;
   }

@@ -122,6 +122,7 @@ run_all() {
   run_cmd sector-align     bash test/run-sector-align.sh
   run_cmd image-align      bash test/run-image-align.sh
   run_cmd updater          bash test/run-update.sh
+  run_cmd tile-header      bash test/run-tile-header.sh
   if [ "$include_browser" = 1 ]; then
     run_cmd browser-ui node test/browser-ui.js
   else
