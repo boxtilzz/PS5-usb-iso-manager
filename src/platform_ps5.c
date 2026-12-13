@@ -45,6 +45,8 @@ extern int sceKernelSendNotificationRequest(int, notify_request_t *, size_t, int
 /* Official SDK browser-sample prototypes (no SDK header declares these).
  * Link with -lSceSystemService -lSceUserService. */
 int sceUserServiceInitialize(void *);
+int sceUserServiceGetInitialUser(int *);
+int sceUserServiceGetForegroundUser(int *);
 int sceUserServiceTerminate(void);
 int sceSystemServiceLaunchWebBrowser(const char *uri);
 
@@ -637,9 +639,16 @@ platform_notify(const char *msg) {
   sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
 }
 
+typedef struct {
+  unsigned int size;
+  uint32_t     user_id;
+} shellui_launch_param_t;
+
 int
 platform_open_browser(const char *url) {
   static int us_initialized = 0;
+  static int shellui_tried = 0;
+  static int (*shellui_launch)(const char *, shellui_launch_param_t *) = NULL;
   int rc;
 
   if(!url || !*url) {
@@ -652,12 +661,48 @@ platform_open_browser(const char *url) {
     }
     us_initialized = 1;
   }
+  /* Preferred: SceShellUIUtilLaunchByUri (pldmgr/etaHEN mechanism) —
+   * reliably brings the browser forward even when another app is
+   * foreground. UserService stays initialized for process lifetime
+   * (terminating right after launch drops it). */
+  if(!shellui_tried) {
+    uint32_t handle = 0;
+    shellui_tried = 1;
+    if(kernel_dynlib_handle(-1, "libSceShellUIUtil.sprx", &handle) == 0) {
+      intptr_t init_sym = kernel_dynlib_dlsym(-1, handle,
+                                              "sceShellUIUtilInitialize");
+      intptr_t launch_sym = kernel_dynlib_dlsym(
+          -1, handle, "sceShellUIUtilLaunchByUri");
+      if(init_sym && launch_sym) {
+        ((int (*)(void))init_sym)();
+        shellui_launch =
+            (int (*)(const char *, shellui_launch_param_t *))launch_sym;
+      }
+    }
+  }
+  if(shellui_launch) {
+    shellui_launch_param_t param;
+    int uid = -1;
+    memset(&param, 0, sizeof(param));
+    param.size = sizeof(param);
+    if(sceUserServiceGetForegroundUser(&uid) != 0 || uid == 0 || uid == -1) {
+      (void)sceUserServiceGetInitialUser(&uid);
+    }
+    param.user_id = (uint32_t)uid;
+    rc = shellui_launch(url, &param);
+    if(rc == 0) {
+      log_msg("browser: ShellUIUtilLaunchByUri %s ok (user %d)", url, uid);
+      return 0;
+    }
+    log_msg("browser: ShellUIUtilLaunchByUri %s failed: 0x%08x — falling "
+            "back to LaunchWebBrowser",
+            url, (unsigned)rc);
+  }
   /* Only asks the shell to open the browser; does not wait for a
    * renderer.  The caller is main() before the serve loop, and the
-   * listen backlog queues the browser's first connection meanwhile.
-   * UserService stays initialized for process lifetime (pldmgr
-   * pattern): terminating right after launch drops the launch. */
+   * listen backlog queues the browser's first connection meanwhile. */
   rc = sceSystemServiceLaunchWebBrowser(url);
+  log_msg("browser: LaunchWebBrowser %s rc=%d", url, rc);
   return rc == 0 ? 0 : -1;
 }
 
