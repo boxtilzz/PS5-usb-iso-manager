@@ -33,11 +33,37 @@ image_kind_name(int kind) {
 static int
 kind_for_name(const char *name) {
   const char *ext = strrchr(name, '.');
+  size_t      namelen = strlen(name);
 
   if(!ext) {
     return -1;
   }
   ext++;
+
+  /* Compressed images: classify by the inner name ("disk.img.xz"
+   * flashes as IMG; the xz magic is verified by the probe). */
+  if(!strcasecmp(ext, "xz")) {
+    const char *inner_ext = NULL;
+    size_t      i;
+    for(i = 0; i + 1 < namelen - 2; i++) {
+      if(name[i] == '.') {
+        inner_ext = name + i + 1;
+      }
+    }
+    if(!inner_ext) {
+      return IMG_KIND_IMG; /* bare "disk.xz": probe decides */
+    }
+    /* classify by inner extension below (ext := inner) */
+    ext = inner_ext;
+    if(!strcasecmp(ext, "iso")) {
+      return IMG_KIND_ISO;
+    }
+    if(!strcasecmp(ext, "img") || !strcasecmp(ext, "dmg") ||
+       !strcasecmp(ext, "raw") || !strcasecmp(ext, "bin")) {
+      return IMG_KIND_IMG;
+    }
+    return IMG_KIND_IMG; /* unknown inner ext: probe by magic decides */
+  }
 
   if(!strcasecmp(ext, "pup")) {
     return IMG_KIND_PUP;

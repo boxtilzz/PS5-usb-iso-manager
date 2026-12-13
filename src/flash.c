@@ -7,6 +7,7 @@
 #endif
 
 #include "flash.h"
+#include <lzma.h>
 #include "log.h"
 #include "platform.h"
 #include "scan.h"
@@ -952,7 +953,8 @@ static int
 stage_source_copy(flash_job_t *j, int srcfd,
                   const flash_source_snapshot_t *expected,
                   const char *target_disk, int *fd_out, char sha_hex[65],
-                  char *errbuf, size_t errlen) {
+                  char *errbuf, size_t errlen, uint64_t out_cap,
+                  uint64_t *staged_size_out) {
   const char               *dir;
   char                      tmpl[PATH_MAX];
   struct stat               st0, st1;
@@ -960,6 +962,7 @@ stage_source_copy(flash_job_t *j, int srcfd,
   uint64_t                  size;
   unsigned char            *buf = NULL;
   sha256_ctx_t              sc;
+  char                      comp_hex[65] = ""; /* xz: compressed-input hash */
   unsigned char             digest[32];
   int                       fd = -1;
   int                       dirfd = -1;
@@ -1126,6 +1129,131 @@ stage_source_copy(flash_job_t *j, int srcfd,
   set_total(j, size);
   sha256_init(&sc);
 
+  /* .xz sources are decompressed WHILE staging, so every downstream
+   * path (write, verify, compare) sees the plain image. The staged
+   * copy holds decoded bytes; the reported sha_hex stays the hash of
+   * the COMPRESSED input (what preview/reference checksums bind to),
+   * and decoded output is capped at the target drive size. */
+  {
+    static const unsigned char kXzMagic[6] = {0xFD, 0x37, 0x7A,
+                                              0x58, 0x5A, 0x00};
+    unsigned char               magic[6];
+    int                         is_xz = 0;
+
+    if(pread(srcfd, magic, sizeof(magic), 0) == (ssize_t)sizeof(magic) &&
+       !memcmp(magic, kXzMagic, sizeof(magic))) {
+      is_xz = 1;
+    }
+    if(is_xz) {
+      lzma_stream   strm = LZMA_STREAM_INIT;
+      sha256_ctx_t  sc_in;
+      unsigned char inbuf[262144];
+      unsigned char comp_digest[32];
+      uint64_t      decoded = 0;
+      int           input_done = 0;
+
+      sha256_init(&sc_in);
+      if(lzma_stream_decoder(&strm, UINT64_MAX, 0) != LZMA_OK) {
+        snprintf(errbuf, errlen,
+                 "xz decoder initialisation failed - target untouched");
+        goto fail;
+      }
+      set_total(j, out_cap ? out_cap : size);
+      set_state(j, FJ_PREPARING, "Staging verified source copy",
+                "Decompressing .xz source into the private staging area");
+      for(;;) {
+        size_t  produced;
+        lzma_ret lrc;
+        size_t  put = 0;
+
+        if(check_cancel(j)) {
+          rc = 1;
+          lzma_end(&strm);
+          goto fail;
+        }
+        if(strm.avail_in == 0 && !input_done) {
+          ssize_t n = read(srcfd, inbuf, sizeof(inbuf));
+          if(n < 0 && errno == EINTR) {
+            continue;
+          }
+          if(n < 0) {
+            snprintf(errbuf, errlen,
+                     "read while decompressing .xz source failed "
+                     "(errno %d) - target untouched",
+                     errno);
+            lzma_end(&strm);
+            goto fail;
+          }
+          if(n == 0) {
+            input_done = 1;
+          } else {
+            sha256_update(&sc_in, inbuf, (size_t)n);
+            strm.next_in  = inbuf;
+            strm.avail_in = (size_t)n;
+          }
+        }
+        strm.next_out  = buf;
+        strm.avail_out = IO_CHUNK;
+        lrc            = lzma_code(&strm, input_done ? LZMA_FINISH
+                                                     : LZMA_RUN);
+        produced       = IO_CHUNK - strm.avail_out;
+        if(produced) {
+          if(out_cap && decoded + produced > out_cap) {
+            snprintf(errbuf, errlen,
+                     "the .xz image decompresses to more than the "
+                     "target drive can hold - target untouched");
+            lzma_end(&strm);
+            goto fail;
+          }
+          sha256_update(&sc, buf, produced);
+          while(put < produced) {
+            ssize_t n = pwrite(fd, buf + put, produced - put,
+                               (off_t)(decoded + put));
+            if(n < 0 && errno == EINTR) {
+              continue;
+            }
+            if(n <= 0) {
+              snprintf(errbuf, errlen,
+                       "write to staging area failed at +%llu "
+                       "(errno %d) - target untouched",
+                       (unsigned long long)(decoded + put), errno);
+              lzma_end(&strm);
+              goto fail;
+            }
+            put += (size_t)n;
+          }
+          decoded += produced;
+          tick(j, produced);
+        }
+        if(lrc == LZMA_STREAM_END) {
+          break;
+        }
+        if(lrc != LZMA_OK) {
+          snprintf(errbuf, errlen,
+                   "xz decompression failed (corrupt or truncated "
+                   ".xz file) - target untouched");
+          lzma_end(&strm);
+          goto fail;
+        }
+        if(input_done && strm.avail_in == 0 && produced == 0) {
+          snprintf(errbuf, errlen,
+                   "xz decompression ended early (truncated .xz "
+                   "file) - target untouched");
+          lzma_end(&strm);
+          goto fail;
+        }
+      }
+      lzma_end(&strm);
+      sha256_final(&sc_in, comp_digest);
+      sha256_hex(comp_digest, comp_hex);
+      /* staged bytes are the decoded image from here on; sc (decoded
+       * hash) is finalized by the shared path below. */
+      size = decoded;
+      set_total(j, size);
+      goto xz_staged_done;
+    }
+  }
+
   for(uint64_t off = 0; off < size;) {
     size_t want = size - off > IO_CHUNK ? IO_CHUNK : (size_t)(size - off);
     size_t got = 0;
@@ -1169,6 +1297,7 @@ stage_source_copy(flash_job_t *j, int srcfd,
     off += want;
     tick(j, want);
   }
+xz_staged_done:
   sha256_final(&sc, digest);
 
   if(fsync(fd) != 0) {
@@ -1242,6 +1371,14 @@ stage_source_copy(flash_job_t *j, int srcfd,
   }
 
   sha256_hex(digest, sha_hex);
+  if(comp_hex[0]) {
+    /* xz: report the compressed-input hash (preview/reference binding);
+     * the decoded staged bytes were verified against sc above. */
+    snprintf(sha_hex, 65, "%s", comp_hex);
+  }
+  if(staged_size_out) {
+    *staged_size_out = size;
+  }
   free(buf);
   *fd_out = fd;
   return 0;
@@ -2887,6 +3024,8 @@ worker(void *arg) {
      * descriptor + hash loop below (nothing is written anyway). ---- */
     char stage_err[256];
     char stage_sha[65];
+    uint64_t staged_size = 0;
+    uint64_t xz_note = 0;
 
     if(check_source_not_on_disk(srcfd, j->disk, j, NULL, 0) != 0) {
       goto out;
@@ -2903,7 +3042,9 @@ worker(void *arg) {
           binding_valid ? &binding.source_id : NULL;
       int src_rc = stage_source_copy(j, srcfd, exp_snap, j->disk, &stagefd,
                                      stage_sha, stage_err,
-                                     sizeof(stage_err));
+                                     sizeof(stage_err),
+                                     binding_valid ? binding.target.size : 0,
+                                     &staged_size);
 
       if(src_rc == 1) {
         set_state(j, FJ_CANCELLED, "Cancelled",
@@ -2920,6 +3061,13 @@ worker(void *arg) {
     snprintf(j->sha_src, sizeof(j->sha_src), "%s", stage_sha);
     j->sha_checked = 0;
     j->source_staged = 1;
+    if(staged_size && staged_size != j->source_size) {
+      /* .xz sources stage decompressed: fit checks and the write
+       * length must use the decoded size, not the compressed file.
+       * (note_add locks j->lock itself: defer the note below.) */
+      j->source_size = staged_size;
+      xz_note = staged_size;
+    }
     /* Staging progress was ticked against its own total; the write
      * workers set their own totals, so restart progress from zero. */
     j->done = 0;
@@ -2928,6 +3076,10 @@ worker(void *arg) {
     j->eta = 0;
     pthread_mutex_unlock(&j->lock);
 
+    if(xz_note) {
+      note_add(j, "xz source decompressed while staging -> %llu bytes",
+               (unsigned long long)xz_note);
+    }
     note_add(j, "source SHA-256: %s", stage_sha);
     note_add(j, "private staging copy verified (fsynced, staged bytes "
                 "re-hashed): writing from the staged copy");

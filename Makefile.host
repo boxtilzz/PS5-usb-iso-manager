@@ -19,7 +19,7 @@ OBJS    := $(addprefix $(BUILD)/,$(SRCS:.c=.o)) $(BUILD)/web_assets.o
 
 CFLAGS  := -O1 -g -Wall -Wextra -Wno-unused-parameter -Isrc -I$(BUILD) \
            -D_GNU_SOURCE -DDOWNLOAD_HTTP_HAVE_LIBCURL
-LDLIBS  := -lpthread -lcurl
+LDLIBS  := -lpthread -lcurl -llzma
 
 
 .PHONY: all clean run check

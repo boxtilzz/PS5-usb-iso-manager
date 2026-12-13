@@ -1,0 +1,2 @@
+Vendored liblzma (static, prospero/x86_64) from PacBrew ps5-payload SDK bundle (pin a85f65de, see ps5-pacbrew-sdk).
+Used only for .xz decompression while staging flash sources. Host builds link the system liblzma instead.
