@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 #include "http.h"
+#include "log.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -349,6 +350,8 @@ http_serve_pair_forever(int control_lfd, int view_lfd, http_handler_t h) {
         if(errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
           continue;
         }
+        log_msg("accept failed (errno %d: %s) — exiting serve loop",
+                errno, strerror(errno));
         goto done;
       }
 
