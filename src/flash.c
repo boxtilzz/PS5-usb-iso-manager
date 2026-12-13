@@ -24,6 +24,7 @@
 #include <unistd.h>
 #if defined(__linux__)
 #include <sys/random.h> /* getrandom() for reset identifiers */
+#include <time.h>
 #endif
 
 #define FILL_CHUNK (1024 * 1024)
@@ -3769,6 +3770,39 @@ flash_preview_capture(int mode, const char *source, const char *device,
      open_source_pinned(source, rp, &source_fd, &snap, err, errlen) != 0) {
     return -1;
   }
+#if defined(__linux__)
+  /* Linux can stamp successive writes with the same coarse clock tick.
+   * Finish that tick before taking the snapshot we expose to the caller.
+   * This is metadata binding, not a substitute for an expected SHA-256. */
+  if(!is_reset) {
+    struct timespec tick;
+    for(int attempt = 0;; ++attempt) {
+      if(clock_gettime(CLOCK_REALTIME_COARSE, &tick) != 0 || attempt >= 32) {
+        close(source_fd);
+        set_err(err, errlen, "cannot establish a stable source timestamp; "
+                            "finish copying the file and preview again");
+        return -1;
+      }
+      if(snap.ctime_sec != tick.tv_sec || snap.ctime_nsec != tick.tv_nsec) {
+        break;
+      }
+      sleep_ms(1);
+      struct stat st;
+      if(fstat(source_fd, &st) != 0) {
+        close(source_fd);
+        set_err(err, errlen, "source stat failed during preview; retry");
+        return -1;
+      }
+      flash_source_snapshot_t now;
+      snapshot_from_stat(&st, &now);
+      if(!source_snapshot_equal(&snap, &now)) {
+        close(source_fd);
+        set_err(err, errlen, "source changed during preview; retry after copying");
+        return -1;
+      }
+    }
+  }
+#endif
   if(extract_disk(device, disk, sizeof(disk)) != 0) {
     close(source_fd);
     set_err(err, errlen, "target must be a whole USB disk (/dev/daN)");

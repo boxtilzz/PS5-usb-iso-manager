@@ -916,9 +916,14 @@ test_preview_source_changed(flash_job_t *job) {
   }
 
   err[0] = '\0';
-  check(flash_start_bound(job, &b, "ERASE da3", err, sizeof(err)) != 0 &&
-            strstr(err, "source changed since preview") != NULL,
-        "bound submission rejects the edited source");
+  int rc = flash_start_bound(job, &b, "ERASE da3", err, sizeof(err));
+  check(rc != 0 && strstr(err, "source changed since preview") != NULL,
+        "same-size edit must invalidate preview; avoid returning a binding "
+        "in the source's creation tick");
+  if(rc == 0) {
+    flash_cancel(job);
+    flash_wait(job);
+  }
   printf("  (err: %s)\n", err);
   check(file_all_byte(device, 'A'), "device untouched after source rejection");
 }
