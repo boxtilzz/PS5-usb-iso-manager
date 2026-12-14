@@ -111,14 +111,16 @@ def main():
                 print("ok: unlisted/symlink paths refused")
 
                 # Identity-bound confirm: the request must name the
-                # exact file (ino/size/mtime) from the listing.
+                # exact file (ino/size/mtime_sec/mtime_nsec) from the
+                # listing.
                 def ident(p):
                     _, st = api("/api/status")
                     for i in st.get("images", []):
                         if i["path"] == str(p):
                             return {"path": i["path"], "ino": i["ino"],
                                     "size": i["size"],
-                                    "mtime_sec": i["mtime_sec"]}
+                                    "mtime_sec": i["mtime_sec"],
+                                    "mtime_nsec": i["mtime_nsec"]}
                     raise AssertionError(f"{p} not listed")
 
                 aside = ident(root / "a.iso")
@@ -129,7 +131,57 @@ def main():
                 code, err = api("/api/image/delete", wrong)
                 assert code == 400 and "changed since" in err["error"], (code, err)
                 assert (root / "a.iso").exists()
+                # Missing mtime_nsec alone must also refuse: the
+                # approval tuple is incomplete (REG-11).
+                nonsec = {k: v for k, v in aside.items() if k != "mtime_nsec"}
+                code, err = api("/api/image/delete", nonsec)
+                assert code == 400 and "identity required" in err["error"], (
+                    "missing mtime_nsec must refuse with why/how: "
+                    "approval must include mtime_nsec from the listing; "
+                    f"got {(code, err)}")
+                assert (root / "a.iso").exists()
                 print("ok: delete confirm bound to file identity")
+
+                # REG-11: same-second, same-size, same-ino edit. The
+                # operator approved the OLD bytes (aside); after a
+                # rescan the snapshot names the NEW bytes. Sending the
+                # old approval must NOT delete the edited file.
+                # WHY: the server compared only mtime_sec, so an edit
+                # inside the same second looked identical.
+                # HOW: require + compare mtime_nsec in h_image_delete.
+                st0 = (root / "a.iso").stat()
+                new_nsec = st0.st_mtime_ns % 1_000_000_000
+                new_nsec = new_nsec + 1 if new_nsec < 999_999_999 else new_nsec - 1
+                with (root / "a.iso").open("r+b") as f:
+                    f.write(b"Z")
+                os.utime(root / "a.iso",
+                         ns=(st0.st_atime_ns,
+                             aside["mtime_sec"] * 1_000_000_000 + new_nsec))
+                code, _ = api("/api/rescan", {})
+                assert code in (200, 202), code
+
+                def rescanned():
+                    _, st = api("/api/status")
+                    for i in st.get("images", []):
+                        if i["path"] == str(root / "a.iso"):
+                            return i if i["mtime_nsec"] == new_nsec else None
+                    return None
+
+                wait_until(rescanned)
+                code, err = api("/api/image/delete", aside)
+                assert code == 400 and "changed since" in err["error"], (
+                    "REG-11: stale delete approval (old mtime_nsec) "
+                    f"accepted after same-second edit: {(code, err)}; "
+                    "HOW: bind delete approval to mtime_nsec")
+                assert (root / "a.iso").exists(), \
+                    "edited file was deleted by a stale approval"
+                assert (root / "a.iso").read_bytes()[:1] == b"Z"
+                print("ok: same-second same-size edit invalidates delete approval")
+
+                # Fresh approval on the edited identity (used below
+                # as the real delete of a.iso).
+                aside = ident(root / "a.iso")
+                assert aside["mtime_nsec"] == new_nsec, aside
 
                 # Real deletes, including nested path.
                 code, r = api("/api/image/delete", aside)

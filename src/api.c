@@ -2648,10 +2648,12 @@ image_stat_matches(const image_info_t *img, const struct stat *st) {
 }
 
 /* Delete one image file from an app download folder (never a USB
- * mount).  The request must carry the identity (ino/size/mtime)
- * from the listing the operator confirmed; it must match the
- * current scan snapshot, and the file is re-stat'ed through its
- * parent dirfd with AT_SYMLINK_NOFOLLOW before unlinkat. */
+ * mount).  The request must carry the identity
+ * (ino/size/mtime_sec/mtime_nsec) from the listing the operator
+ * confirmed; it must match the current scan snapshot, and the file
+ * is re-stat'ed through its parent dirfd with AT_SYMLINK_NOFOLLOW
+ * before unlinkat.  mtime_nsec is part of the approval tuple: a
+ * same-second, same-size edit must make the old approval stale. */
 static void
 h_image_delete(http_req_t *req) {
   char         path[512];
@@ -2660,7 +2662,8 @@ h_image_delete(http_req_t *req) {
   image_info_t img;
   int          found = 0;
   int          pfd;
-  int64_t      req_ino = -1, req_size = -1, req_mtime = -1;
+  int64_t      req_ino = -1, req_size = -1, req_mtime = -1,
+               req_mtime_nsec = -1;
 
   if(operations_busy()) {
     flash_result(req, -2, "Wait for the current operation to finish");
@@ -2689,17 +2692,20 @@ h_image_delete(http_req_t *req) {
     return;
   }
   /* The confirm must name the exact file the operator saw when
-   * they armed it (ino/size/mtime from that listing). A path-only
-   * confirm could delete a replacement file that landed during
-   * the arm window after a rescan. */
+   * they armed it (ino/size/mtime_sec/mtime_nsec from that listing).
+   * A path-only confirm could delete a replacement file that landed
+   * during the arm window after a rescan; a seconds-only confirm
+   * could delete a same-second same-size edit of the approved file. */
   if(json_get_i64(req->body, "ino", &req_ino) != 0 ||
      json_get_i64(req->body, "size", &req_size) != 0 ||
-     json_get_i64(req->body, "mtime_sec", &req_mtime) != 0) {
+     json_get_i64(req->body, "mtime_sec", &req_mtime) != 0 ||
+     json_get_i64(req->body, "mtime_nsec", &req_mtime_nsec) != 0) {
     flash_result(req, -1, "Image identity required; rescan and try again");
     return;
   }
   if((uint64_t)req_ino != img.ino || (uint64_t)req_size != img.size ||
-     req_mtime != img.mtime_sec) {
+     req_mtime != img.mtime_sec ||
+     req_mtime_nsec != (int64_t)img.mtime_nsec) {
     flash_result(req, -1,
                  "Image changed since you confirmed it; review the "
                  "refreshed list and try again");
