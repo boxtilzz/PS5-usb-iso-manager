@@ -107,7 +107,8 @@ var imgListSig = null;
  * button ("Press Delete again to erase file") for 5 seconds; the
  * second press erases the file.  USB-mount images show no button. */
 function imgIdentity(img) {
-  return (img.ino || 0) + ":" + (img.size || 0) + ":" + (img.mtime_sec || 0);
+  return (img.ino || 0) + ":" + (img.size || 0) + ":" + (img.mtime_sec || 0) +
+    ":" + (img.mtime_nsec || 0);
 }
 
 function deleteImage(img, button) {
@@ -128,7 +129,7 @@ function deleteImage(img, button) {
     if (button) button.disabled = true;
     api("/api/image/delete", {
       path: img.path, ino: img.ino || 0, size: img.size || 0,
-      mtime_sec: img.mtime_sec || 0
+      mtime_sec: img.mtime_sec || 0, mtime_nsec: img.mtime_nsec || 0
     }).then(function (r) {
       if (r.json && r.json.error) {
         showAlert(r.json.error);
@@ -165,7 +166,8 @@ function renderImages() {
   var shown = 0;
   var rows = [];
   var sig = q + "|" + (S.image || "") + "|" + imgs.map(function (i) {
-    return i.path + ":" + i.size + ":" + (i.mtime_sec || 0) + ":" + (i.ino || 0);
+    return i.path + ":" + i.size + ":" + (i.mtime_sec || 0) + ":" +
+      (i.mtime_nsec || 0) + ":" + (i.ino || 0);
   }).join("|");
   var ae = document.activeElement;
   var focusKey = ae && ae._rowkey ? ae._rowkey : null;
@@ -1415,7 +1417,7 @@ function renderDriveCheck(st) {
   mine = img && drv && c.source === img.path && c.device === drv.path &&
     sameImageIdentity({
       path: c.source, total: c.total, ino: c.src_ino,
-      mtime_sec: c.src_mtime_sec,
+      mtime_sec: c.src_mtime_sec, mtime_nsec: c.src_mtime_nsec,
     }, img) &&
     (!drv.size || !c.dev_size || Number(c.dev_size) === Number(drv.size)) &&
     (!drv.sector || !c.sector || Number(c.sector) === Number(drv.sector)) &&

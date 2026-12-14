@@ -218,6 +218,31 @@ async function checkQuickFlash() {
   } });
   assert.match(element("img-check-status").textContent, /SHA-256 matches/);
 
+  // REG-11: Drive Compare must bind its green result to the same
+  // nanosecond identity tuple. A same-second, same-size edit changes
+  // mtime_nsec only; the old compare result (src_mtime_nsec=111) must
+  // NOT be shown for the edited image (mtime_nsec=999). WHY: the
+  // compare object dropped src_mtime_nsec before sameImageIdentity.
+  // HOW: pass mtime_nsec: c.src_mtime_nsec in renderDriveCheck.
+  page.S.drive = drv.path;
+  page.renderDriveCheck({ drive_check: {
+    source: imgB.path, device: drv.path, total: 2048, src_ino: 42,
+    src_mtime_sec: 100, src_mtime_nsec: 111,
+    busy: false, state: 2, compared: 2048,
+  } });
+  assert.equal(element("drive-check-status").textContent, "",
+    "REG-11: stale drive-compare result shown for same-second edited " +
+    "image (src_mtime_nsec differs) -- WHY: renderDriveCheck dropped " +
+    "src_mtime_nsec; HOW: include mtime_nsec in the identity tuple");
+  page.renderDriveCheck({ drive_check: {
+    source: imgB.path, device: drv.path, total: 2048, src_ino: 42,
+    src_mtime_sec: 100, src_mtime_nsec: 999,
+    busy: false, state: 2, compared: 2048,
+  } });
+  assert.match(element("drive-check-status").textContent,
+               /Image bytes match the drive prefix exactly/,
+               "drive-compare result for the exact image must show");
+
   // Clean Linux recovery selected: Quick Flash must carry it, not
   // silently downgrade to a normal flash.
   element("opt-dry").checked = false;
@@ -245,7 +270,54 @@ async function checkQuickFlash() {
   console.log("quickflash/attribution UI: passed");
 }
 
+async function checkDeleteIdentity() {
+  // REG-11: two-press Delete must bind the arm to nanosecond mtime.
+  // Arming on the original file, then a same-second same-size edit
+  // (mtime_nsec 111 -> 999), must disarm WITHOUT calling the delete
+  // API. WHY: imgIdentity() omitted mtime_nsec and the delete payload
+  // never sent it. HOW: include mtime_nsec in imgIdentity() and in
+  // the /api/image/delete body; the server must require it too.
+  const imgD = { path: "/x/d.iso", name: "d.iso", size: 4096, kind: "iso",
+                 ino: 7, mtime_sec: 100, mtime_nsec: 111 };
+  page.S.status = { images: [imgD], drives: [], view_only: false };
+  page.S.image = null;
+  page.S.delArm = null;
+  const calls = [];
+  page.api = async (route, body) => {
+    calls.push({ route, body });
+    return { status: 200, json: { ok: true } };
+  };
+  page.poll = () => {}; // delete success polls; stub keeps harness finite
+  page.deleteImage(imgD, null); // first press: arm
+  assert.equal(calls.length, 0, "arming Delete must not call the API");
+  const edited = Object.assign({}, imgD, { mtime_nsec: 999 });
+  page.S.status.images = [edited];
+  page.deleteImage(edited, null); // second press on the edited file
+  assert.equal(calls.length, 0,
+    "REG-11: same-second same-size edit confirmed delete -- WHY: " +
+    "delete arm identity omitted mtime_nsec; HOW: bind imgIdentity() " +
+    "and the delete payload to mtime_nsec");
+  assert.match(element("alert").textContent, /changed since you armed/);
+
+  // Fresh approval on the edited identity sends the full tuple.
+  page.deleteImage(edited, null); // arm on edited
+  page.deleteImage(edited, null); // confirm unchanged
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].route, "/api/image/delete");
+  assert.equal(calls[0].body.mtime_nsec, 999,
+    "delete payload must carry mtime_nsec -- WHY: server cannot bind " +
+    "approval to the nanosecond identity without it; HOW: send " +
+    "mtime_nsec: img.mtime_nsec");
+  assert.equal(calls[0].body.mtime_sec, 100);
+  assert.equal(calls[0].body.ino, 7);
+  assert.equal(calls[0].body.size, 4096);
+  console.log("delete-identity UI: passed");
+}
+
 checkQuickFlash().catch((err) => {
+  console.error(err);
+  process.exitCode = 1;
+}).then(() => checkDeleteIdentity()).catch((err) => {
   console.error(err);
   process.exitCode = 1;
 }).then(() => checkDiag()).catch((err) => {
