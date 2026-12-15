@@ -13,7 +13,29 @@ from urllib.request import Request, ProxyHandler, build_opener
 
 
 ROOT = Path(__file__).resolve().parent.parent
-BIN = ROOT / "build-host/etcher-host"
+# REG-12: run the binary the gate pass built (ETCHER_HOST_BIN), never
+# a hardcoded build-host path (which silently runs the normal,
+# non-instrumented binary during the ASan pass).
+BIN = Path(os.environ.get("ETCHER_HOST_BIN", ROOT / "build-host" / "etcher-host"))
+
+
+def assert_gate_binary():
+    if not (BIN.is_file() and os.access(BIN, os.X_OK)):
+        raise SystemExit(
+            f"FAIL: gate binary not executable: {BIN} -- WHY: suites "
+            "must run the binary built for this gate pass, asserted "
+            "by path; HOW: run via test/check-host.sh or build it "
+            "(make -f Makefile.host / Makefile.asan) and set "
+            "ETCHER_HOST_BIN")
+    if os.environ.get("ETCHER_SANITIZE") == "1" and "build-asan" not in str(BIN):
+        raise SystemExit(
+            f"FAIL: ASan gate must use the instrumented build-asan "
+            f"binary, got {BIN} -- WHY: a hardcoded build-host path "
+            "silently runs the non-instrumented normal binary; HOW: "
+            "set ETCHER_HOST_BIN to build-asan/etcher-asan "
+            "(test/check-host.sh does this per pass)")
+
+
 KEY = "fixture-key"
 WEB = build_opener(ProxyHandler({}))
 
@@ -32,6 +54,7 @@ def wait_until(check, seconds=10):
 
 
 def main():
+    assert_gate_binary()
     with tempfile.TemporaryDirectory(prefix="iso-scan-", dir="/tmp/opencode") as temp:
         root = Path(temp)
         devices = root / "dev"

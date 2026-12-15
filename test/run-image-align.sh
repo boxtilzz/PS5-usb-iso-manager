@@ -9,6 +9,8 @@ set -u
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(dirname "$HERE")"
+# shellcheck source=test/gate-env.sh
+. "$HERE/gate-env.sh"
 CC="${CC:-cc}"
 PORT="${PORT:-5123}"
 KEY="img-align-test-key-0123456789"
@@ -31,9 +33,14 @@ mkdir -p "$SB/images" "$SB/dev"
 "$CC" -O1 -g -Wall -Wextra -fPIC -shared \
   -o "$SB/sector_guard.so" "$HERE/sector_guard.c" -ldl || exit 1
 
-if [ ! -x "$ROOT/build-host/etcher-host" ]; then
+# REG-12: run the gate-pass binary (ETCHER_HOST_BIN), asserted by
+# path; a standalone run without it builds the normal host binary.
+BIN="${ETCHER_HOST_BIN:-$ROOT/build-host/etcher-host}"
+if [ ! -x "$BIN" ] && [ -z "${ETCHER_HOST_BIN:-}" ]; then
   ( cd "$ROOT" && make -f Makefile.host ) || exit 1
 fi
+gate_binary_assert "$BIN"
+echo "image-align: binary=$BIN sanitize=${ETCHER_SANITIZE:-0}"
 
 # 1 MiB + 123 bytes: exercises the final partial sector and its padding.
 python3 - "$SB" <<'EOF'
@@ -53,8 +60,8 @@ EOF
 export ETCHER_ROOTS="$SB/images"
 export ETCHER_DEV_DIR="$SB/dev"
 
-LD_PRELOAD="$SB/sector_guard.so" \
-  "$ROOT/build-host/etcher-host" --port "$PORT" --key "$KEY" \
+LD_PRELOAD="${ETCHER_PRELOAD_PREFIX:-}$SB/sector_guard.so" \
+  "$BIN" --port "$PORT" --key "$KEY" \
   >"$SB/server.log" 2>&1 &
 SRV=$!
 

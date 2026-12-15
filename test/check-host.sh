@@ -14,16 +14,21 @@
 #
 # Physical PS5/USB compatibility is a separate, explicit release
 # gate and is NOT proven by this script.
+#
+# Cleanup contract (REG-12): this run creates ONE unique root via
+# fixture_root_create (test/fixture-root.sh) and removes only that
+# root on success.  It never deletes fixture dirs belonging to other
+# (possibly concurrent) runs across shared paths.  An aborted run
+# keeps its root+logs for inspection; remove it manually by its
+# exact printed path if disk space is needed.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
-# Stale core sandboxes from previous/aborted gate runs each hold
-# ~1.2GB of fake devices; the preset suite needs ~6GB free for
-# its size-gate fixture. They are disposable test fixtures.
-rm -rf /tmp/opencode/etcher-test-* "${TMPDIR:-/tmp/opencode}"/etcher-test-* \
-  /workspace/home/.c/etcher-test-* /workspace/home/.check-tmp/*/tmp/etcher-test-* \
-  2>/dev/null || true
+# shellcheck source=test/fixture-root.sh
+. "$ROOT/test/fixture-root.sh"
+# shellcheck source=test/gate-env.sh
+. "$ROOT/test/gate-env.sh"
 # Prefer the roomy workspace filesystem for gate temp dirs when
 # present (the overlay root can be nearly full on shared boxes).
 # Keep the prefix SHORT: product device paths are capped at 64
@@ -51,8 +56,9 @@ if [ "$MODE" != asan ] && ! command -v chromium >/dev/null && ! command -v googl
   exit 1
 fi
 
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/g-XXXXXX")"
-[ -n "$WORK" ] && [ -d "$WORK" ] || { echo "FAIL: cannot create temp root" >&2; exit 1; }
+WORK_PARENT="${TMPDIR:-/tmp}"
+WORK="$(fixture_root_create "$WORK_PARENT")"
+[ -n "$WORK" ] && [ -d "$WORK" ] || { echo "FAIL: cannot create temp root under $WORK_PARENT -- HOW: point TMPDIR at a writable, roomy directory" >&2; exit 1; }
 export TMPDIR="$WORK/tmp"
 mkdir -p "$TMPDIR" "$WORK/logs"
 echo "check-host: mode=$MODE work=$WORK"
@@ -83,7 +89,20 @@ run_cmd() {
 run_all() {
   local bin="$1" include_browser="$2"
   export ETCHER_HOST_BIN="$ROOT/$bin"
+  export ETCHER_BUILD_DIR="$(dirname "$ETCHER_HOST_BIN")"
+  if [ "$MODE_LABEL" = asan ]; then
+    export ETCHER_SANITIZE=1
+  else
+    export ETCHER_SANITIZE=0
+  fi
+  # REG-12: assert-by-path that this pass runs the binary it built
+  # (and, in the ASan pass, that it is the instrumented build-asan
+  # binary).  Suites inherit ETCHER_HOST_BIN/ETCHER_BUILD_DIR/
+  # ETCHER_SANITIZE and must not fall back to hardcoded build-host.
+  gate_binary_assert "$ETCHER_HOST_BIN"
+  echo "gate binary: $ETCHER_HOST_BIN sanitize=$ETCHER_SANITIZE build_dir=$ETCHER_BUILD_DIR"
 
+  run_cmd fixture-root-isolation bash test/run-fixture-root-isolation.sh
   run_cmd js-reset-ui        node test/reset-ui.js
   run_cmd js-update-ui       node test/update-ui.js
   run_cmd js-job-diag-ui     node test/job-diag-ui.js
@@ -102,7 +121,12 @@ run_all() {
     grep -E 'AddressSanitizer|runtime error:' "$sb/server.log" | head -10
     fail_in "sanitizer diagnostic in core server.log"
   fi
-  [ -n "$sb" ] && rm -rf "$sb"
+  # Core sandbox lives under this run's $TMPDIR ($WORK/tmp); remove
+  # only that exact root, through the same constrained helper.
+  if [ -n "$sb" ]; then
+    fixture_root_remove "$sb" "$TMPDIR" \
+      || echo "note: core sandbox $sb kept (removed with gate root)"
+  fi
   echo "ok: core run.sh"
   run_cmd usb-reset        python3 test/run-usb-reset.py
   run_cmd target-safety    bash test/run-target-safety.sh
@@ -151,4 +175,5 @@ if [ "$MODE" = asan ] || [ "$MODE" = all ]; then
 fi
 
 echo "check-host: PASS (mode=$MODE, logs in $WORK/logs)"
-rm -rf "$WORK"
+# Success cleanup: only this run's unique root (REG-12).
+fixture_root_remove "$WORK" "$WORK_PARENT"
