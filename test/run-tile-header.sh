@@ -17,6 +17,10 @@ set -eu
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(dirname "$HERE")"
+# shellcheck source=test/gate-env.sh
+. "$HERE/gate-env.sh"
+# REG-12: instrumented in the ASan pass (asserted by path+symbol).
+SANFLAGS="$(gate_sanitize_cflags)"
 CC="${CC:-cc}"
 mkdir -p "${TMPDIR:-/tmp/opencode}"
 TMP="$(mktemp -d "${TMPDIR:-/tmp/opencode}/tile-header-XXXXXX")"
@@ -102,5 +106,8 @@ int main(void) {
 }
 EOF
 
-"$CC" -O1 -g -Wall -Wextra -Werror -o "$TMP/tile_header_test" "$TMP/test.c"
+# shellcheck disable=SC2086
+"$CC" -O1 -g $SANFLAGS -Wall -Wextra -Werror -o "$TMP/tile_header_test" "$TMP/test.c"
+gate_instrumented_assert "$TMP/tile_header_test"
+echo "tile-header: binary=$TMP/tile_header_test sanitize=${ETCHER_SANITIZE:-0}"
 TILE_TMP="$TMP" "$TMP/tile_header_test"

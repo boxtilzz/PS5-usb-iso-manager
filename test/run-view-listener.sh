@@ -12,7 +12,10 @@ set -u
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(dirname "$HERE")"
-BIN="$ROOT/build-host/etcher-host"
+# shellcheck source=test/gate-env.sh
+. "$HERE/gate-env.sh"
+# REG-12: gate-pass binary asserted by path (ETCHER_HOST_BIN).
+BIN="${ETCHER_HOST_BIN:-$ROOT/build-host/etcher-host}"
 CKEY="control-key-0123456789abcdef"
 VKEY="view-key-0123456789abcdef0123456789abcdef"
 SB="$(mktemp -d /tmp/opencode/view-listener-XXXXXX)"
@@ -30,9 +33,11 @@ say() { printf '%s\n' "$*"; }
 ok()  { say "  ok: $*"; }
 bad() { say "  FAIL: $*"; FAILED=1; }
 
-if [ ! -x "$BIN" ]; then
+if [ ! -x "$BIN" ] && [ -z "${ETCHER_HOST_BIN:-}" ]; then
   ( cd "$ROOT" && make -f Makefile.host ) || exit 1
 fi
+gate_binary_assert "$BIN"
+echo "view-listener: binary=$BIN sanitize=${ETCHER_SANITIZE:-0}"
 command -v curl >/dev/null 2>&1 || { say "curl is required"; exit 1; }
 command -v python3 >/dev/null 2>&1 || { say "python3 is required"; exit 1; }
 

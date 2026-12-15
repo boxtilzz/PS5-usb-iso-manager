@@ -15,6 +15,14 @@ set -eu
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(dirname "$HERE")"
+# shellcheck source=test/gate-env.sh
+. "$HERE/gate-env.sh"
+# REG-12: the gate's ASan pass sets ETCHER_SANITIZE=1; honor it here
+# (explicit CFLAGS still wins) and assert instrumentation below.
+if [ -z "${CFLAGS:-}" ] && [ "${ETCHER_SANITIZE:-0}" = "1" ]; then
+  CFLAGS="$(gate_sanitize_cflags)"
+  export CFLAGS
+fi
 CC="${CC:-cc}"
 
 SB="$(mktemp -d "${TMPDIR:-/tmp}/etcher-update-test.XXXXXX")"
@@ -31,5 +39,7 @@ echo "=== update test (sandbox: $SB) ==="
   "$HERE/update_test.c" "$ROOT/src/update.c" "$ROOT/src/util.c" "$ROOT/src/sha256.c" \
   -pthread
 
+gate_instrumented_assert "$SB/update-test"
+echo "update-test: binary=$SB/update-test sanitize=${ETCHER_SANITIZE:-0} cflags=${CFLAGS:-none}"
 "$SB/update-test"
 echo "update test passed"

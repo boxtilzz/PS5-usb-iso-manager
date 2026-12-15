@@ -37,7 +37,20 @@ static char sb[512]; /* sandbox */
 static char devdir[640];
 static char imgdir[640];
 static char mounts_file[640];
+static char staging_dir[640]; /* default staging dir under the sandbox */
 static int  n_pass, n_fail;
+
+/* Tests that point ETCHER_STAGING_DIR at their own subdir restore the
+ * sandbox default afterwards (never plain unsetenv: the fallback
+ * $TMPDIR//tmp may be a small overlay that cannot stage 1GiB). */
+static void
+restore_staging_dir(void) {
+  if(staging_dir[0]) {
+    setenv("ETCHER_STAGING_DIR", staging_dir, 1);
+  } else {
+    unsetenv("ETCHER_STAGING_DIR");
+  }
+}
 
 static void
 check(int cond, const char *msg) {
@@ -209,6 +222,28 @@ test_busy_usb_retry(flash_job_t *job) {
   fixture_write_error = 0;
   set_fake_mounts("");
   unlink(path);
+}
+
+/* Synchronize on real copy progress instead of a fixed sleep: poll
+ * the job snapshot (bounded, 30s) until the staging copy is visibly
+ * midway (0 < done < total while PREPARING).  Returns 1 when a
+ * midway snapshot was observed, 0 when the job went terminal first
+ * (or timed out); *snap_out always holds the last snapshot seen. */
+static int
+wait_midway_progress(flash_job_t *job, flash_snapshot_t *snap_out) {
+  for(int i = 0; i < 15000; i++) {
+    flash_snapshot(job, snap_out);
+    if(snap_out->state == FJ_PREPARING && snap_out->done > 0 &&
+       snap_out->total > 0 && snap_out->done < snap_out->total) {
+      return 1;
+    }
+    if(snap_out->state == FJ_DONE || snap_out->state == FJ_ERROR ||
+       snap_out->state == FJ_CANCELLED) {
+      return 0;
+    }
+    sleep_ms(2);
+  }
+  return 0;
 }
 
 static int
@@ -646,7 +681,16 @@ test_hash_cancellation(flash_job_t *job) {
   check(start_flash(job, FJ_MODE_IMAGE, source, device, 0, 0, err,
                     sizeof(err)) == 0,
         "flash accepted for cancellation test");
-  sleep_ms(300); /* safely inside the hash of the 1GiB source */
+  /* Synchronize on copy/hash progress, not a fixed sleep: a fast
+   * host can finish hashing 1GiB of zeros inside a blind 300ms. */
+  int midway = wait_midway_progress(job, &snap);
+  printf("  (cancel sync: midway=%d done=%llu total=%llu state=%d)\n",
+         midway, (unsigned long long)snap.done,
+         (unsigned long long)snap.total, snap.state);
+  check(midway,
+        "observed midway copy/hash progress before cancelling -- WHY: "
+        "a fixed sleep races fast hosts; HOW: poll flash_snapshot "
+        "done/total until 0<done<total");
   flash_cancel(job);
   flash_wait(job);
   flash_snapshot(job, &snap);
@@ -885,7 +929,7 @@ test_preview_bound_staged_write(flash_job_t *job) {
   if(fd >= 0) {
     close(fd);
   }
-  unsetenv("ETCHER_STAGING_DIR");
+  restore_staging_dir();
 }
 
 /* Source snapshot binding: an in-place, same-size edit between preview
@@ -936,8 +980,11 @@ test_source_changed_during_staging(flash_job_t *job) {
   flash_binding_t b;
   flash_snapshot_t snap;
   char            device[PATH_MAX], source[PATH_MAX], logpath[PATH_MAX];
+  char            stage[PATH_MAX];
   char            err[256] = "";
   struct stat     lst;
+  struct statvfs  sv;
+  uint64_t        avail = 0;
   int             fd;
 
   printf("staging: source edited during copy is discarded\n");
@@ -948,10 +995,34 @@ test_source_changed_during_staging(flash_job_t *job) {
   snprintf(logpath, sizeof(logpath), "%s/unmount.log", sb);
   unlink(logpath);
   setenv("ETCHER_UNMOUNT_LOG", logpath, 1);
-  setenv("ETCHER_STAGING_DIR", sb, 1);
+  /* Dedicated short staging subdir of this run's sandbox (REG-12):
+   * staging must share the sandbox filesystem whose free space the
+   * main() preflight already verified, never a shared /tmp overlay
+   * that can refuse with "insufficient space" before the edit. */
+  snprintf(stage, sizeof(stage), "%s/stage-torn", sb);
+  mkdir(stage, 0755);
+  setenv("ETCHER_STAGING_DIR", stage, 1);
 
   check(make_sparse(source, (uint64_t)1024 * 1024 * 1024) == 0,
         "1GiB sparse source ready (staging window)");
+  /* Preflight capacity BEFORE starting the job: if the staging
+   * filesystem cannot hold the copy (+64MiB margin), fail here with
+   * the reason instead of letting the worker's space refusal mask
+   * the torn-source assertion below. */
+  memset(&sv, 0, sizeof(sv));
+  check(statvfs(stage, &sv) == 0 && sv.f_frsize > 0,
+        "statvfs available for the torn-source staging dir");
+  if(sv.f_frsize) {
+    avail = (uint64_t)sv.f_bavail * (uint64_t)sv.f_frsize;
+  }
+  printf("  (staging preflight: %llu bytes free in %s, need %llu)\n",
+         (unsigned long long)avail, stage,
+         (unsigned long long)(1024ULL * 1024 * 1024 + 64 * 1024 * 1024));
+  check(avail >= (uint64_t)1024 * 1024 * 1024 + 64 * 1024 * 1024,
+        "REG-12 preflight: staging dir can hold the 1GiB copy -- WHY: "
+        "a full overlay refuses before the edit check; HOW: run the "
+        "sandbox on a roomy fs (ETCHER_TEST_TMPDIR=/workspace/home/.c) "
+        "or free space");
   {
     unsigned char blk[4096];
     int           dfd;
@@ -976,10 +1047,27 @@ test_source_changed_during_staging(flash_job_t *job) {
   check(flash_start_bound(job, &b, NULL, err, sizeof(err)) == 0,
         "bound submission accepted");
 
-  sleep_ms(150); /* inside the staging copy of the 1GiB source */
+  /* Synchronize on copy progress (REG-12): wait until the staging
+   * copy is observably midway, then edit the source ahead of the
+   * copy position.  A fixed sleep races both fast hosts (copy done
+   * before the edit) and slow ones (copy not started). */
+  int      midway = wait_midway_progress(job, &snap);
+  uint64_t edit_off = snap.done + 16 * 1024 * 1024;
+
+  if(snap.total > 4096 && edit_off >= snap.total - 4096) {
+    edit_off = snap.total / 2;
+  }
+  printf("  (torn sync: midway=%d done=%llu total=%llu edit_off=%llu "
+         "state=%d phase=%s)\n",
+         midway, (unsigned long long)snap.done,
+         (unsigned long long)snap.total, (unsigned long long)edit_off,
+         snap.state, snap.phase);
+  check(midway,
+        "observed midway staging progress before editing -- WHY: "
+        "fixed sleeps race the copy; HOW: poll flash_snapshot "
+        "done/total until 0<done<total");
   fd = open(source, O_RDWR);
-  check(fd >= 0 &&
-            pwrite(fd, "Z", 1, (off_t)64 * 1024 * 1024) == 1,
+  check(fd >= 0 && pwrite(fd, "Z", 1, (off_t)edit_off) == 1,
         "edited source in place while staging");
   if(fd >= 0) {
     close(fd);
@@ -987,9 +1075,20 @@ test_source_changed_during_staging(flash_job_t *job) {
 
   flash_wait(job);
   flash_snapshot(job, &snap);
-  check(snap.state == FJ_ERROR && strstr(snap.error, "changed") != NULL,
-        "job refused the torn staging copy");
+  /* Precise refusal: the torn-source diagnosis, NOT a staging-space
+   * or other preflight refusal, and the target was never opened for
+   * writing (target_may_be_modified stays 0). */
+  check(snap.state == FJ_ERROR &&
+            strstr(snap.error,
+                   "source changed while it was being staged") != NULL &&
+            strstr(snap.error, "insufficient space") == NULL,
+        "job refused the torn staging copy with the precise "
+        "changed-while-staging error");
   printf("  (error: %s)\n", snap.error);
+  check(!snap.target_may_be_modified,
+        "target_may_be_modified=0 after torn-source refusal");
+  check(dir_entry_count(stage) == 0,
+        "no torn staging copy left behind");
   {
     char c0 = 0, c1 = 0;
     int  dfd = open(device, O_RDONLY);
@@ -1007,7 +1106,7 @@ test_source_changed_during_staging(flash_job_t *job) {
         "no mount was unmounted before the staging refusal");
 
   unsetenv("ETCHER_UNMOUNT_LOG");
-  unsetenv("ETCHER_STAGING_DIR");
+  restore_staging_dir();
 }
 
 /* P1: staged digest mismatch and insufficient staging space both
@@ -1081,7 +1180,7 @@ test_staging_digest_and_space(flash_job_t *job) {
         "device untouched after staging-space refusal");
   check(dir_entry_count(stage) == 0, "no staging file left after refusals");
 
-  unsetenv("ETCHER_STAGING_DIR");
+  restore_staging_dir();
 }
 
 /* pc_recovery plumbing: capture defaults to 0 (generic, unrestricted);
@@ -1231,30 +1330,132 @@ cleanup_sandbox(void) {
   unlink(path);
   snprintf(path, sizeof(path), "%s/ondisk", sb);
   rmdir(path);
+  snprintf(path, sizeof(path), "%s/stage", sb);
+  rmdir(path);
+  snprintf(path, sizeof(path), "%s/stage-torn", sb);
+  rmdir(path);
+  rmdir(staging_dir);
   rmdir(devdir);
   rmdir(imgdir);
   rmdir(sb);
 }
 
+/* REG-12 sandbox selection: the 1GiB staging fixtures need a scratch
+ * filesystem with real headroom (staging copies are REAL bytes even
+ * though the sources are sparse).  A hardcoded /tmp/opencode sandbox
+ * on a nearly-full overlay made the worker refuse with
+ * "insufficient space" before the assertions under test ran.
+ * Candidates, in order: $ETCHER_TEST_TMPDIR (explicit, strict),
+ * $TMPDIR, /workspace/home/.c, /tmp/opencode, /tmp.  The first dir
+ * that exists, has >= SANDBOX_MIN_FREE_BYTES free, and accepts an
+ * mkdtemp wins.  The template stays SHORT (ts-XXXXXX): product
+ * device paths are capped at 64 bytes. */
+#define SANDBOX_MIN_FREE_BYTES (2ULL * 1024 * 1024 * 1024)
+
+static int
+dir_free_at_least(const char *dir, uint64_t need) {
+  struct stat    st;
+  struct statvfs sv;
+
+  if(!dir || !*dir || stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
+    return 0;
+  }
+  if(statvfs(dir, &sv) != 0 || !sv.f_frsize) {
+    return 0;
+  }
+  return (uint64_t)sv.f_bavail * (uint64_t)sv.f_frsize >= need;
+}
+
+static int
+make_sandbox_in(const char *base, char *out, size_t outsz) {
+  char tmpl[PATH_MAX];
+
+  if(snprintf(tmpl, sizeof(tmpl), "%s/ts-XXXXXX", base) >=
+     (int)sizeof(tmpl)) {
+    return 0;
+  }
+  if(!mkdtemp(tmpl)) {
+    return 0;
+  }
+  snprintf(out, outsz, "%s", tmpl);
+  return 1;
+}
+
 int
 main(void) {
-  char tmpl[] = "/tmp/opencode/target-safety-XXXXXX";
-  flash_job_t job;
+  flash_job_t         job;
+  const char         *explicit_base = getenv("ETCHER_TEST_TMPDIR");
+  const char         *candidates[]  = {getenv("TMPDIR"),
+                                       "/workspace/home/.c",
+                                       "/tmp/opencode",
+                                       "/tmp"};
+  char                base[PATH_MAX] = "";
+  int                 made = 0;
 
-  if(!mkdtemp(tmpl)) {
-    perror("mkdtemp");
+  if(explicit_base && *explicit_base) {
+    struct stat st;
+
+    if(stat(explicit_base, &st) != 0) {
+      mkdir(explicit_base, 0755);
+    }
+    if(!dir_free_at_least(explicit_base, SANDBOX_MIN_FREE_BYTES)) {
+      fprintf(stderr,
+              "FAIL: ETCHER_TEST_TMPDIR=%s needs >= %llu bytes free "
+              "for the 1GiB staging fixtures -- WHY: staging copies "
+              "are real bytes even when sources are sparse, and a "
+              "space refusal masks the assertions under test; HOW: "
+              "free space there or point ETCHER_TEST_TMPDIR at a "
+              "roomy filesystem (e.g. /workspace/home/.c)\n",
+              explicit_base,
+              (unsigned long long)SANDBOX_MIN_FREE_BYTES);
+      return 2;
+    }
+    made = make_sandbox_in(explicit_base, sb, sizeof(sb));
+    snprintf(base, sizeof(base), "%s", explicit_base);
+  } else {
+    for(size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]);
+        i++) {
+      if(dir_free_at_least(candidates[i], SANDBOX_MIN_FREE_BYTES) &&
+         make_sandbox_in(candidates[i], sb, sizeof(sb))) {
+        snprintf(base, sizeof(base), "%s", candidates[i]);
+        made = 1;
+        break;
+      }
+    }
+    if(!made) {
+      fprintf(stderr,
+              "FAIL: no scratch dir with >= %llu bytes free among "
+              "$TMPDIR, /workspace/home/.c, /tmp/opencode, /tmp -- "
+              "WHY: the 1GiB staging fixtures need real space and a "
+              "space refusal masks the assertions under test; HOW: "
+              "free space or set ETCHER_TEST_TMPDIR to a roomy "
+              "filesystem (e.g. /workspace/home/.c)\n",
+              (unsigned long long)SANDBOX_MIN_FREE_BYTES);
+      return 2;
+    }
+  }
+  if(!made) {
+    fprintf(stderr,
+            "FAIL: cannot create sandbox under %s: %s -- HOW: check "
+            "the directory is writable (ETCHER_TEST_TMPDIR)\n",
+            base, strerror(errno));
     return 2;
   }
-  snprintf(sb, sizeof(sb), "%s", tmpl);
   snprintf(devdir, sizeof(devdir), "%s/dev", sb);
   snprintf(imgdir, sizeof(imgdir), "%s/images", sb);
   snprintf(mounts_file, sizeof(mounts_file), "%s/mounts.txt", sb);
+  snprintf(staging_dir, sizeof(staging_dir), "%s/staging", sb);
   mkdir(devdir, 0755);
   mkdir(imgdir, 0755);
-  printf("sandbox: %s\n", sb);
+  mkdir(staging_dir, 0755);
+  printf("sandbox: %s (base %s, staging %s)\n", sb, base, staging_dir);
 
   setenv("ETCHER_DEV_DIR", devdir, 1);
   setenv("ETCHER_FAKE_MOUNTS", mounts_file, 1);
+  /* Default staging follows the sandbox filesystem (preflighted
+   * above); tests that need their own staging dir override and
+   * restore_staging_dir() afterwards. */
+  setenv("ETCHER_STAGING_DIR", staging_dir, 1);
   set_fake_mounts("");
 
   flash_job_init(&job);
